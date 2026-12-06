@@ -16,6 +16,8 @@ Die erste Version soll Termine, Schließtage, Schwarzes Brett, persönliches Pos
 
 P1, P2 und das lokale Containergerüst können aus P0 unabhängig beginnen. Sie brauchen getrennte Diffs, falls sie gleichzeitig bearbeitet werden. Für Kalender und Nachrichten muss der ChatGPT-Dateipfad noch nicht geklärt sein. Der vollständige Release-Kandidat braucht den Web- und Mobilnachweis.
 
+Für eine separate Umsetzung bündelt [der Client-Arbeitsauftrag](05-api-client.md) die Bibliotheksanteile von P2 und P3. Interaktive Bedienung, gemeinsamer dateibasierter Sitzungsbetrieb und fachliche Aggregation sind Integrationsaufgaben. Währenddessen kann P1 mit künstlichen Dateien weiterlaufen.
+
 ## P0 – Repository und Prüfkommandos
 
 - **Umsetzen.** Zwei npm-Workspaces unter `packages/client` und `packages/mcp` anlegen. Node.js und direkte Abhängigkeiten nach der [Versionsregel](README.md#abhängigkeiten-und-basis-image) wählen. Lockfile, MIT-Lizenz, öffentliche Projektbeschreibung, generische Ignore-Regeln und die Skripte `npm run build`, `npm run typecheck` und `npm test` einrichten. Für den Anfang reichen die npm-Workspaces und der Node-Test-Runner, sofern der erste Build damit sauber läuft.
@@ -30,21 +32,21 @@ P1, P2 und das lokale Containergerüst können aus P0 unabhängig beginnen. Sie 
 
 ## P2 – Sitzung und autorisierter HTTP-Client
 
-- **Umsetzen.** Den aus der PWA bestätigten Backend-Host verwenden. Den HTTP-Client und seinen Speicher so einspeisen, dass Tests einen künstlichen Upstream nutzen können. Login und ggf. 2FA über lokale CLI, Refresh und Speichern rotierten Sitzungsstands. Bei Sitzungswechsel innerhalb einer Installation teilen CLI und Dienst bei Zugriff auf dasselbe Volume den Sperr- und Speichervertrag. Die [KitaPlus-Referenz](../kitaplus-api.md#sitzung) legt die beobachteten Felder fest.
+- **Umsetzen.** Client A liefert Login, ggf. 2FA, Refresh und den injizierbaren Sitzungs- und Transportvertrag für das beobachtete Backend. Die Integration bedient Login und 2FA per lokaler CLI und implementiert den Dateiadapter für den rotierten Sitzungsstand. Bei gemeinsamem Volume teilen CLI und Dienst Sperre und Speicherformat. Die [KitaPlus-Referenz](../kitaplus-api.md#sitzung) legt die beobachteten Felder fest.
 - **Review.** Passwort und Einmalcode erscheinen weder in Argumentlisten noch in Persistenz, Tool-Schemas oder Logs. Zwei gleichzeitige Aufrufe mit abgelaufenem Zugriffstoken lösen einen Refresh aus. Ein rotierter Token übersteht einen Neustart. Bei abgewiesenem Refresh kommt eine klare Aufforderung zur erneuten Anmeldung. Tests erfassen Methoden und Pfade und lassen fachliche POSTs außerhalb der Login-/Refresh-Regeln auffallen.
 - **Ergebnis.** Tests für normale Anmeldung, 2FA-Challenge, Erneuerung, Konkurrenz, Wartung und Reauth. Beim autorisierten Live-Test einmal dokumentieren, ob sich Browser- und Tool-Sitzung gegenseitig ablösen. [Kontoabgleich](01-machbarkeit.md#2-konto-und-lesevertrag)
 
 ## P3 – Kalender, Mitteilungen und Dateien
 
-- **Umsetzen.** Die bestätigten GET-Endpunkte für Termine, Brett, Postfach und Anhänge ansprechen. Upstream-Antworten auf die im [Tool-Vertrag](../tool-schnittstelle.md) beschriebenen Modelle abbilden. Für Listen die tatsächlich geprüfte Reichweite zurückgeben. Das Konto ergibt sich aus der autorisierten Installation. Vor einem Detail oder Download die Nachricht und ihre Anhangszuordnung im sichtbaren Kontext auflösen.
+- **Umsetzen.** Client B spricht die bestätigten GET-Endpunkte für Termine, Brett, Postfach und Anhänge an und liefert typisierte Daten. Die Integration bildet sie auf die im [Tool-Vertrag](../tool-schnittstelle.md) beschriebenen Modelle ab. Für die quellenübergreifende Suche Titel und Anhangsnamen im begrenzt geprüften Ausschnitt filtern. Für Listen und Suche die tatsächliche Reichweite zurückgeben. Das Konto ergibt sich aus der autorisierten Installation. Vor einem Detail oder Download die Nachricht und ihre Anhangszuordnung im sichtbaren Kontext auflösen.
 - **Review.** Fixtures für Monatswechsel, Schließtag, Feiertag, mehrtägigen Termin, leere Liste, Folgeseite, beschädigte Antwort, zwei Kinder und fehlenden Anhang. Der Client verwechselt einen Fehler oder eine abgeschnittene Seite nicht mit einem vollständigen leeren Ergebnis. Eine fremde oder veraltete Anhangsreferenz führt nicht zum direkten Download-Endpunkt. Ein vollständiger berechtigter Anhang entspricht byteweise dem Quell-Fixture.
 - **Ergebnis.** Vergleichsprotokoll für einen Terminzeitraum, eine Brettmitteilung, eine persönliche Nachricht und je einen Anhang, soweit verfügbar. Beim echten Postfachabruf Lesestatus und Rückmeldestatus vor und nach dem Aufruf vergleichen. Bei Abweichungen die API-Referenz und die betroffenen Tests korrigieren.
 
 ## P4 – CLI und MCP-Adapter
 
-- **Umsetzen.** Vier Lesetools mit klaren Eingabe- und Ausgabeschemas. Lokale CLI-Entsprechungen verwenden dieselben Dienste. Streamable HTTP über einen `/mcp`-Endpunkt. Lokales stdio kann hinzukommen, wenn es denselben Tool-Katalog ohne zweite Sitzungslogik verwendet. Der bestätigte Dateipfad transportiert die Originalbytes getrennt von Anzeigename, Typ und Fehlerfeldern.
+- **Umsetzen.** Vier Lesetools mit klaren Eingabe- und Ausgabeschemas. Anwendungsfälle, Beschreibungen und Rollen der MCP-Funktionen liefert der [MCP-Entwurf](../mcp-design.md#vier-tools-für-die-erste-version). Lokale CLI-Entsprechungen verwenden dieselben Dienste. Streamable HTTP über einen `/mcp`-Endpunkt. Lokales stdio kann hinzukommen, wenn es denselben Tool-Katalog ohne zweite Sitzungslogik verwendet. Der bestätigte Dateipfad transportiert die Originalbytes getrennt von Anzeigename, Typ und Fehlerfeldern.
 - **Review.** Tool-Liste, Eingabeprüfung, Struktur, Pagination, Teilfehler und Berechtigung am laufenden Adapter prüfen. Eine Referenz aus der CLI-Liste bleibt für einen separaten CLI-Detailaufruf nutzbar. Tests prüfen beim HTTP-Pfad auch unberechtigte Zugriffe und unzulässige Host-/Origin-Werte. Bei fehlender Dateierlaubnis werden keine Bytes in einem Fehler oder Log ausgegeben.
-- **Ergebnis.** Ein automatisierter Connector-Test ruft die vier Werkzeuge per MCP auf. CLI und MCP stimmen für dieselben künstlichen Daten überein. Das Modell kann in einem normalen Chat den konkreten Anhang zu einer gelisteten Nachricht anfordern.
+- **Ergebnis.** Ein automatisierter Connector-Test ruft die vier Werkzeuge per MCP auf. CLI und MCP stimmen für dieselben künstlichen Daten überein. Ein separates Modell-Review zeigt im normalen Chat, ob der Assistent die passenden Quellen abfragt, das konkrete Original findet und Teilergebnisse korrekt einordnet. [Modellfälle](../mcp-design.md#umsetzung-und-abnahme)
 
 ## P5 – Container und CI
 

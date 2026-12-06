@@ -11,6 +11,7 @@ Geplant sind ein quelloffener TypeScript-API-Client, ein darauf aufbauender MCP-
 | [Recherche](recherche.md) | Anbieterquellen, Home Assistant, Kalenderexport, alternative Zugänge und Aussagekraft der Quellen |
 | [KitaPlus-API](kitaplus-api.md) | Backend, Anmeldung, Lese-Endpunkte, Datenformate und offene Prüfungen |
 | [Architektur](architektur.md) | Bausteine für Datenzugriff, lokale CLI, MCP, Sitzungsverwaltung und Betrieb |
+| [MCP-Design](mcp-design.md) | Recherche, Elternfragen, Zusammenspiel der Tools, Dateikontext und Modell-Review |
 | [Tool-Schnittstelle](tool-schnittstelle.md) | Entwurf für CLI und MCP mit Eingaben, Ergebnissen und Fehlern |
 | [MCP-Transporte und ChatGPT](mcp-betrieb.md) | Aktueller Standard, lokaler Einstieg, privater Tunnel und öffentliche HTTPS-Variante |
 | [Docker und Veröffentlichung](docker-betrieb.md) | Generisches Image, Sitzungsdaten, Konfiguration, Netzwerk und Release-Abnahme |

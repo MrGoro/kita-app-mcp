@@ -19,10 +19,10 @@ flowchart LR
 | Baustein | Verantwortung |
 |---|---|
 | API-Client (`packages/client`) | Eigenständig nutzbare Bibliothek für HTTP, typisierte Daten, Sitzung und Erneuerung, Paginierung sowie bytegetreuen Download. Die Ausgabe für einen bestimmten MCP-Host wird im MCP-Paket umgesetzt. |
-| Fachlogik im MCP-Paket | Verwaltet den Abfrageumfang, bereitet Kalender, Mitteilungen und Rückmeldungen auf und prüft, ob ein Dokument zu einer sichtbaren Mitteilung gehört. CLI und MCP teilen diese Logik. |
+| Fachlogik im MCP-Paket | Bündelt Upstream-Aufrufe, bereitet Kalender und Rückmeldungen auf, durchsucht Brett und Postfach im geprüften Ausschnitt und überprüft die Zuordnung sichtbarer Anhänge. CLI und MCP teilen diese Logik. |
 | Dateiübergabe im MCP-Paket | Übergibt Originalbytes, Dateiname und MIME-Typ über den bestätigten Pfad an den aufrufenden Host. Ein fehlgeschlagener Dateiaufruf lässt die Mitteilung weiterhin abrufbar. |
 | CLI im MCP-Paket | Start, lokale Anmeldung, Sitzungsstatus und Abruf zum Abgleich mit der PWA. Ein expliziter Download kann ein Original lokal speichern. |
-| MCP (`packages/mcp`) | Registriert Tools, validiert Eingaben und verwaltet die Transport- und Zugriffsschicht. Lokale und entfernte Clients erhalten denselben fachlichen Vertrag. |
+| MCP (`packages/mcp`) | Registriert Tools für Elternfragen, verwaltet Transport und Zugriff und liefert strukturierte, belegbare Ergebnisse für die Folgeaufrufe und Antworten des Modells. Lokale und entfernte Clients erhalten denselben fachlichen Vertrag. [MCP-Design](mcp-design.md) |
 | Betrieb | Lokaler Node-Start oder dauerhaft laufender Docker-Dienst. Konfiguration, Schlüssel und Sitzungsdateien kommen zur Laufzeit hinzu. [Docker-Betrieb](docker-betrieb.md) |
 
 ## Sitzungsverwaltung

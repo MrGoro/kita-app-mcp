@@ -16,7 +16,7 @@ Termine und Schließtage, Schwarzes Brett und persönliches Postfach mit Volltex
 1. **Dateipfad und Konto prüfen.** Die native Übergabe mit künstlichen Dateien im privaten ChatGPT-Plugin zuerst nachweisen. Beim Live-Test am Eltern-Zugang Anmeldeverfahren, Session-Konflikt, Module und übliche Dateiformate überprüfen.
 2. **Erste Version.** TypeScript-API-Client, CLI und MCP mit Kalender, Mitteilungen und Originaldateien. Lokal und im Container denselben Dienst prüfen. ChatGPT Web und mobil über einen privaten Tunnel abnehmen. Falls die KitaPlus-Anmeldung eine bestehende PWA-Sitzung ablöst, ist ein zusätzlich von der Einrichtung freigeschaltetes Elternkonto eine Option für den Dauerbetrieb.
 3. **Open-Source-Release.** Beide Pakete und das Docker-Image mit versionierten Artefakten, synthetischen Testdaten und generischer Anleitung zum lokalen und selbst betriebenen Start vorbereiten. [Docker und Veröffentlichung](docker-betrieb.md)
-4. **Gezielte Erweiterungen.** Abwesenheiten mit Vorschau und geprüfter Übermittlung. Für Verpflegung zuerst bereits gebuchte Tage und Kontostand, dann Essensbuchung. Ob Abwesenheiten vor oder nach dem lesenden Verpflegungsmodul kommen, kann anhand des Nutzens entschieden werden. [Fachplan für Abwesenheiten und Verpflegung](folgefunktionen.md)
+4. **Gezielte Erweiterungen.** Zuerst lesende Verpflegungsdaten. Parallel lässt sich mit künstlichen Daten die Nutzerfreigabe für spätere Schreibwerkzeuge prüfen. Abwesenheit und Essensbuchung erhalten jeweils Vorschau, geprüfte Übermittlung und Rückprüfung. Die Reihenfolge zwischen den beiden Schreibfunktionen richtet sich nach den belegten Kita-Regeln und ihrem Nutzen. [Fachplan für Abwesenheiten und Verpflegung](folgefunktionen.md#reihenfolge-und-abnahme)
 
 ## Abnahmekriterien
 

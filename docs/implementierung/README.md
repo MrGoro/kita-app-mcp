@@ -6,6 +6,7 @@ Hier liegen die Arbeitspläne für die [erste Version und ihre Ausbaustufen](../
 - [02 – Erste Version von Client, MCP und Docker-Image](02-erste-version.md)
 - [03 – Repository, Testtunnel und private Inbetriebnahme](03-infrastruktur.md)
 - [04 – Arbeitsübergabe und Review](04-review.md)
+- [05 – Eigenständiger API-Client für einen parallelen Arbeitsauftrag](05-api-client.md)
 
 ## Abhängigkeiten und Basis-Image
 
