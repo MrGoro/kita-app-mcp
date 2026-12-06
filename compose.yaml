@@ -1,0 +1,21 @@
+services:
+  kitaplus-mcp:
+    image: ${KITAPLUS_IMAGE:-kitaplus-mcp:dev}
+    build:
+      context: .
+    platform: linux/amd64
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      KITAPLUS_BIND_HOST: "0.0.0.0"
+      KITAPLUS_MCP_HOSTS: kitaplus-mcp
+      KITAPLUS_MCP_TOKEN_FILE: /run/secrets/mcp_token
+    secrets:
+      - mcp_token
+
+secrets:
+  mcp_token:
+    file: ${KITAPLUS_MCP_TOKEN_FILE:-.local/mcp-token}

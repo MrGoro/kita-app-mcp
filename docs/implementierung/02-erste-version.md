@@ -1,18 +1,18 @@
 # Umsetzungsplan für die erste Version
 
-Status geplant. Die erste Version liefert Termine, Schließtage, Schwarzes Brett, persönliches Postfach und unveränderte Originalanhänge im ChatGPT-Modellkontext. Sie läuft als TypeScript-CLI/MCP und als ein Docker-Image für `linux/amd64`. Abwesenheiten und Verpflegung stehen im [Folgeplan](../folgefunktionen.md).
+Die erste Version soll Termine, Schließtage, Schwarzes Brett, persönliches Postfach und unveränderte Originalanhänge im ChatGPT-Modellkontext liefern. Sie läuft als TypeScript-CLI/MCP und als ein Docker-Image für `linux/amd64`. Abwesenheiten und Verpflegung stehen im [Folgeplan](../folgefunktionen.md).
 
 ## Reihenfolge
 
-| Paket | Ergebnis | Abhängigkeit |
-|---|---|---|
-| P0 | Repository, Workspaces und lokale Prüfkommandos | Plan |
-| P1 | Synthetischer Nachweis für Originaldateien in ChatGPT | P0, Infrastruktur I1 |
-| P2 | KitaPlus-Sitzung, Transport und interaktive Anmeldung | P0 |
-| P3 | Kalender und Nachrichten inklusive Referenzen und Originaldownload | P2 |
-| P4 | CLI und produktiver MCP-Adapter | P3, für Originaldateien Ergebnis aus P1 |
-| P5 | Container, Compose und CI-Prüfung | P0, für die vollständige Abnahme P4 |
-| P6 | Private Inbetriebnahme und Release-Kandidat | P1, P4, P5, Infrastruktur I2–I3 |
+| Paket | Ergebnis | Abhängigkeit | Stand |
+|---|---|---|---|
+| P0 | Repository, Workspaces und lokale Prüfkommandos | Plan | Lokal umgesetzt. |
+| P1 | Synthetischer Nachweis für Originaldateien in ChatGPT | P0, Infrastruktur I1 | Bytegenaue MCP-Übertragung lokal geprüft. Web und mobil offen. |
+| P2 | KitaPlus-Sitzung, Transport und interaktive Anmeldung | P0 | Nächstes Implementierungspaket neben I1. |
+| P3 | Kalender und Nachrichten inklusive Referenzen und Originaldownload | P2 | Geplant. |
+| P4 | CLI und produktiver MCP-Adapter | P3, für Originaldateien Ergebnis aus P1 | Geplant. |
+| P5 | Container, Compose und CI-Prüfung | P0, für die vollständige Abnahme P4 | Compose und Image mit synthetischen Daten geprüft. Sitzungsbetrieb folgt mit P4. |
+| P6 | Private Inbetriebnahme und Release-Kandidat | P1, P4, P5, Infrastruktur I2–I3 | Geplant. |
 
 P1, P2 und das lokale Containergerüst können aus P0 unabhängig beginnen. Sie brauchen getrennte Diffs, falls sie gleichzeitig bearbeitet werden. Für Kalender und Nachrichten muss der ChatGPT-Dateipfad noch nicht geklärt sein. Der vollständige Release-Kandidat braucht den Web- und Mobilnachweis.
 

@@ -1,6 +1,6 @@
 # Infrastruktur und Inbetriebnahme
 
-Status geplant. Die Infrastruktur besteht aus Repository und Build, einem isolierten ChatGPT-Testaufbau und dem späteren privaten Dauerbetrieb. Das öffentliche Repository liefert generische Build- und Compose-Dateien. Konkrete Zielsysteme, Konten und Secrets bleiben in einer getrennten Betreiberkonfiguration.
+Die Infrastruktur besteht aus Repository und Build, einem isolierten ChatGPT-Testaufbau und dem späteren privaten Dauerbetrieb. Das Repository liefert generische Build- und Compose-Dateien. Konkrete Zielsysteme, Konten und Secrets bleiben in einer getrennten Betreiberkonfiguration.
 
 ## I0 – Repository und CI
 
@@ -9,6 +9,8 @@ Status geplant. Die Infrastruktur besteht aus Repository und Build, einem isolie
 3. Den Release-Workflow separat aufsetzen. Nach erfolgreicher Abnahme erzeugt er aus demselben Commit npm-Tarballs und ein amd64-Image. Für GitHub ist GHCR der vorgeschlagene Weg. Der Publish-Job erhält die Schreibrechte für seine Registry. Die private Betriebsumgebung verwendet eine Versionsreferenz mit geprüftem Digest.
 
 **Abnahme.** Ein frischer Checkout und die CI prüfen denselben Quellstand. Ein PR kann ohne Betriebssecrets geprüft werden. Der Release-Kandidat lässt sich bauen, bevor Registry- und Veröffentlichungsschritte ausgeführt werden. [GitHub-Anleitung zum Image-Publishing](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images)
+
+Der [CI-Workflow](../../.github/workflows/ci.yml) baut beide Workspaces und führt die synthetischen Tests auf `ubuntu-24.04` aus. Der [Container-Smoketest](../../scripts/smoke-container.sh) prüft zusätzlich Architektur, Benutzer, Healthcheck, Bearer-Zugriff sowie bytegenauen Anhangstransport. Registry und Release sind erst zur MVP-Abnahme erforderlich.
 
 ## I1 – Privater ChatGPT-Test mit synthetischen Dateien
 
