@@ -1,0 +1,22 @@
+{
+  "name": "kitaplus-client",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TypeScript client for the KitaPlus parent app",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": "^26.14.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

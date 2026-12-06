@@ -1,0 +1,16 @@
+node_modules/
+dist/
+*.tsbuildinfo
+*.tgz
+.DS_Store
+.env
+.env.*
+!.env.example
+.npmrc
+.local/
+data/
+secrets/
+*.pem
+*.key
+compose.override.yaml
+compose.override.yml

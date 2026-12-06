@@ -1,0 +1,21 @@
+{
+  "name": "kitaplus-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "packageManager": "npm@12.2.3",
+  "engines": {
+    "node": "^26.14.0",
+    "npm": "^12.2.3"
+  },
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "npm run build && node --test"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
+  }
+}
