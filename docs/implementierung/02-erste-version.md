@@ -11,7 +11,7 @@ Die erste Version soll Termine, Schließtage, Schwarzes Brett, persönliches Pos
 | P2 | KitaPlus-Sitzung, Transport und interaktive Anmeldung | P0 | Nächstes Implementierungspaket neben I1. |
 | P3 | Kalender und Nachrichten inklusive Referenzen und Originaldownload | P2 | Geplant. |
 | P4 | CLI und produktiver MCP-Adapter | P3, für Originaldateien Ergebnis aus P1 | Geplant. |
-| P5 | Container, Compose und CI-Prüfung | P0, für die vollständige Abnahme P4 | Compose und Image mit synthetischen Daten geprüft. Sitzungsbetrieb folgt mit P4. |
+| P5 | Container, Compose und CI-Prüfung | P0, für die vollständige Abnahme P4 | GitHub Actions baut und testet den Container und veröffentlicht den geprüften Entwicklungsstand auf GHCR. Sitzungsbetrieb folgt mit P4. |
 | P6 | Private Inbetriebnahme und Release-Kandidat | P1, P4, P5, Infrastruktur I2–I3 | Geplant. |
 
 P1, P2 und das lokale Containergerüst können aus P0 unabhängig beginnen. Sie brauchen getrennte Diffs, falls sie gleichzeitig bearbeitet werden. Für Kalender und Nachrichten muss der ChatGPT-Dateipfad noch nicht geklärt sein. Der vollständige Release-Kandidat braucht den Web- und Mobilnachweis.
@@ -50,7 +50,7 @@ P1, P2 und das lokale Containergerüst können aus P0 unabhängig beginnen. Sie 
 
 - **Umsetzen.** Ein Dockerfile für `linux/amd64`, minimale Build-Kontext-Dateien, generisches Compose-Beispiel und Health-Endpunkte. Lauf als unprivilegierter Benutzer und persistenter Sitzungszustand in einem Volume. PR-Prüfungen führen reproduzierbaren Installationsschritt, Build, Typprüfung, Tests und einen Image-Smoketest mit künstlichen Daten aus. [Docker-Abnahme](../docker-betrieb.md#abnahme-vor-dem-tag)
 - **Review.** Aus einem frischen Checkout bauen. Architektur, Bindings und Dateirechte prüfen. Bei Neustart bzw. Containerwechsel bleiben nur die vorgesehenen Sitzungsdaten erhalten. Mithilfe einer künstlichen Sitzung zeigen, dass abgelaufener Zustand verständlich gemeldet wird. Produkttokens und private Konfiguration sind für Build und Tests entbehrlich.
-- **Ergebnis.** Lokal startbares, versionierbares Image und ein verifizierter Compose-Start. CI erzeugt prüfbare Artefakte. Registry-Veröffentlichung und privates Deployment folgen ihren eigenen Schritten.
+- **Ergebnis.** Verifizierter Compose-Start und ein geprüftes Entwicklungsimage aus GHCR. Der öffentliche Release und das private Deployment folgen in P6.
 
 ## P6 – Betrieb und Release-Abnahme
 

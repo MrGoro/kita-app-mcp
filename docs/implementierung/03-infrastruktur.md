@@ -4,13 +4,12 @@ Die Infrastruktur besteht aus Repository und Build, einem isolierten ChatGPT-Tes
 
 ## I0 – Repository und CI
 
-1. Mit [P0](02-erste-version.md#p0--repository-und-prüfkommandos) den lokalen Quellstand unter Git verwalten. Wenn GitHub als Remote feststeht, erhält das Projekt ein eigenes Repository. Der erste Remote-Stand kann bis zur Veröffentlichung privat bleiben.
-2. Einen PR-Workflow anlegen. Er installiert mit Lockfile, führt Build, Typprüfung und synthetische Tests aus. Nach [P5](02-erste-version.md#p5--container-und-ci) kommen ein Build für `linux/amd64` und ein Container-Smoketest dazu. Dafür einen nativen amd64-Runner oder den Zielhost verwenden. Der PR-Workflow braucht Leserechte am Repository.
-3. Den Release-Workflow separat aufsetzen. Nach erfolgreicher Abnahme erzeugt er aus demselben Commit npm-Tarballs und ein amd64-Image. Für GitHub ist GHCR der vorgeschlagene Weg. Der Publish-Job erhält die Schreibrechte für seine Registry. Die private Betriebsumgebung verwendet eine Versionsreferenz mit geprüftem Digest.
+1. Das GitHub-Repository enthält seit [P0](02-erste-version.md#p0--repository-und-prüfkommandos) den Quellstand.
+2. Der [CI-Workflow](../../.github/workflows/ci.yml) installiert mit Lockfile, prüft Typen und führt die synthetischen Tests auf `ubuntu-24.04` aus. Der [Container-Smoketest](../../scripts/smoke-container.sh) prüft für den Build zusätzlich Architektur, Benutzer, Healthcheck, Bearer-Zugriff und bytegenauen Anhangstransport.
+3. Nach erfolgreichen Tests auf `main` erhält der Publish-Job dasselbe geprüfte Image aus dem Build-Job. Er veröffentlicht es auf GHCR und prüft den Pull anhand des Registry-Digests. Der Build-Job und Pull Requests laufen mit Leserechten. Der private Betrieb verwendet die geprüfte Digest-Referenz.
+4. Nach der MVP-Abnahme folgt der versionierte Release mit npm-Tarballs und einem passenden amd64-Image.
 
-**Abnahme.** Ein frischer Checkout und die CI prüfen denselben Quellstand. Ein PR kann ohne Betriebssecrets geprüft werden. Der Release-Kandidat lässt sich bauen, bevor Registry- und Veröffentlichungsschritte ausgeführt werden. [GitHub-Anleitung zum Image-Publishing](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images)
-
-Der [CI-Workflow](../../.github/workflows/ci.yml) baut beide Workspaces und führt die synthetischen Tests auf `ubuntu-24.04` aus. Der [Container-Smoketest](../../scripts/smoke-container.sh) prüft zusätzlich Architektur, Benutzer, Healthcheck, Bearer-Zugriff sowie bytegenauen Anhangstransport. Registry und Release sind erst zur MVP-Abnahme erforderlich.
+**Abnahme.** Der CI-Lauf prüft einen frischen Checkout ohne Betriebssecrets. Bei einem Push auf `main` enthält die Zusammenfassung des Publish-Jobs die auf GHCR geprüfte Image-Referenz. [GitHub-Anleitung zum Image-Publishing](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images)
 
 ## I1 – Privater ChatGPT-Test mit synthetischen Dateien
 

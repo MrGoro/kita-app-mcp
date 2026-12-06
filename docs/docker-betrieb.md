@@ -17,9 +17,13 @@ Das Docker-Image gehört zur ersten Version. Es enthält den TypeScript-API-Clie
 
 [Offizielles Node.js-Image](https://hub.docker.com/_/node) · [Docker Build Best Practices](https://docs.docker.com/build/building/best-practices/) · [Compose-Secrets](https://docs.docker.com/compose/how-tos/use-secrets/)
 
-## Öffentlicher Release
+## GitHub Actions und GHCR
 
-Vorgesehen sind ein TypeScript-Monorepo unter MIT, separat installierbare npm-Pakete und ein OCI-Image mit denselben Versionstags. GHCR ist der vorgeschlagene Registry-Standard, sofern das öffentliche Repository auf GitHub liegt. Offene Paket- und Imagenamen werden beim Release festgelegt. Eine generische Compose-Vorlage kann zunächst lokal bauen. Für ein registriertes Release verwendet sie einen expliziten Versions-Tag.
+Der [Workflow](../.github/workflows/ci.yml) baut das `linux/amd64`-Image auf GitHub Actions und führt den Container-Smoketest für Pull Requests und `main` aus. Ein separater Publish-Job übernimmt auf `main` genau das geprüfte Image aus dem CI-Artefakt und verwendet das interne `GITHUB_TOKEN` für GHCR. Er prüft den Abruf per Digest und vergleicht die Image-ID mit dem geprüften Build.
+
+Der Registry-Pfad leitet sich aus dem jeweiligen GitHub-Repository ab. `main` führt zum aktuellen geprüften Entwicklungsstand. `sha-<vollständiger Commit-SHA>` ordnet das Image einem Quellstand zu. Für Betrieb und Rückrollen eignet sich die vollständige Digest-Referenz aus der Zusammenfassung des Publish-Jobs. [Start mit Compose](../README.md#image-aus-ghcr-starten)
+
+Für den öffentlichen MVP-Release sind passende Versionstags für die npm-Pakete und das OCI-Image vorgesehen.
 
 Die Anleitung arbeitet mit einem leeren lokalen Checkout und dokumentiert Anmeldung, Volume, Portbindung, Update und erneute Anmeldung. Das Beispiel für einen privaten Tunnel ist ein optionaler Bestandteil. Öffentliche Dateien, Container-Layer und Release-Artefakte enthalten ausschließlich synthetische Beispiele, neutrale Servicenamen und Platzhalter. Private Hostnamen, Verzeichnisse, Konten, Live-Logs und eigene Deployments werden außerhalb des Repositorys geführt.
 
