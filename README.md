@@ -13,7 +13,7 @@ npm run typecheck
 npm test
 ```
 
-`npm test` kompiliert beide Workspaces und prüft den MCP-Transport über stdio und Streamable HTTP. Der API-Client exportiert bereits den Backend-Ursprung. Anmeldung und Datenabruf folgen im [Umsetzungsplan](docs/implementierung/02-erste-version.md).
+`npm test` kompiliert beide Workspaces und prüft den MCP-Transport über stdio und Streamable HTTP. `npm run verify:originals` prüft beide synthetischen Originale mit dem offiziellen MCP-Client, Hash, Größe und Antwortkanal; `npm run verify:originals:large` ergänzt ein größeres PDF bis unter das Tunnel-Limit. Der API-Client exportiert bereits den Backend-Ursprung. Anmeldung und Datenabruf folgen im [Umsetzungsplan](docs/implementierung/02-erste-version.md). Der private ChatGPT-Test ist im [P1/I1-Prüfprotokoll](docs/implementierung/07-p1-i1-pruefprotokoll.md) vorbereitet.
 
 ## Synthetischen MCP-Dienst starten
 

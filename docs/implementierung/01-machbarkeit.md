@@ -24,7 +24,9 @@ Das Testtool heißt `kita_test_get_original`. Es nimmt das Format `pdf` oder `do
 | PDF | Text, Tabelle, reine Bildseite und Abschlussvermerk auf der letzten Seite | 17.839 | `e2dfb138b534d1d6fac9a2f85707b5e63a10a41a4da6b4abc8fe93fee4b2dd9c` |
 | DOCX | Text, Tabelle und Abschlussvermerk im letzten Abschnitt | 36.926 | `e96c2747ad41096c5ba8c21e92ff3e5361268077082c71946d776450fb896899` |
 
-Die Hashes stimmen über stdio, lokales Streamable HTTP und Streamable HTTP im amd64-Container. Die PDF-Bildseite besitzt keine Textschicht. Die ChatGPT-Probe soll die Abholcodes aus den Tabellen, die Werkstatt-Nummer aus der PDF-Bildseite und die Abschlussvermerke aus beiden Dokumenten abfragen. Die erwarteten Werte stehen ausschließlich in den Dateien. Obergrenzen und die optionale MCP-App-Brücke sind noch offen. [Startanleitung](../../README.md#synthetischen-mcp-dienst-starten)
+Die Hashes stimmen über stdio, lokales Streamable HTTP und Streamable HTTP im amd64-Container. Die PDF-Bildseite besitzt keine Textschicht. Die ChatGPT-Probe soll die Abholcodes aus den Tabellen, die Werkstatt-Nummer aus der PDF-Bildseite und die Abschlussvermerke aus beiden Dokumenten abfragen. Die erwarteten Werte stehen ausschließlich in den Dateien.
+
+Der Nachweis lässt sich mit `npm run verify:originals` reproduzieren. Der Befehl prüft beide Dateien über stdio und Streamable HTTP mit dem offiziellen MCP-Client, misst die exakte HTTP-JSON-RPC-Antwort und stellt sicher, dass die Prüfwerte nicht in Tool-Metadaten oder `structuredContent` stehen. Beobachtet: PDF 17.839 B, Antwort 24.038 B; DOCX 36.926 B, Antwort 49.600 B; Antwortkanal jeweils `content[0].resource.blob`. `npm run verify:originals:large` prüft zusätzlich ein aus dem PDF erzeugtes, etwa 6,1 MB großes Original; die Antwort lag mit rund 8,14 MB unter dem 10-MiB-Tunnel-Limit. Die Host-Prüfung in ChatGPT Web und mobil ist offen; Einrichtung, Prompts und Matrix stehen im [P1/I1-Prüfprotokoll](07-p1-i1-pruefprotokoll.md). Obergrenzen und die optionale MCP-App-Brücke bleiben bis zur beobachteten Host-Prüfung offen. [Startanleitung](../../README.md#synthetischen-mcp-dienst-starten)
 
 ## 2. Konto und Lesevertrag
 

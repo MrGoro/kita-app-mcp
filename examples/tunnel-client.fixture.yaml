@@ -1,0 +1,33 @@
+# Generisches Profil für einen privaten Secure MCP Tunnel zum synthetischen
+# Fixture-Dienst. Kopie außerhalb des Repositories verwenden. Keine Tokens,
+# Tunnel-IDs oder Kontodaten in diese Datei schreiben.
+#
+# Benötigte Umgebung beim Start:
+#   CONTROL_PLANE_TUNNEL_ID=tunnel_...
+#   CONTROL_PLANE_API_KEY=...            # Runtime-Key, nur im Operator-Shell
+#   KITAPLUS_MCP_AUTHORIZATION=Bearer ... # interner Dienstschlüssel
+#
+# Host-lokaler Dienst: npm run build && node packages/mcp/dist/cli.js fixture serve
+# Compose-Dienst:      url auf http://kitaplus-mcp:3000/mcp ändern.
+config_version: 1
+control_plane:
+  base_url: https://api.openai.com
+  # tunnel_id und api_key werden aus CONTROL_PLANE_TUNNEL_ID bzw.
+  # CONTROL_PLANE_API_KEY gelesen. Nicht als Literal eintragen.
+log:
+  level: info
+  format: struct-text
+health:
+  listen_addr: 127.0.0.1:8080
+admin_ui:
+  open_browser: false
+mcp:
+  server_urls:
+    - channel: main
+      url: http://127.0.0.1:3000/mcp
+  # Der Fixture-Dienst verlangt einen Bearer-Token. Der Wert wird zur Laufzeit
+  # aus der Umgebung aufgelöst und erscheint nicht in argv oder im Profil.
+  extra_headers:
+    Authorization: env:KITAPLUS_MCP_AUTHORIZATION
+  oauth_discovery: disabled
+  startup_wait_timeout: 10s

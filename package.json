@@ -12,7 +12,9 @@
   "scripts": {
     "build": "npm run build --workspaces",
     "typecheck": "npm run typecheck --workspaces",
-    "test": "npm run build && node --test"
+    "test": "npm run build && node --test",
+    "verify:originals": "node scripts/verify-originals.mjs",
+    "verify:originals:large": "node scripts/verify-originals.mjs --large"
   },
   "devDependencies": {
     "@types/node": "26.6.11",

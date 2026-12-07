@@ -7,7 +7,7 @@ Die erste Version soll Termine, Schließtage, Schwarzes Brett, persönliches Pos
 | Paket | Ergebnis | Abhängigkeit | Stand |
 |---|---|---|---|
 | P0 | Repository, Workspaces und lokale Prüfkommandos | Plan | Lokal umgesetzt. |
-| P1 | Synthetischer Nachweis für Originaldateien in ChatGPT | P0, Infrastruktur I1 | Bytegenaue MCP-Übertragung lokal geprüft. Web und mobil offen. |
+| P1 | Synthetischer Nachweis für Originaldateien in ChatGPT | P0, Infrastruktur I1 | Bytegenaue MCP-Übertragung und lokale Envelope-Grenze geprüft. Web und mobil offen; [Prüfprotokoll](07-p1-i1-pruefprotokoll.md) vorbereitet. |
 | P2 | KitaPlus-Sitzung, Transport und interaktive Anmeldung | P0 | Nächstes Implementierungspaket neben I1. |
 | P3 | Kalender und Nachrichten inklusive Referenzen und Originaldownload | P2 | Geplant. |
 | P4 | CLI und produktiver MCP-Adapter | P3, für Originaldateien Ergebnis aus P1 | Geplant. |

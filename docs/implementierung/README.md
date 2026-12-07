@@ -9,6 +9,7 @@ Hier liegen die Arbeitspläne für die [erste Version und ihre Ausbaustufen](../
 - [05 – Eigenständiger API-Client für einen parallelen Arbeitsauftrag](05-api-client.md)
 - [Kopierfertiger Auftrag für den API-Client](auftrag-api-client.txt)
 - [06 – Review des API-Clients und nächste Arbeitspakete](06-client-review-und-weiterarbeit.md)
+- [07 – P1/I1-Prüfprotokoll für Originaldateien und privaten Testtunnel](07-p1-i1-pruefprotokoll.md)
 
 ## Abhängigkeiten und Basis-Image
 

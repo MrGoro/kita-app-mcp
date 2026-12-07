@@ -14,10 +14,12 @@ const fixtures = {
   pdf: {
     mimeType: "application/pdf",
     sha256: "e2dfb138b534d1d6fac9a2f85707b5e63a10a41a4da6b4abc8fe93fee4b2dd9c",
+    checkValues: ["LINDENKARTE-472", "KIWI-38", "AHORN-62", "SANDUHR-905", "ABENDSEGEL-748"],
   },
   docx: {
     mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     sha256: "e96c2747ad41096c5ba8c21e92ff3e5361268077082c71946d776450fb896899",
+    checkValues: ["WIESENBRIEF-481", "WALNUSS-263", "ZITRONE-614", "NEBELLICHT-327"],
   },
 };
 
@@ -27,8 +29,11 @@ async function assertOriginalDocuments(t, transport) {
   await client.connect(transport);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map((tool) => tool.name), ["kita_test_get_original"]);
+  const toolMetadata = JSON.stringify(tools);
+  const allCheckValues = Object.values(fixtures).flatMap(({ checkValues }) => checkValues);
+  assert.ok(allCheckValues.every((value) => !toolMetadata.includes(value)), "Tool metadata leaks a document check value.");
 
-  for (const [format, { mimeType, sha256 }] of Object.entries(fixtures)) {
+  for (const [format, { mimeType, sha256, checkValues }] of Object.entries(fixtures)) {
     const result = await client.callTool({ name: "kita_test_get_original", arguments: { format } });
     const call = result.content[0];
     assert.equal(result.isError, undefined);
@@ -37,9 +42,13 @@ async function assertOriginalDocuments(t, transport) {
     const bytes = Buffer.from(call.resource.blob, "base64");
     const filename = `original.${format}`;
     assert.deepEqual(result.structuredContent, { filename, mimeType, size: bytes.length });
+    assert.deepEqual(Object.keys(result.structuredContent).sort(), ["filename", "mimeType", "size"]);
+    assert.ok(checkValues.every((value) => !JSON.stringify(result.structuredContent).includes(value)));
     assert.equal(call.resource.uri, `fixture://documents/${filename}`);
     assert.equal(call.resource.mimeType, mimeType);
+    assert.equal(call.resource.blob.length, Math.ceil(bytes.length / 3) * 4);
     assert.equal(createHash("sha256").update(bytes).digest("hex"), sha256);
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) < 10 * 1024 * 1024, "Response exceeds the tunnel limit.");
   }
 }
 
