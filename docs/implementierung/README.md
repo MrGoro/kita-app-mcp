@@ -11,6 +11,9 @@ Hier liegen die Arbeitspläne für die [erste Version und ihre Ausbaustufen](../
 - [06 – Review des API-Clients und nächste Arbeitspakete](06-client-review-und-weiterarbeit.md)
 - [07 – P1/I1-Prüfprotokoll für Originaldateien und privaten Testtunnel](07-p1-i1-pruefprotokoll.md)
 - [08 – Integrationsreview und Abnahmestand](08-integrationsreview.md)
+- [09 – Mitteilungssuche, Referenzen und Originalabruf](09-mitteilungsdienst.md)
+- [Auftrag für Qwen – Mitteilungssuche, Teil A](auftrag-mitteilungsdienst-a.txt)
+- [Auftrag für Qwen – Referenzen, Details und Originalabruf, Teil B](auftrag-mitteilungsdienst-b.txt)
 
 ## Abhängigkeiten und Basis-Image
 

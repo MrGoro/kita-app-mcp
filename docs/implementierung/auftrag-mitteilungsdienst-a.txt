@@ -1,0 +1,47 @@
+Implement Part A of the KitaPlus message service in this repository.
+
+Start from 716cbc6 or a descendant in a dedicated local branch or worktree.
+Check git status first and preserve unrelated work. Read the Part A section of
+docs/implementierung/09-mitteilungsdienst.md, the message endpoints in
+docs/kitaplus-api.md, and the current client DTOs and page methods. Work through
+implementation, tests, fixes, and a local commit autonomously. Choose simple,
+reversible implementation details yourself.
+
+Deliver one application-level operation in packages/mcp for scanning and
+finding message candidates. Use the existing public getBoardPage and
+getInboxPage methods. Keep top-level board posts and inbox recipients distinct,
+including two recipients of the same inbox message. Exclude rows explicitly
+marked deleted or draft. Keep follow-ups out of the searchable rows and expose
+the top-level scope. Normalize metadata and dates in Europe/Berlin. Use the
+publication date to filter, not the inbox read timestamp. Derive a pending
+confirmation only from explicit confirmation and unanswered flags. Search
+normalized titles and attachment filenames, including an advertised extension.
+Apply optional source, date, and has_attachments filters. Keep bodies, actual
+attachment bytes, and arbitrary upstream fields out of this projection.
+
+Scan a bounded set of pages independently per source. Without a trusted total,
+continue after a short page until an empty page or a bounded stop. Detect a
+repeated page or conflicting totals, including a repeated page that would
+appear to reach total by row count. Never stop based on the dates on a page.
+Sort the inspected hits deterministically across sources. Give each source
+its observed coverage, warnings, and next action if bounded or unavailable.
+Keep hits already read even when the next page or the other source fails. A
+total initial failure is a typed error. An absent module needs actual evidence.
+Keep any source identifiers needed by Part B internal to the application.
+
+Use the existing Node test runner. At least one test must exercise the real
+client over the loopback fake upstream and assert methods and parameters.
+Tests must cover both sources, Unicode/title/filename matches on later pages,
+Berlin date rollover, missing dates, two inbox recipient IDs for one message,
+draft/deleted exclusions, and retention of hits after later failure. Exercise
+both kinds of empty results, repeat and conflicting totals, and the scan cap.
+Check that neither bodies nor raw records leak into the candidate projection
+and no business POST or attachment download happens during a search.
+
+Run npm ci, npm run typecheck and npm test using the pinned toolchain. Fix
+failures, then deliver a local commit, the test outcomes and any upstream
+assumptions. Preserve the existing package and fixture surface. If a changed
+direct dependency is necessary, independently check the latest stable version
+in its official registry and disclose any compatibility-driven deviation.
+Part B handles cursors, opaque references, detail and actual file retrieval.
+Transport adapters, real accounts, tunnels and publishing are separate work.
