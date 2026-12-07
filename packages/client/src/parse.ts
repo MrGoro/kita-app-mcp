@@ -189,16 +189,21 @@ function parseMealDay(value: unknown, context: ParseContext, path: string): Meal
   const meals = offersArray(day.mahlzeitArten, context, `${path}.mahlzeitArten`);
   return {
     date: parseWireDate(day.datum, context, `${path}.datum`),
-    mealTypes: meals.map((meal, index) => parseMealType(meal, context, `${path}.mahlzeitArten[${index}]`)),
+    mealTypes:
+      meals === null
+        ? null
+        : meals.map((meal, index) => parseMealType(meal, context, `${path}.mahlzeitArten[${index}]`)),
     raw: day,
   };
 }
 
 /**
  * An explicit null or empty list means KitaPlus reported no offers for this day or meal type.
- * A missing field is not proof of no offers and stays a schema error.
+ * A missing field is unknown coverage, returned as null, never proof of no offers. A present
+ * non-null non-array value is a schema error.
  */
-function offersArray(value: unknown, context: ParseContext, path: string): unknown[] {
+function offersArray(value: unknown, context: ParseContext, path: string): unknown[] | null {
+  if (value === undefined) return null;
   if (value === null) return [];
   return requiredArray(value, context, path);
 }
@@ -246,9 +251,12 @@ function parseMealType(value: unknown, context: ParseContext, path: string): Mea
     name: optionalString(mealType.name, context, `${path}.name`),
     isOrderable: optionalBoolean(mealType.istBestellbar, context, `${path}.istBestellbar`),
     isCancellable: optionalBoolean(mealType.istAbbestellbar, context, `${path}.istAbbestellbar`),
-    variants: variants.map((variant, index) =>
-      parseMealVariant(variant, context, `${path}.varianten[${index}]`),
-    ),
+    variants:
+      variants === null
+        ? null
+        : variants.map((variant, index) =>
+            parseMealVariant(variant, context, `${path}.varianten[${index}]`),
+          ),
     raw: mealType,
   };
 }

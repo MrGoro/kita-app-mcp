@@ -620,10 +620,12 @@ test("meal orders select the data row by exact kindKitaPlusId match, never by or
                     { id: 9098, name: "Kuchen" },
                   ],
                 },
+                { id: 9102, name: "Kleines Mittagessen" },
               ],
             },
             { datum: "2026-06-16", mahlzeitArten: null },
             { datum: "2026-06-17", mahlzeitArten: [] },
+            { datum: "2026-06-18" },
           ],
         },
       ],
@@ -660,7 +662,7 @@ test("meal orders select the data row by exact kindKitaPlusId match, never by or
   assert.equal(result.row.kindId, 9090, "the row keeps its own kindId, which is not the query kindId");
   assert.equal(result.row.verpflegungskonto.id, 9087, "the row keeps account data for later stages");
 
-  assert.equal(result.days.length, 3, "days come from the matching row, not the first one");
+  assert.equal(result.days.length, 4, "days come from the matching row, not the first one");
   assert.equal(result.days[0].date, "2026-06-11", "T00:00:00 wire values normalize to a strict date");
   assert.equal(result.days[0].raw.datum, "2026-06-11T00:00:00", "raw keeps the wire value");
   const variants = result.days[0].mealTypes[0].variants;
@@ -680,11 +682,27 @@ test("meal orders select the data row by exact kindKitaPlusId match, never by or
   assert.equal(variants[0].raw.bestellung.bestellDatum, "2026-06-06T19:08:55");
   assert.equal(variants[1].isOrderable, null, "unobserved optional fields stay null");
   assert.equal(variants[4].price, null);
+  assert.equal(
+    result.days[0].mealTypes[1].variants,
+    null,
+    "an absent varianten field is unknown coverage, not empty",
+  );
   assert.equal("currency" in variants[0], false, "no currency is synthesized");
   assert.equal(result.days[1].date, "2026-06-16");
   assert.deepEqual(result.days[1].mealTypes, [], "an explicit null mahlzeitArten means no offers");
   assert.equal(result.days[2].date, "2026-06-17");
   assert.deepEqual(result.days[2].mealTypes, [], "an empty mahlzeitArten list means no offers");
+  assert.equal(result.days[3].date, "2026-06-18");
+  assert.equal(
+    result.days[3].mealTypes,
+    null,
+    "an absent mahlzeitArten field is unknown coverage, not empty",
+  );
+  assert.equal(
+    result.days[0].mealTypes[0].variants[0].bookingState,
+    "booked",
+    "earlier active results survive a subsequent incomplete day",
+  );
 });
 
 test("meal order selection needs exactly one matching row and fails safely otherwise", async () => {
@@ -817,13 +835,13 @@ test("malformed meal order responses produce typed errors", async () => {
         /data\[0\]\.tage\[0\]\.datum must be a date as YYYY-MM-DD/.test(error.message),
     },
     {
-      body: { data: [day({ datum: "2026-06-01" })] },
+      body: { data: [day({ datum: "2026-06-01", mahlzeitArten: "none" })] },
       check: (error) =>
         error instanceof UnexpectedResponseError &&
         /data\[0\]\.tage\[0\]\.mahlzeitArten must be an array/.test(error.message),
     },
     {
-      body: { data: [day({ datum: "2026-06-01", mahlzeitArten: [{ id: 1 }] })] },
+      body: { data: [day({ datum: "2026-06-01", mahlzeitArten: [{ id: 1, varianten: 5 }] })] },
       check: (error) =>
         error instanceof UnexpectedResponseError &&
         /mahlzeitArten\[0\]\.varianten must be an array/.test(error.message),

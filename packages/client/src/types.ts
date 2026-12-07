@@ -308,16 +308,16 @@ export interface MealType {
   name: string | null;
   isOrderable: boolean | null;
   isCancellable: boolean | null;
-  /** Empty only for an explicit null or empty `varianten`; a missing field is an error. */
-  variants: MealVariant[];
+  /** `null` when `varianten` is absent (unknown coverage). An explicit null or empty list is empty (no offers). */
+  variants: MealVariant[] | null;
   raw: Readonly<Record<string, unknown>>;
 }
 
 export interface MealDay {
   /** Strict `YYYY-MM-DD` day, normalized from wire values such as `2026-06-11T00:00:00`. null without `datum`. */
   date: string | null;
-  /** Empty only for an explicit null or empty `mahlzeitArten` (no offers); a missing field is an error. */
-  mealTypes: MealType[];
+  /** `null` when `mahlzeitArten` is absent (unknown coverage). An explicit null or empty list is empty (no offers). */
+  mealTypes: MealType[] | null;
   raw: Readonly<Record<string, unknown>>;
 }
 
