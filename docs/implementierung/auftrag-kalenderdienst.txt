@@ -1,0 +1,42 @@
+Implementiere den Kalenderdienst für P3 auf Basis des unabhängig geprüften
+API-Client-Fix-Commits. Lies docs/implementierung/02-erste-version.md P3,
+docs/kitaplus-api.md und docs/tool-schnittstelle.md. Liefere eine fachliche
+Operation, die später dieselben Ergebnisse an CLI und MCP liefert. Verwende
+die öffentlichen Kalenderseiten des Clients. Arbeite auf einem eigenen Branch
+oder Worktree und prüfe vorab, welcher Client-Stand dort vorliegt. Triff
+reversible technische Entscheidungen selbst und behebe reproduzierbare Fehler.
+
+Akzeptiere gültige from/to-Daten als YYYY-MM-DD mit beiden Tagen inklusive,
+maximal 93 Kalendertage in Europe/Berlin und optionalem Filter auf event,
+closure oder holiday. Führe die Monatsseiten zusammen und erfasse Termine,
+die das abgefragte Fenster überlappen. Dedupliziere nur dieselbe Quell-ID
+innerhalb derselben Einrichtung. Erhalte Ganztagsdaten als Kalenderdaten und
+gib bei Uhrzeiten einen verlässlichen UTC-Offset aus. Schließtag und Feiertag
+bleiben getrennte Merkmale und beide können zutreffen. Ein leeres Ergebnis
+erlaubt keine Aussage über Öffnungszeiten oder Betreuung. Bei unbelegtem
+Monatsüberhang oder unklarer Ganztagsgrenze halte die Annahme mit genauer
+Quelle im Vertrag fest und kennzeichne die betroffene Abdeckung im Ergebnis.
+
+Liefere konsistente Sortierung, Quellenbezug und die fachlichen Ergebnisfelder
+aus dem Tool-Vertrag. Gib begrenzt erfasste und fehlerhafte Monatsabrufe in
+coverage und warnings an. Präsentiere schon bestätigte Treffer auch bei einem
+einzelnen ausgefallenen Monat, soweit deren Abdeckung kenntlich bleibt. Bei
+fehlendem total, wiederholten Seiten oder einem Seitenlimit belege das Ende,
+bevor du von vollständiger Abdeckung ausgehst. next_cursor ist null, wenn es
+keine echte Fortsetzung gibt. Gib bei Teilabdeckung einen ausführbaren
+nächsten Schritt an. Unterscheide ungültige Datumsangaben, einen insgesamt
+fehlgeschlagenen Abruf und ein vollständig geprüftes Fenster ohne Termine.
+
+Teste über eine öffentliche Schnittstelle mit synthetischen Daten mindestens
+Monats- und Jahreswechsel, einen mehrtägigen Überschneidungsfall, Übergänge
+Sommer-/Winterzeit, beide Merkmale zugleich, doppelte IDs in derselben und
+verschiedenen Einrichtungen, ein leeres vollständiges Fenster, einen abgebro-
+chenen Monatsabruf und eine unbestätigte bzw. begrenzte Seitennavigation.
+Mindestens ein Test nutzt den echten API-Client gegen den lokalen Fake-Upstream
+und prüft Queries sowie Ergebnis. Verwende die vorhandenen Testwerkzeuge.
+
+Führe npm ci, npm run typecheck und npm test aus. Gib Commit, Nachweis pro Fall
+und die noch mit der PWA abzugleichenden Annahmen ab. Neue oder geänderte direkte
+Abhängigkeiten erfordern einen aktuellen stabilen Versionsnachweis im
+offiziellen Register. Dokumentiere und melde nötige Abweichungen. MCP-Adapter,
+öffentliche Tool-Schemas, Login-UI und Mitteilungen sind eigene Arbeitspakete.
