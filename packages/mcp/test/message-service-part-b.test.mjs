@@ -357,7 +357,10 @@ test("an account change mid-search or mid-download stops issuance and byte relea
         switchAccount.fn?.("board");
         return jsonResponse({
           data: [
-            boardPost(1, "2027-01-11T08:00:00", { anhaenge: [attachment(90, "Zettel")] }),
+            boardPost(1, "2027-01-11T08:00:00", {
+              text: "Vertraulicher Text der Gruppe eins",
+              anhaenge: [attachment(90, "Zettel")],
+            }),
             boardPost(2, "2027-01-10T08:00:00"),
           ],
           total: 2,
@@ -396,6 +399,21 @@ test("an account change mid-search or mid-download stops issuance and byte relea
     { kind: "message", reason: "foreign-account" },
   );
   assert.equal(state.accountId, ACCOUNT + 1, "the switch happened during the download");
+
+  // A profile switch during the detail re-read withholds the body text.
+  state.accountId = ACCOUNT;
+  switchAccount.fn = () => { state.accountId = ACCOUNT + 1; };
+  await assert.rejects(service.getMessage({ messageRef: found.hits[0].messageRef }), (error) => {
+    assert.ok(error instanceof MessageTokenError, `expected MessageTokenError, got ${String(error)}`);
+    assert.equal(error.tokenKind, "message");
+    assert.equal(error.reason, "foreign-account");
+    // Neither foreign body text nor account identities leak in the domain error.
+    assert.ok(!String(error.message).includes("Vertraulich"));
+    assert.ok(!String(error.message).includes(String(ACCOUNT)));
+    assert.ok(!String(error.message).includes(String(ACCOUNT + 1)));
+    return true;
+  });
+  assert.equal(state.accountId, ACCOUNT + 1, "the switch happened during the re-read");
 });
 
 test("expired cursors and references are rejected with an expiry next step", async () => {

@@ -495,7 +495,9 @@ export class MessageService {
    * Part B detail: resolve an opaque message reference against a bounded re-read
    * of its channel. The reference is bound to the account and the concrete row
    * identity; the current visible row provides the body and the metadata, never
-   * a cached copy. Body text is plain text without active markup.
+   * a cached copy. The account is rechecked after the re-read: a profile change
+   * withholds the detail instead of exposing foreign text. Body text is plain
+   * text without active markup.
    */
   async getMessage(request: GetMessageRequest): Promise<GetMessageResult> {
     const codec = this.#requireCodec();
@@ -516,6 +518,8 @@ export class MessageService {
         }.`,
       );
     }
+    // Final account recheck: a profile change during the re-read withholds the detail.
+    await this.#assertAccount(ref.acct, "message");
     return buildMessageDetail(
       codec,
       row,
