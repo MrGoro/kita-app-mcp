@@ -2,10 +2,16 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import { createProductionServer, MAX_ORIGINAL_BYTES } from "../dist/production-server.js";
+import { createProductionServer, mapToolError, MAX_ORIGINAL_BYTES } from "../dist/production-server.js";
 import { CalendarService } from "../dist/calendar-service.js";
 import { MessageService } from "../dist/message-service.js";
-import { KitaPlusClient, MemorySessionStore } from "kitaplus-client";
+import {
+  KitaPlusClient,
+  MemorySessionStore,
+  KitaPlusConfigError,
+  AttachmentUnavailableError,
+  UpstreamRejectedError,
+} from "kitaplus-client";
 import {
   FakeTransport,
   makeSession,
@@ -191,7 +197,7 @@ function collectKeys(value, keys = new Set()) {
 const FORBIDDEN_KEYS = [
   "accountId", "board", "inbox", "postId", "recipientId", "messageId",
   "childId", "facilityId", "attachmentId", "sourcePublishedAt", "endpoint",
-  "raw", "password", "token",
+  "raw", "password", "token", "reference",
 ];
 
 function assertNoLeakyFields(value) {
@@ -237,9 +243,12 @@ test("the production catalog exposes exactly the four read tools with safe metad
   // Each description tells the model when to call this tool instead of the others.
   const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool.description]));
   assert.match(byName.kita_list_events, /kita_find_messages/);
+  // The attachment description names both places the file reference can come from.
+  assert.match(byName.kita_get_attachment, /attachment_ref/);
+  assert.match(byName.kita_get_attachment, /Suche/);
+  assert.match(byName.kita_get_attachment, /Nachrichtendetail/);
   assert.match(byName.kita_find_messages, /kita_get_message/);
   assert.match(byName.kita_get_message, /kita_find_messages/);
-  assert.match(byName.kita_get_attachment, /attachment_ref/);
 });
 
 // ---------------------------------------------------------------------------
@@ -275,6 +284,10 @@ test("kita_list_events projects items, coverage and warnings without raw fields"
   assert.equal(timed.allDay, false);
   assert.equal(timed.startDate, "2027-01-12");
   assert.match(timed.start, /T10:00:00/);
+  // Source month/year replace the unused service reference with raw ids.
+  assert.equal(timed.sourceYear, 2027);
+  assert.equal(timed.sourceMonth, 1);
+  assert.ok(!("reference" in timed));
   const closure = structuredContent.items.find((item) => item.category === "closure");
   assert.equal(closure.isClosureDay, true);
   assert.equal(closure.endDate, "2027-01-22");
@@ -282,12 +295,37 @@ test("kita_list_events projects items, coverage and warnings without raw fields"
   assert.equal(structuredContent.coverage.status, "complete");
   assert.equal(structuredContent.coverage.overlapCoverage, "unverified");
   assert.ok(structuredContent.coverage.months.length >= 2);
-  assert.equal(structuredContent.nextCursor, null);
+  assert.equal(structuredContent.next_cursor, null);
   assert.deepEqual(structuredContent.warnings, []);
-  assert.ok(structuredContent.asOf);
+  assert.ok(structuredContent.as_of);
   assertNoLeakyFields(structuredContent);
   assert.ok(!JSON.stringify(result).includes(String(ACCOUNT)));
+  assert.ok(!JSON.stringify(result).includes("calendar:10:"));
   assert.ok(transport.gets.length >= 1, "the calendar month was actually fetched");
+});
+
+test("calendar warnings never expose raw facility or entry ids", async (t) => {
+  const { services } = harness({
+    calendar: {
+      "2027-01": {
+        entries: [entry(9, 10, "unlesbar")],
+        total: 1,
+      },
+    },
+  });
+  const client = await connectedClient(t, services);
+
+  const result = await client.callTool({
+    name: "kita_list_events",
+    arguments: { from: "2027-01-01", to: "2027-01-31" },
+  });
+  assert.equal(result.isError, undefined);
+  const { structuredContent } = result;
+  assert.equal(structuredContent.items.length, 0);
+  const warning = structuredContent.warnings.find((item) => item.code === "entry-dates-unparseable");
+  assert.ok(warning, "the excluded entry stays visible as a warning");
+  assert.ok(!/\d/.test(warning.message), `warning names no raw ids: ${warning.message}`);
+  assertNoLeakyFields(structuredContent);
 });
 
 test("kita_list_events rejects bad input safely without touching the upstream", async (t) => {
@@ -367,21 +405,21 @@ test("kita_find_messages applies the documented defaults and reports honest cove
   assert.match(structuredContent.coverage.requested.from, /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(structuredContent.coverage.requested.timeZone, "Europe/Berlin");
   assert.equal(structuredContent.hits.length, 3);
-  assert.equal(structuredContent.nextCursor, null);
+  assert.equal(structuredContent.next_cursor, null);
   assert.equal(structuredContent.coverage.status, "complete");
   assert.deepEqual(
     structuredContent.coverage.sources.map((source) => source.status).sort(),
     ["complete", "complete"],
   );
-  assert.ok(structuredContent.asOf);
+  assert.ok(structuredContent.as_of);
   assert.deepEqual(structuredContent.warnings, []);
 
   const hit = structuredContent.hits.find((entry) => entry.source === "board" && entry.attachmentCount === 1);
   assert.equal(hit.title, "Speiseplan");
   assert.match(hit.publishedAt, /T10:00:00/);
   assert.equal(hit.attachments[0].displayedName, "Speiseplan.pdf");
-  assert.ok(hit.messageRef.startsWith("v1."));
-  assert.ok(hit.attachments[0].attachmentRef.startsWith("v1."));
+  assert.ok(hit.message_ref.startsWith("v1."));
+  assert.ok(hit.attachments[0].attachment_ref.startsWith("v1."));
   assert.deepEqual(hit.matchedFields, []);
   assertNoLeakyFields(structuredContent);
   assert.ok(!JSON.stringify(result).includes(String(ACCOUNT)));
@@ -402,18 +440,18 @@ test("kita_find_messages filters, pages with a cursor and rejects an altered fil
   // slice with the same page size (the cursor carries the limit).
   const page1 = await client.callTool({ name: "kita_find_messages", arguments: { limit: 2 } });
   assert.equal(page1.structuredContent.hits.length, 2);
-  const cursor = page1.structuredContent.nextCursor;
+  const cursor = page1.structuredContent.next_cursor;
   assert.ok(cursor && cursor.startsWith("v1."));
 
   const page2 = await client.callTool({ name: "kita_find_messages", arguments: { cursor } });
   assert.equal(page2.structuredContent.hits.length, 2);
-  const cursor2 = page2.structuredContent.nextCursor;
+  const cursor2 = page2.structuredContent.next_cursor;
   assert.ok(cursor2 && cursor2.startsWith("v1."));
   assert.notEqual(cursor2, cursor);
 
   const page3 = await client.callTool({ name: "kita_find_messages", arguments: { cursor: cursor2 } });
   assert.equal(page3.structuredContent.hits.length, 1);
-  assert.equal(page3.structuredContent.nextCursor, null);
+  assert.equal(page3.structuredContent.next_cursor, null);
 
   // An altered filter on a cursor is an invalid_input failure, not a silent restart.
   const altered = await client.callTool({
@@ -435,7 +473,7 @@ test("kita_get_message returns plain text and paired attachment refs", async (t)
 
   const found = await client.callTool({ name: "kita_find_messages", arguments: { query: "Speiseplan" } });
   assert.equal(found.structuredContent.hits.length, 1);
-  const messageRef = found.structuredContent.hits[0].messageRef;
+  const messageRef = found.structuredContent.hits[0].message_ref;
 
   const detail = await client.callTool({ name: "kita_get_message", arguments: { message_ref: messageRef } });
   assert.equal(detail.isError, undefined);
@@ -449,8 +487,8 @@ test("kita_get_message returns plain text and paired attachment refs", async (t)
   assert.equal(structuredContent.textTruncated, false);
   assert.equal(structuredContent.truncation, null);
   assert.equal(structuredContent.attachmentCount, 1);
-  assert.ok(structuredContent.attachments[0].attachmentRef.startsWith("v1."));
-  assert.equal(structuredContent.messageRef, messageRef);
+  assert.ok(structuredContent.attachments[0].attachment_ref.startsWith("v1."));
+  assert.equal(structuredContent.message_ref, messageRef);
   assert.ok(structuredContent.resolvedAt);
   assertNoLeakyFields(structuredContent);
 });
@@ -486,7 +524,7 @@ async function attachmentRefs(client, messageTitle) {
   const found = await client.callTool({ name: "kita_find_messages", arguments: { query: messageTitle } });
   assert.equal(found.structuredContent.hits.length, 1);
   const hit = found.structuredContent.hits[0];
-  return { messageRef: hit.messageRef, attachmentRef: hit.attachments[0].attachmentRef };
+  return { messageRef: hit.message_ref, attachmentRef: hit.attachments[0].attachment_ref };
 }
 
 test("kita_get_attachment returns exact original bytes with separated metadata", async (t) => {
@@ -513,8 +551,8 @@ test("kita_get_attachment returns exact original bytes with separated metadata",
     assert.equal(metadata.sha256, createHash("sha256").update(bytes).digest("hex"));
     assert.deepEqual(Object.keys(metadata.message).sort(), ["publishedDate", "source", "title"]);
     assert.equal(metadata.message.source, mimeType === "application/pdf" ? "board" : "inbox");
-    assert.equal(metadata.messageRef, messageRef);
-    assert.equal(metadata.attachmentRef, attachmentRef);
+    assert.equal(metadata.message_ref, messageRef);
+    assert.equal(metadata.attachment_ref, attachmentRef);
     assert.ok(metadata.fetchedAt);
     assertNoLeakyFields(metadata);
 
@@ -562,14 +600,14 @@ test("a wrong or unavailable file reference is rejected without a download", asy
   const thirdFound = await client.callTool({ name: "kita_find_messages", arguments: { query: "Gamma" } });
   assert.deepEqual(thirdFound.structuredContent.hits[0].attachments, []);
   assert.equal(thirdFound.structuredContent.hits[0].attachmentCount, 0);
-  const thirdMessageRef = thirdFound.structuredContent.hits[0].messageRef;
+  const thirdMessageRef = thirdFound.structuredContent.hits[0].message_ref;
   const thirdDetail = await client.callTool({
     name: "kita_get_message",
     arguments: { message_ref: thirdMessageRef },
   });
   assert.equal(thirdDetail.structuredContent.attachments.length, 1);
   assert.equal(thirdDetail.structuredContent.attachments[0].isAvailable, false);
-  const thirdAttachmentRef = thirdDetail.structuredContent.attachments[0].attachmentRef;
+  const thirdAttachmentRef = thirdDetail.structuredContent.attachments[0].attachment_ref;
 
   // The attachment of message two must not be downloadable through message one.
   const mismatched = await client.callTool({
@@ -588,6 +626,7 @@ test("a wrong or unavailable file reference is rejected without a download", asy
   });
   const failure = parseFailure(unavailable);
   assert.equal(failure.code, "attachment_unavailable");
+  assert.ok(!/\d/.test(failure.message), `the failure names no raw file id: ${failure.message}`);
   assert.equal(state.downloads.length, 0);
 
   // Only the confirmed pairing downloads, exactly once.
@@ -645,4 +684,28 @@ test("a reauth failure surfaces as reauth_required without secrets", async (t) =
   const serialized = JSON.stringify(result);
   assert.ok(!serialized.includes(secret));
   assert.ok(!serialized.includes("sup3r"));
+});
+
+test("attachment and config failures use fixed safe messages, a generic rejection stays unavailable", () => {
+  // The typed errors carry raw file ids and configuration detail; the mapped
+  // failures must not forward them.
+  const attachment = mapToolError(new AttachmentUnavailableError("board", 57));
+  assert.equal(attachment.code, "attachment_unavailable");
+  assert.ok(!/\d/.test(attachment.message), `no raw file id leaks: ${attachment.message}`);
+  assert.ok(attachment.action);
+
+  const config = mapToolError(new KitaPlusConfigError("internal detail: installation key 0f1e2d3c missing"));
+  assert.equal(config.code, "invalid_input");
+  assert.ok(!config.message.includes("0f1e2d3c"), `no configuration detail leaks: ${config.message}`);
+  assert.ok(config.action);
+
+  // A generic upstream rejection is an availability signal, not proof of absence.
+  const rejected = mapToolError(new UpstreamRejectedError("/orga_nachrichten/index", 404));
+  assert.equal(rejected.code, "upstream_unavailable");
+  assert.ok(rejected.action);
+
+  // An unknown failure stays opaque.
+  const unknown = mapToolError(new Error("raw internal boom 42"));
+  assert.equal(unknown.code, "upstream_unavailable");
+  assert.ok(!unknown.message.includes("boom"));
 });

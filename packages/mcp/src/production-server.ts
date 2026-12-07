@@ -44,6 +44,11 @@ import type {
 export const MAX_ORIGINAL_BYTES = 6 * 1024 * 1024;
 /** Documented tunnel limit for the complete serialized response. */
 const TUNNEL_LIMIT_BYTES = 10 * 1024 * 1024;
+/**
+ * Conservative fixed headroom kept below the tunnel limit for the JSON-RPC
+ * envelope (framing, ids and transport overhead around the result payload).
+ */
+const ENVELOPE_HEADROOM_BYTES = 1024 * 1024;
 
 /** Stable domain failure codes from docs/tool-schnittstelle.md. */
 export const PRODUCTION_TOOL_ERROR_CODES = [
@@ -127,7 +132,10 @@ const warningSchema = z.object({
 const calendarOutput = z.object({
   items: z.array(
     z.object({
-      reference: z.string(),
+      // Source month/year of the entry; the service reference with raw
+      // facility/entry ids stays inside the service and is never published.
+      sourceYear: z.number().int(),
+      sourceMonth: z.number().int(),
       title: z.string().nullable(),
       category: z.enum(["event", "closure", "holiday"]),
       isClosureDay: z.boolean().nullable(),
@@ -140,7 +148,7 @@ const calendarOutput = z.object({
       assumptions: z.array(z.string()),
     }),
   ),
-  asOf: z.string(),
+  as_of: z.string(),
   coverage: z.object({
     requested: z.object({
       from: dateString,
@@ -164,7 +172,7 @@ const calendarOutput = z.object({
     ),
     assumptions: z.array(z.object({ code: z.string(), detail: z.string() })),
   }),
-  nextCursor: z.null(),
+  next_cursor: z.null(),
   warnings: z.array(warningSchema),
 });
 
@@ -177,7 +185,7 @@ const attachmentSummarySchema = z.object({
 });
 
 const attachmentDetailSchema = attachmentSummarySchema.extend({
-  attachmentRef: z.string(),
+  attachment_ref: z.string(),
 });
 
 const candidateSchema = z.object({
@@ -189,7 +197,6 @@ const candidateSchema = z.object({
   replyDeadline: z.string().nullable(),
   pendingConfirmation: z.boolean().nullable(),
   answered: z.boolean().nullable(),
-  attachments: z.array(attachmentSummarySchema),
   attachmentCount: z.number().int().nonnegative(),
   matchedFields: z.array(z.enum(["title", "attachment"])),
 });
@@ -232,13 +239,13 @@ const messageCoverageSchema = z.object({
 const findMessagesOutput = z.object({
   hits: z.array(
     candidateSchema.extend({
-      messageRef: z.string(),
+      message_ref: z.string(),
       attachments: z.array(attachmentDetailSchema),
     }),
   ),
-  asOf: z.string(),
+  as_of: z.string(),
   coverage: messageCoverageSchema,
-  nextCursor: z.string().nullable(),
+  next_cursor: z.string().nullable(),
   warnings: z.array(warningSchema),
 });
 
@@ -263,7 +270,7 @@ const getMessageOutput = z.object({
     .nullable(),
   attachments: z.array(attachmentDetailSchema),
   attachmentCount: z.number().int().nonnegative(),
-  messageRef: z.string(),
+  message_ref: z.string(),
   resolvedAt: z.string(),
 });
 
@@ -278,8 +285,8 @@ const getAttachmentOutput = z.object({
     title: z.string().nullable(),
     publishedDate: dateString.nullable(),
   }),
-  messageRef: z.string(),
-  attachmentRef: z.string(),
+  message_ref: z.string(),
+  attachment_ref: z.string(),
   fetchedAt: z.string(),
 });
 
@@ -307,7 +314,7 @@ function projectAttachmentSummary(attachment: AttachmentSummaryFields) {
 }
 
 function projectAttachmentDetail(attachment: MessageAttachmentDetail) {
-  return { ...projectAttachmentSummary(attachment), attachmentRef: attachment.attachmentRef };
+  return { ...projectAttachmentSummary(attachment), attachment_ref: attachment.attachmentRef };
 }
 
 function projectCandidate(candidate: MessageCandidate) {
@@ -320,16 +327,30 @@ function projectCandidate(candidate: MessageCandidate) {
     replyDeadline: candidate.replyDeadline,
     pendingConfirmation: candidate.pendingConfirmation,
     answered: candidate.answered,
-    attachments: candidate.attachments.map(projectAttachmentSummary),
     attachmentCount: candidate.attachmentCount,
     matchedFields: candidate.matchedFields,
   };
 }
 
+/**
+ * Calendar warnings keep their structure; one service code names raw
+ * facility/entry ids in its message, so its text is replaced by the same fact
+ * without ids. Every other warning mentions only month labels.
+ */
+function projectWarning(warning: { code: string; message: string; action: string | null }) {
+  if (warning.code === "entry-dates-unparseable") {
+    return { ...warning, message: "A calendar entry has an unreadable start date and was excluded." };
+  }
+  return warning;
+}
+
 function projectCalendarEvents(result: ListCalendarEventsResult) {
   return {
     items: result.items.map((item) => ({
-      reference: item.reference,
+      // The source month page the entry was first seen on; the service
+      // reference with raw facility/entry ids stays inside the service.
+      sourceYear: item.source.year,
+      sourceMonth: item.source.month,
       title: item.title,
       category: item.category,
       isClosureDay: item.isClosureDay,
@@ -341,10 +362,10 @@ function projectCalendarEvents(result: ListCalendarEventsResult) {
       end: item.end,
       assumptions: item.assumptions,
     })),
-    asOf: result.asOf,
+    as_of: result.asOf,
     coverage: result.coverage,
-    nextCursor: result.nextCursor,
-    warnings: result.warnings,
+    next_cursor: result.nextCursor,
+    warnings: result.warnings.map(projectWarning),
   };
 }
 
@@ -352,13 +373,13 @@ function projectFindMessages(result: FindMessagesResult) {
   return {
     hits: result.hits.map((hit) => ({
       ...projectCandidate(hit.candidate),
-      messageRef: hit.messageRef,
+      message_ref: hit.messageRef,
       attachments: hit.attachments.map(projectAttachmentDetail),
     })),
-    asOf: result.asOf,
+    as_of: result.asOf,
     coverage: result.coverage,
-    nextCursor: result.nextCursor,
-    warnings: result.warnings,
+    next_cursor: result.nextCursor,
+    warnings: result.warnings.map(projectWarning),
   };
 }
 
@@ -377,7 +398,7 @@ function projectMessageDetail(result: GetMessageResult) {
     truncation: result.truncation,
     attachments: result.attachments.map(projectAttachmentDetail),
     attachmentCount: result.attachmentCount,
-    messageRef: result.messageRef,
+    message_ref: result.messageRef,
     resolvedAt: result.resolvedAt,
   };
 }
@@ -394,8 +415,8 @@ function projectAttachmentMetadata(result: GetAttachmentResult) {
       title: result.message.title,
       publishedDate: result.message.publishedDate,
     },
-    messageRef: result.messageRef,
-    attachmentRef: result.attachmentRef,
+    message_ref: result.messageRef,
+    attachment_ref: result.attachmentRef,
     fetchedAt: result.fetchedAt,
   };
 }
@@ -409,9 +430,11 @@ function toolFailure(code: ProductionToolErrorCode, message: string, action: str
 }
 
 /**
- * Map a typed domain failure to its stable tool code. The messages of the
- * client and token errors are public-safe by construction (no upstream text,
- * no secrets); nothing else is forwarded.
+ * Map a typed domain failure to its stable tool code. Most client and token
+ * error messages are public-safe by construction (no upstream text, no
+ * secrets) and are forwarded; the attachment and configuration errors carry
+ * raw file ids or configuration detail, so they get fixed safe messages.
+ * Unknown failures stay opaque.
  */
 export function mapToolError(error: unknown): ToolFailure {
   if (error instanceof MessageTokenError) {
@@ -431,10 +454,11 @@ export function mapToolError(error: unknown): ToolFailure {
       case "invalid-input":
         return toolFailure("invalid_input", error.message, "Correct the input and call the tool again.");
       case "config":
+        // Fixed message: configuration detail stays inside the server.
         return toolFailure(
           "invalid_input",
-          error.message,
-          "The server is misconfigured for this operation; contact the installation administrator.",
+          "The server is not configured for this operation.",
+          "Contact the installation administrator.",
         );
       case "reauth-required":
       case "login-rejected":
@@ -474,22 +498,25 @@ export function mapToolError(error: unknown): ToolFailure {
           "Retry once; if the source keeps returning an unexpected format, report it.",
         );
       case "upstream-rejected":
+        // A generic rejection is an availability signal, not proof of absence.
         return toolFailure(
-          "not_found",
+          "upstream_unavailable",
           error.message,
-          "Check that this parent profile can access the source, or retry later.",
+          "Retry the call later; if the source keeps rejecting the request, it may be unavailable for this profile.",
         );
       case "attachment-unavailable":
       case "attachment-invalid":
+        // Fixed message: the typed errors name a raw file id.
         return toolFailure(
           "attachment_unavailable",
-          error.message,
-          "The file is missing or damaged. Keep the message reference, pick another attachment or run the search again.",
+          "The referenced file is not available or damaged.",
+          "Keep the message reference, pick another attachment or run the search again.",
         );
       case "attachment-too-large":
+        // Fixed message: the typed error names a raw file id.
         return toolFailure(
           "attachment_limit_exceeded",
-          error.message,
+          `The file exceeds the ${MAX_ORIGINAL_BYTES} byte handover limit.`,
           `The file exceeds the ${MAX_ORIGINAL_BYTES} byte handover limit; open it in the KitaPlus app instead.`,
         );
     }
@@ -611,8 +638,8 @@ export function createProductionServer(version: string, services: ProductionServ
       description:
         "Gibt das unveränderte Original eines Anhangs (höchstens 6 MiB) vollständig und " +
         "bytegenau in einem einzigen Binärblock zurück; Dateiname, MIME-Typ, Größe und der " +
-        "Bezug zur Mitteilung stehen in structuredContent. Rufe dieses Werkzeug nur mit der " +
-        "message_ref aus der Suche und der attachment_ref des Nachrichtendetails auf. Die " +
+        "Bezug zur Mitteilung stehen in structuredContent. message_ref und attachment_ref " +
+        "stammen direkt aus der Suche oder aus dem Nachrichtendetail. Die " +
         "Datei wird nur vollständig übergeben, nie als Auszug oder Download-URL.",
       inputSchema: getAttachmentInput,
       outputSchema: getAttachmentOutput,
@@ -656,7 +683,7 @@ export function createProductionServer(version: string, services: ProductionServ
           },
         ],
       };
-      if (Buffer.byteLength(JSON.stringify(response)) > TUNNEL_LIMIT_BYTES) {
+      if (Buffer.byteLength(JSON.stringify(response)) > TUNNEL_LIMIT_BYTES - ENVELOPE_HEADROOM_BYTES) {
         return failureResult(
           toolFailure(
             "attachment_limit_exceeded",
