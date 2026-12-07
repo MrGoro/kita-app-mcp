@@ -10,10 +10,16 @@
  * refuses to run without a terminal.
  */
 
-import { writeFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { createTerminalPrompter } from "kitaplus-client/prompter";
-import { FileSessionStore, KitaPlusClient } from "kitaplus-client";
+import {
+  FileSessionStore,
+  KitaPlusClient,
+  ReauthRequiredError,
+  SessionStateUncertainError,
+} from "kitaplus-client";
+import { CliError } from "./errors.js";
 import {
   createProductionServer,
   projectAttachmentMetadata,
@@ -42,7 +48,7 @@ const MESSAGE_SOURCES = new Set(["all", "board", "inbox"]);
 function eventType(value: string | undefined): CalendarEventTypeFilter | null {
   if (value === undefined) return null;
   if (!EVENT_TYPES.has(value)) {
-    throw new Error(`--type must be one of event, closure, holiday (got "${value}").`);
+    throw new CliError(`--type must be one of event, closure, holiday (got "${value}").`);
   }
   return value as CalendarEventTypeFilter;
 }
@@ -50,7 +56,7 @@ function eventType(value: string | undefined): CalendarEventTypeFilter | null {
 function messageSource(value: string | undefined): "all" | "board" | "inbox" | null {
   if (value === undefined) return null;
   if (!MESSAGE_SOURCES.has(value)) {
-    throw new Error(`--source must be one of all, board, inbox (got "${value}").`);
+    throw new CliError(`--source must be one of all, board, inbox (got "${value}").`);
   }
   return value as "all" | "board" | "inbox";
 }
@@ -59,7 +65,7 @@ function pageLimit(value: string | undefined): number | null {
   if (value === undefined) return null;
   const limit = Number(value);
   if (!Number.isInteger(limit) || limit < 1 || limit > 50) {
-    throw new Error(`--limit must be an integer from 1 to 50 (got "${value}").`);
+    throw new CliError(`--limit must be an integer from 1 to 50 (got "${value}").`);
   }
   return limit;
 }
@@ -77,8 +83,18 @@ export async function runLogin(context: CommandContext): Promise<void> {
         await client.getAccountId();
         io.output("Die Sitzung ist bereits nutzbar; eine neue Anmeldung ist nicht nötig.");
         return;
-      } catch {
-        io.output("Die gespeicherte Sitzung ist nicht mehr nutzbar; neue Anmeldung erforderlich.");
+      } catch (error) {
+        // Only an explicit re-authentication or an uncertain session state
+        // justifies a new prompt. Maintenance, transport problems and rate
+        // limits leave the stored session untouched: report and stop.
+        if (error instanceof ReauthRequiredError || error instanceof SessionStateUncertainError) {
+          io.output("Die gespeicherte Sitzung ist nicht mehr nutzbar; neue Anmeldung erforderlich.");
+        } else {
+          throw new CliError(
+            "KitaPlus hat nicht geantwortet oder die Prüfung ist derzeit nicht möglich; " +
+              "die gespeicherte Sitzung bleibt unverändert. Bitte später erneut versuchen.",
+          );
+        }
       }
     }
 
@@ -91,7 +107,7 @@ export async function runLogin(context: CommandContext): Promise<void> {
       result = await client.completeTwoFactor({ username, password, authCode, rememberMe: true });
     }
     if (result.status !== "authenticated") {
-      throw new Error("Die Anmeldung wurde nicht abgeschlossen.");
+      throw new CliError("Die Anmeldung wurde nicht abgeschlossen.");
     }
     io.output("Anmeldung erfolgreich. Die Sitzung liegt privat im Zustandsordner.");
   } finally {
@@ -158,8 +174,9 @@ export async function runMessage(context: CommandContext, args: { ref: string })
 
 /**
  * `kitaplus-mcp attachment download` — the CLI counterpart of
- * `kita_get_attachment`. The original is written byte-identical to the
- * user-chosen path; only metadata is published.
+ * `kita_get_attachment`. The original is written byte-identical to a new
+ * user-chosen path; an existing file or symbolic link is never overwritten.
+ * Only metadata is published.
  */
 export async function runAttachmentDownload(
   context: CommandContext,
@@ -170,7 +187,17 @@ export async function runAttachmentDownload(
     messageRef: args.messageRef,
     attachmentRef: args.attachmentRef,
   });
-  await writeFile(args.out, Buffer.from(result.bytes), { mode: 0o600 });
+  const handle = await open(args.out, "wx", 0o600).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "EEXIST") {
+      throw new CliError("Die Zieldatei existiert bereits; bitte einen neuen Pfad wählen.");
+    }
+    throw new CliError("Die Zieldatei konnte nicht erstellt werden.");
+  });
+  try {
+    await handle.writeFile(Buffer.from(result.bytes));
+  } finally {
+    await handle.close();
+  }
   outputJson({ ...projectAttachmentMetadata(result), path: args.out });
 }
 

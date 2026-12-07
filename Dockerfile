@@ -21,9 +21,10 @@ COPY --from=build /app/packages/client/dist ./packages/client/dist
 COPY --from=build /app/packages/mcp/package.json ./packages/mcp/package.json
 COPY --from=build /app/packages/mcp/dist ./packages/mcp/dist
 COPY --from=build /app/packages/mcp/fixtures ./packages/mcp/fixtures
-# Private state volume mount point; the named volume inherits this ownership,
-# so the non-root user can keep session, installation key and locks there.
-RUN mkdir -p /data && chown node:node /data
+# Private state volume mount point; the named volume inherits this ownership
+# and mode, so the non-root user keeps session, installation key and locks in
+# an owner-only directory.
+RUN mkdir -p /data && chown node:node /data && chmod 700 /data
 ENV KITAPLUS_STATE_DIR=/data
 USER node
 HEALTHCHECK --interval=10s --timeout=3s --start-period=3s --start-interval=1s \

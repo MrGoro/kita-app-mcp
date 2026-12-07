@@ -3,6 +3,8 @@ import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { TerminalRequiredError } from "kitaplus-client/prompter";
+import { KitaPlusError } from "kitaplus-client";
+import { CliError } from "./errors.js";
 import {
   runAttachmentDownload,
   runEvents,
@@ -62,7 +64,7 @@ function parseOptions(
       allowPositionals: false,
     });
   } catch (error) {
-    throw new Error(
+    throw new CliError(
       `Ungültige Argumente für "${command}". ${error instanceof Error ? error.message : ""}`.trim(),
     );
   }
@@ -78,7 +80,7 @@ function contextFrom(values: { "state-dir"?: string; "base-url"?: string }): Com
 function required(values: Record<string, string | boolean | undefined>, name: string, command: string): string {
   const value = values[name];
   if (typeof value !== "string" || value === "") {
-    throw new Error(`"${command}" braucht --${name}.`);
+    throw new CliError(`"${command}" braucht --${name}.`);
   }
   return value;
 }
@@ -87,7 +89,7 @@ function stringOption(values: Record<string, string | boolean | undefined>, name
   const value = values[name];
   if (value === undefined) return undefined;
   if (typeof value !== "string") {
-    throw new Error(`--${name} erwartet einen Wert.`);
+    throw new CliError(`--${name} erwartet einen Wert.`);
   }
   return value;
 }
@@ -100,7 +102,9 @@ function reportError(error: unknown): string {
   if (error instanceof TerminalRequiredError) {
     return "login braucht ein interaktives Terminal.";
   }
-  if (error instanceof Error && error.message !== "") {
+  // Own validation/configuration errors and the typed client errors carry
+  // static, safe messages; anything unexpected stays opaque.
+  if (error instanceof CliError || error instanceof KitaPlusError) {
     return error.message;
   }
   return "Der Befehl ist fehlgeschlagen.";
@@ -181,7 +185,7 @@ async function main(): Promise<void> {
   if (command === "attachment") {
     const [action, ...more] = rest;
     if (action !== "download") {
-      throw new Error(`Unbekannter Unterbefehl "${action ?? ""}". Nutzen: kitaplus-mcp attachment download ...`);
+      throw new CliError(`Unbekannter Unterbefehl "${action ?? ""}". Nutzen: kitaplus-mcp attachment download ...`);
     }
     const { values } = parseOptions(command, more, {
       "message-ref": { type: "string" },
@@ -208,7 +212,7 @@ async function main(): Promise<void> {
       await runServeStdio(contextFrom(values), version);
       return;
     }
-    throw new Error(`Unbekannter Transport "${transport ?? ""}". Nutzen: kitaplus-mcp serve http|stdio.`);
+    throw new CliError(`Unbekannter Transport "${transport ?? ""}". Nutzen: kitaplus-mcp serve http|stdio.`);
   }
 
   if (command === "fixture") {
@@ -225,10 +229,10 @@ async function main(): Promise<void> {
       await createFixtureServer(version).connect(new StdioServerTransport());
       return;
     }
-    throw new Error(`Unbekannte Fixture-Bedienung "${transport ?? ""}". Nutzen: kitaplus-mcp fixture serve|stdio.`);
+    throw new CliError(`Unbekannte Fixture-Bedienung "${transport ?? ""}". Nutzen: kitaplus-mcp fixture serve|stdio.`);
   }
 
-  throw new Error(`Unbekannter Befehl "${command}".`);
+  throw new CliError(`Unbekannter Befehl "${command}".`);
 }
 
 try {

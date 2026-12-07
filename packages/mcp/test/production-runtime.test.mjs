@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -58,7 +58,14 @@ async function startUpstream(state) {
   return startServer((record, response) => {
     const path = record.path;
     if (path === "/benutzer/get_own") {
+      // Test seams for the login session probe.
+      if (state.maintenance) return sendJson(response, { isWartungAktiv: true }, 503);
+      if (state.denyAccount) return sendJson(response, { success: false, message: "denied" }, 401);
       return sendJson(response, { success: true, data: { id: ACCOUNT, vorname: "Synthetic" } });
+    }
+    if (path === "/app/refresh_token") {
+      if (state.denyAccount) return sendJson(response, { success: false, message: "denied" }, 401);
+      return sendJson(response, { success: false, message: "unexpected path" }, 404);
     }
     if (path === "/termin/getTermine") {
       const key = `${record.query.year}-${String(Number(record.query.month)).padStart(2, "0")}`;
@@ -435,4 +442,195 @@ test("login refuses a non-terminal stdin and never echoes credentials", async (t
   const combined = `${result.stdout}\n${result.stderr}`;
   assert.equal(combined.includes(PASSWORD), false, "the piped password must never appear in the output");
   assert.equal(combined.includes("123456"), false, "the piped one-time code must never appear in the output");
+});
+
+// ---------------------------------------------------------------------------
+// Private state review regressions (token format, atomic publication, safety)
+// ---------------------------------------------------------------------------
+
+test("the local mcp-token path enforces the same format on every path", async (t) => {
+  const stateDir = await tempStateDir();
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const tokenPath = join(stateDir, "mcp-token");
+
+  // A short token stored privately must not enable bearer auth.
+  await writeFile(tokenPath, "short-token\n", { mode: 0o600 });
+  await assert.rejects(
+    serveProduction("9.9.9", { stateDir, now: () => NOW, env: {} }),
+    /token/i,
+  );
+  assert.equal((await readFile(tokenPath, "utf8")).trim(), "short-token", "the invalid file stays untouched");
+
+  // A valid existing secret is preserved unchanged by a start-up.
+  const valid = randomBytes(32).toString("hex");
+  await writeFile(tokenPath, `${valid}\n`, { mode: 0o600 });
+  const server = await serveProduction("9.9.9", { stateDir, now: () => NOW, env: { KITAPLUS_PORT: "0" } });
+  assert.equal((await readFile(tokenPath, "utf8")).trim(), valid);
+  await stop(server);
+
+  // Concurrent start-ups converge on one privately published token file.
+  const fresh = await tempStateDir();
+  t.after(() => rm(fresh, { recursive: true, force: true }));
+  const servers = await Promise.all([
+    serveProduction("9.9.9", { stateDir: fresh, now: () => NOW, env: { KITAPLUS_PORT: "0" } }),
+    serveProduction("9.9.9", { stateDir: fresh, now: () => NOW, env: { KITAPLUS_PORT: "0" } }),
+  ]);
+  t.after(() => Promise.all(servers.map(stop)));
+  const published = (await readFile(join(fresh, "mcp-token"), "utf8")).trim();
+  assert.match(published, /^[A-Za-z0-9_-]{32,}$/);
+  assert.equal(
+    (await readdir(fresh)).filter((name) => name.startsWith("mcp-token")).length,
+    1,
+    "exactly one token file exists after the race",
+  );
+});
+
+test("a damaged installation key stops the start-up instead of being replaced", async (t) => {
+  const stateDir = await tempStateDir();
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const keyPath = join(stateDir, "installation-key");
+  await writeFile(keyPath, "not-a-usable-key\n", { mode: 0o600 });
+  await assert.rejects(
+    serveProduction("9.9.9", { stateDir, now: () => NOW, env: {} }),
+    /installation key/i,
+  );
+  assert.equal((await readFile(keyPath, "utf8")).trim(), "not-a-usable-key");
+});
+
+test("unsafe existing state directories are rejected", async (t) => {
+  const root = await tempStateDir();
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // A symbolic link is never a state directory.
+  const real = join(root, "real");
+  await mkdir(real, { mode: 0o700 });
+  const linked = join(root, "linked");
+  await symlink(real, linked);
+  await assert.rejects(
+    serveProduction("9.9.9", { stateDir: linked, now: () => NOW, env: {} }),
+    /symbolic link/i,
+  );
+
+  // A group/world-accessible existing directory is refused, never silently used.
+  const open = join(root, "open");
+  await mkdir(open, { mode: 0o700 });
+  await chmod(open, 0o755);
+  await assert.rejects(
+    serveProduction("9.9.9", { stateDir: open, now: () => NOW, env: {} }),
+    /owner only/i,
+  );
+});
+
+test("attachment download never overwrites an existing file or symlink", async (t) => {
+  const stateDir = await tempStateDir();
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  await seedSession(stateDir);
+  const ORIGINAL = Buffer.from("%PDF-1.4 synthetic overwrite guard\n");
+  const upstream = await startUpstream({
+    calendar: {},
+    board: { data: [boardPost(5, "2027-01-14T09:00:00", [attachmentRef(9, "Bericht")])] },
+    files: { report: { id: 9, bytes: ORIGINAL, filename: "Bericht.pdf", mimeType: "application/pdf" } },
+  });
+  t.after(() => upstream.close());
+
+  // The same state directory provisions one installation key for both runs.
+  const search = await spawnCli([
+    "messages", "--state-dir", stateDir, "--base-url", upstream.baseUrl,
+    "--source", "board", "--from", "2027-01-01", "--to", "2027-01-31",
+  ]);
+  assert.equal(search.code, 0, search.stderr);
+  const hit = JSON.parse(search.stdout).hits[0];
+  const downloadArgs = [
+    "attachment", "download",
+    "--state-dir", stateDir,
+    "--base-url", upstream.baseUrl,
+    "--message-ref", hit.message_ref,
+    "--attachment-ref", hit.attachments[0].attachment_ref,
+  ];
+
+  const out = join(stateDir, "original.pdf");
+  const first = await spawnCli([...downloadArgs, "--out", out]);
+  assert.equal(first.code, 0, first.stderr);
+  assert.deepEqual(await readFile(out), ORIGINAL);
+
+  // An existing target is refused and never modified.
+  const second = await spawnCli([...downloadArgs, "--out", out]);
+  assert.equal(second.code, 1);
+  assert.match(second.stderr, /existiert bereits/);
+  assert.deepEqual(await readFile(out), ORIGINAL, "the existing file stays untouched");
+
+  // A symlink is refused too; its target is never written.
+  const secretPath = join(stateDir, "secret");
+  await writeFile(secretPath, "geheimnis", { mode: 0o600 });
+  const linkPath = join(stateDir, "linked.pdf");
+  await symlink(secretPath, linkPath);
+  const third = await spawnCli([...downloadArgs, "--out", linkPath]);
+  assert.equal(third.code, 1);
+  assert.match(third.stderr, /existiert bereits/);
+  assert.equal(await readFile(secretPath, "utf8"), "geheimnis", "the symlink target stays untouched");
+
+  // A failed creation reports a static message, never a raw error with paths.
+  const fourth = await spawnCli([...downloadArgs, "--out", join(stateDir, "no", "such", "dir.pdf")]);
+  assert.equal(fourth.code, 1);
+  assert.match(fourth.stderr, /konnte nicht erstellt werden/);
+  assert.equal(fourth.stderr.includes("ENOENT"), false);
+  assert.equal(fourth.stderr.includes(stateDir), false);
+});
+
+test("login re-prompts only for explicit reauth or uncertain sessions", async (t) => {
+  // Upstream maintenance leaves the stored session untouched and stops
+  // without asking for credentials again.
+  const maintenanceDir = await tempStateDir();
+  t.after(() => rm(maintenanceDir, { recursive: true, force: true }));
+  await seedSession(maintenanceDir);
+  const maintenanceUpstream = await startUpstream({
+    maintenance: true,
+    calendar: {},
+    board: { data: [] },
+    files: {},
+  });
+  t.after(() => maintenanceUpstream.close());
+  const sessionBefore = await readFile(join(maintenanceDir, "session.json"), "utf8");
+
+  const maintenance = await spawnCli([
+    "login", "--state-dir", maintenanceDir, "--base-url", maintenanceUpstream.baseUrl,
+  ]);
+  assert.equal(maintenance.code, 1);
+  assert.match(maintenance.stderr, /bleibt unverändert/);
+  assert.equal(maintenance.stdout.includes("E-Mail"), false, "maintenance never starts a prompt");
+  assert.equal(
+    await readFile(join(maintenanceDir, "session.json"), "utf8"),
+    sessionBefore,
+    "the stored session stays untouched",
+  );
+
+  // A transport failure behaves like maintenance: report and stop.
+  const offlineDir = await tempStateDir();
+  t.after(() => rm(offlineDir, { recursive: true, force: true }));
+  await seedSession(offlineDir);
+  const offlineUpstream = await startUpstream({ calendar: {}, board: { data: [] }, files: {} });
+  const offlineUrl = offlineUpstream.baseUrl;
+  offlineUpstream.close();
+
+  const offline = await spawnCli(["login", "--state-dir", offlineDir, "--base-url", offlineUrl]);
+  assert.equal(offline.code, 1);
+  assert.match(offline.stderr, /bleibt unverändert/);
+  assert.equal(offline.stdout.includes("E-Mail"), false, "a transport failure never starts a prompt");
+
+  // An explicit re-authentication requirement does prompt.
+  const denyDir = await tempStateDir();
+  t.after(() => rm(denyDir, { recursive: true, force: true }));
+  await seedSession(denyDir);
+  const denyUpstream = await startUpstream({
+    denyAccount: true,
+    calendar: {},
+    board: { data: [] },
+    files: {},
+  });
+  t.after(() => denyUpstream.close());
+
+  const reauth = await spawnCli(["login", "--state-dir", denyDir, "--base-url", denyUpstream.baseUrl]);
+  assert.equal(reauth.code, 1);
+  assert.match(reauth.stdout, /neue Anmeldung erforderlich/);
+  assert.match(reauth.stderr, /Terminal/i, "the re-auth path reaches the prompt and refuses a pipe");
 });

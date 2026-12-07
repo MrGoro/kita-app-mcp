@@ -15,12 +15,19 @@
  *
  * The directory default follows the platform convention of the client;
  * `KITAPLUS_STATE_DIR` overrides it (the container uses `/data`).
+ *
+ * Creation is atomic: content is written to a private temporary file in the
+ * same directory and published with an exclusive link, so a concurrent reader
+ * never sees an empty final file and concurrent startups converge on the first
+ * published secret. Valid existing secrets are kept unchanged. Every error is
+ * a static `CliError` without paths or content.
  */
 
 import { randomBytes } from "node:crypto";
-import { lstat, mkdir, open, readFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, open, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { CliError } from "./errors.js";
 import { MessageTokenCodec } from "./message-tokens.js";
 
 export const SESSION_FILE_NAME = "session.json";
@@ -34,7 +41,7 @@ export function resolveStateDir(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.KITAPLUS_STATE_DIR?.trim();
   if (configured) {
     if (!isAbsolute(configured)) {
-      throw new Error("KITAPLUS_STATE_DIR must be an absolute path.");
+      throw new CliError("KITAPLUS_STATE_DIR must be an absolute path.");
     }
     return configured;
   }
@@ -60,66 +67,94 @@ export function bearerTokenPath(stateDir: string, env: NodeJS.ProcessEnv = proce
 }
 
 /**
- * Creates the state directory owner-only if needed. An existing path must be
- * a real directory owned by this user, never a symbolic link.
+ * Opens the state directory. An existing path must be a real directory owned
+ * by this user with owner-only permissions, never a symbolic link and never
+ * group/world accessible. A newly created directory is exactly 0700.
  */
 async function ensurePrivateDirectory(stateDir: string): Promise<void> {
+  let existed = true;
   try {
-    await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  } catch {
-    throw new Error("The state directory could not be created.");
+    await lstat(stateDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new CliError("The state directory could not be inspected.");
+    }
+    existed = false;
+    try {
+      await mkdir(stateDir, { recursive: true, mode: 0o700 });
+    } catch {
+      throw new CliError("The state directory could not be created.");
+    }
   }
   const info = await lstat(stateDir);
   if (info.isSymbolicLink() || !info.isDirectory()) {
-    throw new Error("The state directory must be a real directory, not a symbolic link.");
+    throw new CliError("The state directory must be a real directory, not a symbolic link.");
   }
   if (info.uid !== process.getuid?.()) {
-    throw new Error("The state directory must be owned by the current user.");
+    throw new CliError("The state directory must be owned by the current user.");
+  }
+  if (info.mode & 0o077) {
+    if (existed) {
+      throw new CliError("The state directory must be readable by its owner only.");
+    }
+    // Defeat the process umask for directories we created ourselves.
+    await chmod(stateDir, 0o700);
   }
 }
 
 /**
  * Reads a private file that this installation created itself. Symlinks and
- * group/world-readable files are rejected; the mode is tightened to 0600.
+ * group/world-readable files are rejected; empty files are rejected.
  */
 async function readPrivateFile(path: string): Promise<string> {
   const info = await lstat(path);
   if (info.isSymbolicLink() || !info.isFile()) {
-    throw new Error(`The file ${path} must be a regular file, not a symbolic link.`);
+    throw new CliError("A state file must be a regular file, not a symbolic link.");
   }
   if (info.uid !== process.getuid?.()) {
-    throw new Error(`The file ${path} must be owned by the current user.`);
+    throw new CliError("A state file must be owned by the current user.");
   }
   if (info.mode & 0o077) {
-    throw new Error(`The file ${path} must be readable by its owner only.`);
+    throw new CliError("A state file must be readable by its owner only.");
   }
   const text = await readFile(path, "utf8");
   if (!text.trim()) {
-    throw new Error(`The file ${path} is empty.`);
+    throw new CliError("A state file is empty.");
   }
   return text.trim();
 }
 
 /**
- * Creates a private file with fresh random content. A concurrent creator wins
- * the race; the loser re-reads and validates the winner's file.
+ * Publishes fresh content atomically: the content is written to a private
+ * temporary file in the same directory and moved into place with an
+ * exclusive link. A concurrent creator wins; this call then reports that the
+ * final file already exists and the caller validates the winner's content.
  */
-async function createPrivateFile(path: string, content: string): Promise<void> {
-  const handle = await open(path, "wx", 0o600).catch(async (error: NodeJS.ErrnoException) => {
-    if (error.code !== "EEXIST") throw new Error(`The file ${path} could not be created.`);
-    return undefined;
-  });
-  if (!handle) return;
+async function publishPrivateFile(path: string, content: string): Promise<boolean> {
+  const temp = join(dirname(path), `.${basename(path)}.${randomBytes(8).toString("hex")}.tmp`);
+  const handle = await open(temp, "wx", 0o600);
   try {
     await handle.writeFile(`${content}\n`, "utf8");
   } finally {
     await handle.close();
   }
+  try {
+    await link(temp, path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+      throw new CliError("A state file could not be published.");
+    }
+    return false;
+  } finally {
+    await rm(temp, { force: true });
+  }
 }
 
 /**
  * The installation key as a hex string of at least 32 bytes. Created on first
- * use and then shared unchanged by every process of this installation.
+ * use and then shared unchanged by every process of this installation. An
+ * existing valid key is kept; an unusable one stops the start-up.
  */
 export async function loadOrCreateInstallationKey(
   stateDir: string,
@@ -130,22 +165,33 @@ export async function loadOrCreateInstallationKey(
   try {
     const existing = await readPrivateFile(path);
     // The codec accepts the same formats; constructing it proves the key is usable.
-    new MessageTokenCodec(existing);
+    try {
+      new MessageTokenCodec(existing);
+    } catch {
+      throw new CliError("The installation key file does not contain a usable key.");
+    }
     return existing;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT") throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
   const key = randomBytes(32).toString("hex");
-  await createPrivateFile(path, key);
-  return readPrivateFile(path);
+  await publishPrivateFile(path, key);
+  // The first published file wins; a concurrent creator's file is equally valid.
+  const winner = await readPrivateFile(path);
+  try {
+    new MessageTokenCodec(winner);
+  } catch {
+    throw new CliError("The installation key file does not contain a usable key.");
+  }
+  return winner;
 }
 
 /**
  * The bearer token for the production HTTP endpoint. A file given through
  * `KITAPLUS_MCP_TOKEN_FILE` is only read and validated (a container secret may
  * be owned by another user); otherwise the token lives in the private state
- * directory and is created on first use.
+ * directory and is created on first use. Every path enforces the same valid
+ * format; an existing file that is too short or malformed is rejected.
  */
 export async function loadOrCreateBearerToken(
   stateDir: string,
@@ -153,24 +199,33 @@ export async function loadOrCreateBearerToken(
 ): Promise<string> {
   const configured = env.KITAPLUS_MCP_TOKEN_FILE?.trim();
   if (configured) {
-    const token = (await readFile(configured, "utf8")).trim();
+    let raw: string;
+    try {
+      raw = await readFile(configured, "utf8");
+    } catch {
+      throw new CliError("The configured token file could not be read.");
+    }
+    const token = raw.trim();
     if (!TOKEN_PATTERN.test(token)) {
-      throw new Error("The token file must contain at least 32 base64url characters.");
+      throw new CliError("The token file must contain at least 32 base64url characters.");
     }
     return token;
   }
   await ensurePrivateDirectory(stateDir);
   const path = bearerTokenPath(stateDir, env);
   try {
-    return await readPrivateFile(path);
+    const existing = await readPrivateFile(path);
+    if (!TOKEN_PATTERN.test(existing)) {
+      throw new CliError("The token file must contain at least 32 base64url characters.");
+    }
+    return existing;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "ENOENT") throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
-  await createPrivateFile(path, randomBytes(32).toString("hex"));
-  const token = await readPrivateFile(path);
-  if (!TOKEN_PATTERN.test(token)) {
-    throw new Error(`The file ${path} does not contain a usable bearer token.`);
+  await publishPrivateFile(path, randomBytes(32).toString("hex"));
+  const winner = await readPrivateFile(path);
+  if (!TOKEN_PATTERN.test(winner)) {
+    throw new CliError("The token file must contain at least 32 base64url characters.");
   }
-  return token;
+  return winner;
 }

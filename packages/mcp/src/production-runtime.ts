@@ -27,6 +27,7 @@ import {
 import { FileSessionStore, KitaPlusClient } from "kitaplus-client";
 import { CalendarService } from "./calendar-service.js";
 import { MessageService } from "./message-service.js";
+import { CliError } from "./errors.js";
 import { createProductionServer, MAX_ORIGINAL_BYTES } from "./production-server.js";
 import {
   loadOrCreateBearerToken,
@@ -107,7 +108,7 @@ export async function serveProduction(
   const bindHost = env.KITAPLUS_BIND_HOST ?? "127.0.0.1";
   const port = Number(env.KITAPLUS_PORT ?? "3000");
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new Error("KITAPLUS_PORT must be an integer from 0 to 65535.");
+    throw new CliError("KITAPLUS_PORT must be an integer from 0 to 65535.");
   }
 
   // Production always requires the bearer token, even on loopback.
