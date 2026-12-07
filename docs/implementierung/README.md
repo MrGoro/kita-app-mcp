@@ -7,6 +7,7 @@ Hier liegen die Arbeitspläne für die [erste Version und ihre Ausbaustufen](../
 - [03 – Repository, Testtunnel und private Inbetriebnahme](03-infrastruktur.md)
 - [04 – Arbeitsübergabe und Review](04-review.md)
 - [05 – Eigenständiger API-Client für einen parallelen Arbeitsauftrag](05-api-client.md)
+- [Kopierfertiger Auftrag für den API-Client](auftrag-api-client.txt)
 
 ## Abhängigkeiten und Basis-Image
 

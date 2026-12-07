@@ -28,7 +28,7 @@ Die Hashes stimmen über stdio, lokales Streamable HTTP und Streamable HTTP im a
 
 ## 2. Konto und Lesevertrag
 
-1. Lokales Login für einen freigeschalteten Eltern-Zugang prüfen. Anmeldeart, Zwei-Faktor-Bedarf, Verhalten einer bestehenden PWA-Sitzung und Reauth nach Ablauf festhalten.
+1. Nach den automatisierten Tests führt der Nutzer den [Live-Check](05-api-client.md#live-abgleich-beim-nutzer) im eigenen Terminal mit einem freigeschalteten Eltern-Zugang aus. Anmeldeart, Zwei-Faktor-Bedarf, Verhalten einer bestehenden PWA-Sitzung und Reauth nach Ablauf festhalten, soweit beobachtet. Teilbar sind die Prüfergebnisse und bereinigte Fehlercodes.
 2. Ein Kind, Kalender über einen Monatswechsel, je eine Nachricht aus Brett und Postfach und ihre Anhänge mit der PWA vergleichen. Lesestatus und Rückmeldung vor und nach dem Abruf prüfen. Beteiligte Module und bekannte Einschränkungen kurz dokumentieren.
 3. Ein synthetisches Mehrkinder-Fixture mit zwei Kindern, unterschiedlichen Gruppen/Einrichtungen und getrennten Verpflegungszuordnungen aufnehmen. Anhand der Daten belegen, dass die Zuordnung für spätere Abwesenheiten und Essen ohne Änderung des Kontomodells möglich ist.
 4. Die erste Runde nutzt nur Leseaufrufe und Sitzungsverwaltung. Dokumentieren, welche späteren VPP- und Abwesenheitsprüfungen ein geeignetes Konto oder eine vorgesehene Testumgebung brauchen.

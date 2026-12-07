@@ -8,6 +8,8 @@ Die implementierende KI erhält die Paket-ID, den Planabschnitt, die relevanten 
 
 Die reviewende KI liest das Paket und den Diff unabhängig. Sie kontrolliert die Abnahmekriterien, führt die passenden lokalen Prüfungen aus und meldet konkrete Fehler mit Schweregrad und Dateistelle. Fehlende Live-Evidenz wird getrennt von nachgewiesenen Fehlern erfasst. Wenn ein Befund den Vertrag ändert, wird der Vertrag nachvollziehbar aktualisiert und nur das betroffene Paket neu geprüft.
 
+Beim API-Client vergleicht der Review die synthetischen Test-Requests mit den in der API-Referenz belegten Aufrufen. Er prüft in einem sauberen Checkout des Kandidaten insbesondere öffentliche Paket-Exports, Konkurrenz über Prozessgrenzen, die Fehlerpfade der Sessionrotation und bytegetreue Anhänge. Korrigierte Fehler werden mit einem reproduzierbaren Test am neuen Kandidaten geprüft. Der echte Kontoabgleich folgt durch den Nutzer. [Testmatrix und Live-Abgleich](05-api-client.md#testmatrix-für-die-abnahme)
+
 ## Prüffälle je Schnittstelle
 
 | Fall | Beleg oder Erwartung | Paket |

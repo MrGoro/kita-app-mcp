@@ -16,7 +16,7 @@ Die erste Version soll Termine, Schließtage, Schwarzes Brett, persönliches Pos
 
 P1, P2 und das lokale Containergerüst können aus P0 unabhängig beginnen. Sie brauchen getrennte Diffs, falls sie gleichzeitig bearbeitet werden. Für Kalender und Nachrichten muss der ChatGPT-Dateipfad noch nicht geklärt sein. Der vollständige Release-Kandidat braucht den Web- und Mobilnachweis.
 
-Für eine separate Umsetzung bündelt [der Client-Arbeitsauftrag](05-api-client.md) die Bibliotheksanteile von P2 und P3. Interaktive Bedienung, gemeinsamer dateibasierter Sitzungsbetrieb und fachliche Aggregation sind Integrationsaufgaben. Währenddessen kann P1 mit künstlichen Dateien weiterlaufen.
+Für eine separate Umsetzung bündelt [der Client-Arbeitsauftrag](05-api-client.md) die Bibliotheksanteile von P2 und P3 einschließlich lokalem Sitzungsspeicher und einem Prüfbefehl. Die reguläre CLI, der gemeinsame Sitzungsbetrieb von CLI und Dienst und die fachliche Aggregation sind Integrationsaufgaben. Währenddessen kann P1 mit künstlichen Dateien weiterlaufen.
 
 ## P0 – Repository und Prüfkommandos
 
@@ -32,7 +32,7 @@ Für eine separate Umsetzung bündelt [der Client-Arbeitsauftrag](05-api-client.
 
 ## P2 – Sitzung und autorisierter HTTP-Client
 
-- **Umsetzen.** Client A liefert Login, ggf. 2FA, Refresh und den injizierbaren Sitzungs- und Transportvertrag für das beobachtete Backend. Die Integration bedient Login und 2FA per lokaler CLI und implementiert den Dateiadapter für den rotierten Sitzungsstand. Bei gemeinsamem Volume teilen CLI und Dienst Sperre und Speicherformat. Die [KitaPlus-Referenz](../kitaplus-api.md#sitzung) legt die beobachteten Felder fest.
+- **Umsetzen.** Client A liefert Login, ggf. 2FA, Refresh, den injizierbaren Sitzungs- und Transportvertrag und den verwendbaren lokalen Dateiadapter. Die Integration bedient Login und 2FA per lokaler CLI. Bei gemeinsamem Volume nutzen CLI und Dienst denselben Dateiadapter und teilen Sperre und Speicherformat. Die [KitaPlus-Referenz](../kitaplus-api.md#sitzung) legt die beobachteten Felder fest.
 - **Review.** Passwort und Einmalcode erscheinen weder in Argumentlisten noch in Persistenz, Tool-Schemas oder Logs. Zwei gleichzeitige Aufrufe mit abgelaufenem Zugriffstoken lösen einen Refresh aus. Ein rotierter Token übersteht einen Neustart. Bei abgewiesenem Refresh kommt eine klare Aufforderung zur erneuten Anmeldung. Tests erfassen Methoden und Pfade und lassen fachliche POSTs außerhalb der Login-/Refresh-Regeln auffallen.
 - **Ergebnis.** Tests für normale Anmeldung, 2FA-Challenge, Erneuerung, Konkurrenz, Wartung und Reauth. Beim autorisierten Live-Test einmal dokumentieren, ob sich Browser- und Tool-Sitzung gegenseitig ablösen. [Kontoabgleich](01-machbarkeit.md#2-konto-und-lesevertrag)
 

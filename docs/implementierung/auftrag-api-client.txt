@@ -1,0 +1,56 @@
+Implementiere den eigenständigen KitaPlus-API-Client in diesem Repository.
+
+Ziel
+Liefere eine benutzbare TypeScript-Bibliothek in packages/client mit Login,
+2FA-Fortsetzung, Session-Erneuerung und Wiederverwendung nach einem Neustart.
+Implementiere den lesenden MVP vollständig. Dazu gehören Kalenderseiten,
+Schwarzes Brett, persönliches Postfach, Einrichtungen und Kinder sowie der
+unveränderte Download von Anhängen aus beiden Nachrichtenquellen.
+
+Vorgehen
+Lies zuerst docs/implementierung/05-api-client.md und docs/kitaplus-api.md.
+Prüfe den vorhandenen Projektstand und nutze einen eigenen Branch oder Worktree.
+Setze A (Transport und Sitzung) und B (Lesedaten) in getrennt prüfbaren Schritten
+um. Übernimm Implementierung, Tests, Fehlerbehebung und Abschlussprüfung
+eigenständig. Triff reversible technische Entscheidungen selbst. Bei unklaren
+API-Details prüfe die in der API-Referenz verlinkten Quellen, dokumentiere
+die belegte Grenze und arbeite an allen unabhängigen Teilen weiter.
+
+Umfang
+Der Client exportiert eine kleine typisierte Schnittstelle für die belegten
+KitaPlus-Aufrufe. Validierung erfolgt an der HTTP-Grenze. Er erhält Seiten- und
+Quellinformationen für die aufrufende Schicht. Originaldateien werden bytegetreu
+und vollständig ausgegeben. Fachliche Aggregation, MCP, produktive CLI,
+Verpflegung, Abwesenheiten und fachliche Schreibzugriffe sind Folgeaufträge.
+
+Die Bibliothek unterstützt einen injizierbaren Sitzungs- und Transportvertrag
+und liefert einen nutzbaren lokalen Dateispeicher für macOS und Linux. Teste
+den Sitzungswechsel auch über getrennte Prozesse. Vergib restriktive Rechte
+und halte die Speicherung von rotierten Tokens konsistent. Sende KitaPlus-
+Zugangsdaten ausschließlich an das vorgesehene KitaPlus-Backend.
+
+Qualität und Live-Abgleich
+Setze die Testmatrix in docs/implementierung/05-api-client.md um. Nutze einen
+synthetischen HTTP-Upstream und die öffentliche Paket-Schnittstelle. Prüfe
+Requests, Fehler, Paginierung, Tokenrotation unter Konkurrenz, Originalbytes
+und das Fehlen sensibler Inhalte in Fehlermeldungen. Die Tests laufen im
+bestehenden npm test und in GitHub Actions ohne echtes Konto. Verwende die
+vorhandenen Build- und Testwerkzeuge, soweit sie ausreichen. Für neue oder
+geänderte direkte Abhängigkeiten prüfe die neueste stabile Version im offiziellen
+Register und dokumentiere jede kompatibilitätsbedingte Abweichung.
+
+Liefere einen kleinen optionalen Live-Check für den Nutzer. Er fragt Zugangsdaten
+im eigenen lokalen Terminal ab, blendet Passwort und Einmalcode aus und gibt nur
+Prüfstatus aus. Er benutzt die öffentliche Schnittstelle und ist vom
+automatischen Test getrennt. Entwickle und teste ihn synthetisch. Der Nutzer
+führt den echten Abgleich selbst aus. Bitte weder im Chat noch für CI um echte
+Zugangsdaten oder reale Nachrichten und Anhänge.
+
+Abgabe
+Liefere den implementierten Client, umfangreiche Tests, ein kurzes Nutzungs-
+beispiel, die Anleitung zum Live-Check und den reviewbaren Diff. Führe npm ci,
+npm run typecheck und npm test aus. Prüfe die Paket-Exports aus Sicht eines
+TypeScript-Nutzers und erstelle einen Coverage-Bericht für den Client. Berichte
+die Ergebnisse, kritische Lücken und offene Live-Prüfungen getrennt. Behebe
+reproduzierbare Fehler vor der Abgabe. Schließe die Umsetzung mit Code und
+Prüfnachweisen ab.
