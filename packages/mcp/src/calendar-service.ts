@@ -3,12 +3,8 @@
  * tool and the `kitaplus events` CLI command. CLI and MCP will expose this same
  * operation, so the result contract lives here and not in either surface.
  *
- * The service drives the client's public calendar pages (`getCalendarPage`) itself
- * instead of using `getCalendarMonth`. Reason: the client's collection result treats a
- * short page without `total` as the end of the list (API review finding,
- * docs/implementierung/06-client-review-und-weiterarbeit.md). This service only claims
- * complete coverage for a month when the end is proven: a proven `total` was consumed,
- * or an empty page ended the list, without a page limit or a repeated page in between.
+ * It reads public `getCalendarPage` results to preserve successful pages when a later
+ * request fails. An empty page or a consistent `total` can prove the end of a month.
  *
  * Domain assumptions (month overflow, all-day boundary, DST wall-clock resolution) are
  * documented with their sources in docs/tool-schnittstelle.md and marked in the result
@@ -90,7 +86,7 @@ export interface CalendarMonthCoverage {
   /** `window` months cover the requested range, `boundary` months catch entries that start outside it but overlap it. */
   role: "window" | "boundary";
   status: CalendarMonthStatus;
-  /** `null` when complete; otherwise `fetch-failed:<code>`, `page-limit` or `repeated-page`. */
+  /** `null` when the end of the month was verified. */
   reason: string | null;
   pages: number;
   /** Entries seen for this month after per-facility deduplication. */
@@ -110,8 +106,10 @@ export interface CalendarCoverage {
     filter: CalendarEventTypeFilter | null;
     maxDays: number;
   };
-  /** `complete` only when every fetched month, including boundary months, proved its end. */
+  /** Coverage of the queried month pages and the entries they produced. */
   status: "complete" | "partial";
+  /** It is unverified whether KitaPlus lists every overlapping event in these months. */
+  overlapCoverage: "unverified";
   months: CalendarMonthCoverage[];
   assumptions: CalendarCoverageAssumption[];
 }
@@ -144,7 +142,7 @@ interface WindowBounds {
   to: string;
   type: CalendarEventTypeFilter | null;
   fromStartMs: number;
-  toEndMs: number;
+  toExclusiveMs: number;
 }
 
 interface PlannedMonth {
@@ -257,9 +255,13 @@ export class CalendarService {
     if (!fetchedAnyMonth && firstError !== undefined) throw firstError;
 
     const items: CalendarEventItem[] = [];
+    let skippedEntries = false;
     for (const item of collected.values()) {
       const built = buildItem(item, window);
-      if (built.warning) warnings.push(built.warning);
+      if (built.warning) {
+        warnings.push(built.warning);
+        skippedEntries = true;
+      }
       if (built.item && matchesFilter(built.item, window.type)) items.push(built.item);
     }
     items.sort(compareItems);
@@ -267,7 +269,7 @@ export class CalendarService {
     return {
       items,
       asOf: new Date(this.#now()).toISOString(),
-      coverage: buildCoverage(window, monthCoverages, items),
+      coverage: buildCoverage(window, monthCoverages, items, skippedEntries),
       nextCursor: null,
       warnings,
     };
@@ -293,12 +295,17 @@ export class CalendarService {
     let reason: string | null = null;
 
     for (;;) {
-      const page = await this.#client.getCalendarPage(year, month, {
-        start,
-        limit: this.#pageLimit,
-      });
+      let page;
+      try {
+        page = await this.#client.getCalendarPage(year, month, { start, limit: this.#pageLimit });
+      } catch (error) {
+        if (pages === 0) throw error;
+        reason = `fetch-failed:${errorCodeOf(error)}`;
+        break;
+      }
       pages += 1;
-      if (page.page.total !== null) total ??= page.page.total;
+      const totalChanged = total !== null && page.page.total !== null && total !== page.page.total;
+      total ??= page.page.total;
       const returned = page.items.length;
       let fresh = 0;
       for (const entry of page.items) {
@@ -311,18 +318,16 @@ export class CalendarService {
       }
       received += returned;
 
-      if (returned === 0) {
-        endProven = true;
+      if (totalChanged || (total !== null && (received > total || (returned === 0 && received < total)))) {
+        reason = "inconsistent-total";
         break;
       }
-      if (total !== null && received >= total) {
-        endProven = true;
-        break;
-      }
-      // Without a `total` a short page is only the client's assumption. The loop keeps
-      // going while pages return entries; an empty page then proves the end.
-      if (fresh === 0) {
+      if (returned > 0 && fresh === 0) {
         reason = "repeated-page";
+        break;
+      }
+      if (returned === 0 || received === total) {
+        endProven = true;
         break;
       }
       if (pages >= this.#maxPagesPerMonth) {
@@ -371,12 +376,15 @@ function parseWindow(request: ListCalendarEventsRequest): WindowBounds {
   if (type !== null && type !== "event" && type !== "closure" && type !== "holiday") {
     throw new InvalidInputError(`"type" must be one of "event", "closure" or "holiday".`);
   }
+  const nextDay = new Date(Date.UTC(toYear, toMonth - 1, toDay + 1));
   return {
     from,
     to,
     type,
     fromStartMs: wallTimeToInstant([fromYear, fromMonth, fromDay, 0, 0, 0]).instantMs,
-    toEndMs: wallTimeToInstant([toYear, toMonth, toDay, 23, 59, 59]).instantMs + 999,
+    toExclusiveMs: wallTimeToInstant([
+      nextDay.getUTCFullYear(), nextDay.getUTCMonth() + 1, nextDay.getUTCDate(), 0, 0, 0,
+    ]).instantMs,
   };
 }
 
@@ -458,10 +466,12 @@ function buildItem(
   const end = parseSourceTimestamp(entry.endsAt);
   const range = buildRange(start, end);
 
-  const overlaps = range.allDay
+  const overlaps = range.startInstant === null || range.endInstant === null
     ? range.startDate <= window.to && range.endDate >= window.from
-    : Math.min(range.startInstant as number, range.endInstant as number) <= window.toEndMs &&
-      Math.max(range.startInstant as number, range.endInstant as number) >= window.fromStartMs;
+    : range.startInstant < window.toExclusiveMs &&
+      (range.startInstant === range.endInstant
+        ? range.startInstant >= window.fromStartMs
+        : range.endInstant > window.fromStartMs);
   if (!overlaps) return { item: null, warning: null };
 
   const category =
@@ -612,16 +622,17 @@ function buildRange(start: SourceTimestamp, end: SourceTimestamp | null): BuiltR
   const endZoned = wallTimeToInstant([end.year, end.month, end.day, end.hour, end.minute, end.second]);
   if (endZoned.status === "gap") assumptions.push("dst-gap-shifted-forward");
   if (endZoned.status === "ambiguous") assumptions.push("dst-ambiguous-first-occurrence");
-  const endInstant = endZoned.instantMs;
-  if (endInstant < startInstant) assumptions.push("end-before-start");
+  const endBeforeStart = endZoned.instantMs < startInstant;
+  if (endBeforeStart) assumptions.push("end-before-start");
+  const endInstant = endBeforeStart ? startInstant : endZoned.instantMs;
   return {
     allDay: false,
     startDate,
-    endDate: dateKeyFromInstant(endInstant),
+    endDate: dateKeyFromInstant(endInstant > startInstant ? endInstant - 1_000 : endInstant),
     startInstant,
     endInstant,
     startText,
-    endText: formatZoned(endZoned),
+    endText: endBeforeStart ? startText : formatZoned(endZoned),
     assumptions,
   };
 }
@@ -635,21 +646,19 @@ function matchesFilter(item: CalendarEventItem, type: CalendarEventTypeFilter | 
 
 /** Stable order: start, end, facility, entry id. All-day entries sort by their calendar date. */
 function compareItems(left: CalendarEventItem, right: CalendarEventItem): number {
-  const leftStart = startSortKey(left);
-  const rightStart = startSortKey(right);
-  if (leftStart !== rightStart) return leftStart - rightStart;
+  const dateOrder = left.startDate.localeCompare(right.startDate);
+  if (dateOrder !== 0) return dateOrder;
+  if (left.allDay !== right.allDay) return left.allDay ? -1 : 1;
+  if (left.start && right.start) {
+    const timeOrder = Date.parse(left.start) - Date.parse(right.start);
+    if (timeOrder !== 0) return timeOrder;
+  }
   const leftEnd = left.endDate.localeCompare(right.endDate);
   if (leftEnd !== 0) return leftEnd;
   const leftFacility = left.facilityId ?? -1;
   const rightFacility = right.facilityId ?? -1;
   if (leftFacility !== rightFacility) return leftFacility - rightFacility;
   return left.entryId - right.entryId;
-}
-
-function startSortKey(item: CalendarEventItem): number {
-  if (!item.allDay && item.start) return Date.parse(item.start);
-  const [year, month, day] = ymdParts(item.startDate);
-  return Date.UTC(year, month - 1, day);
 }
 
 function parseSourceTimestamp(value: string | null): SourceTimestamp | null {
@@ -688,7 +697,7 @@ function monthWarnings(
       {
         code: "month-page-limit",
         message: `Month ${monthLabel(planned.year, planned.month)} stopped at the page limit; its end is not proven.`,
-        action: "Raise maxPagesPerMonth or request a shorter window, then repeat the call.",
+        action: "Verify the affected month in the KitaPlus app.",
         year: planned.year,
         month: planned.month,
       },
@@ -705,6 +714,15 @@ function monthWarnings(
       },
     ];
   }
+  if (coverage.reason === "inconsistent-total") {
+    return [{
+      code: "month-inconsistent-total",
+      message: `Month ${monthLabel(planned.year, planned.month)} reported conflicting page totals.`,
+      action: "Repeat the call or verify the month in the KitaPlus app.",
+      year: planned.year,
+      month: planned.month,
+    }];
+  }
   return [
     {
       code: "month-incomplete",
@@ -720,6 +738,7 @@ function buildCoverage(
   window: WindowBounds,
   monthCoverages: CalendarMonthCoverage[],
   items: CalendarEventItem[],
+  skippedEntries: boolean,
 ): CalendarCoverage {
   const months = monthCoverages;
   const assumptions: CalendarCoverageAssumption[] = [
@@ -751,7 +770,8 @@ function buildCoverage(
       filter: window.type,
       maxDays: MAX_CALENDAR_WINDOW_DAYS,
     },
-    status: months.every((coverage) => coverage.status === "complete") ? "complete" : "partial",
+    status: !skippedEntries && months.every((coverage) => coverage.status === "complete") ? "complete" : "partial",
+    overlapCoverage: "unverified",
     months,
     assumptions,
   };

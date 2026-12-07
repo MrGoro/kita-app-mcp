@@ -101,6 +101,7 @@ test("invalid dates, order, oversized windows and filters fail as invalid_input 
   const ok = await service.listEvents({ from: "2026-01-01", to: "2026-04-03" });
   assert.equal(ok.items.length, 0);
   assert.equal(ok.coverage.status, "complete");
+  assert.equal(ok.coverage.overlapCoverage, "unverified");
 });
 
 // ---------------------------------------------------------------------------
@@ -169,6 +170,7 @@ test("multi-day entries overlap the window at their edges and outside entries st
   const result = await service.listEvents({ from: "2026-06-10", to: "2026-06-12" });
 
   assert.deepEqual(result.items.map((item) => item.entryId), [1, 3, 2]);
+  assert.equal(result.coverage.status, "partial");
   const timed = result.items.find((item) => item.entryId === 1);
   assert.equal(timed.allDay, false);
   assert.equal(timed.start, "2026-06-08T08:00:00+02:00");
@@ -187,6 +189,22 @@ test("multi-day entries overlap the window at their edges and outside entries st
   );
 });
 
+test("a timed event ending at midnight does not overlap the next day, unlike a point event", async () => {
+  const { service } = serviceWith(pagesUpstream({
+    "2026-06": {
+      entries: [
+        entry(1, 10, "2026-06-09T18:00:00", { enddatum: "2026-06-10T00:00:00" }),
+        entry(2, 10, "2026-06-10T00:00:00", { enddatum: "2026-06-10T00:00:00" }),
+      ],
+      total: 2,
+    },
+  }));
+  const result = await service.listEvents({ from: "2026-06-10", to: "2026-06-10" });
+  assert.deepEqual(result.items.map((item) => item.entryId), [2]);
+  const previous = await service.listEvents({ from: "2026-06-09", to: "2026-06-09" });
+  assert.equal(previous.items[0].endDate, "2026-06-09");
+});
+
 test("entries sort deterministically by start, end, facility and entry id", async () => {
   const { service } = serviceWith(
     pagesUpstream({
@@ -196,15 +214,15 @@ test("entries sort deterministically by start, end, facility and entry id", asyn
           { ...entry(2, 10, "2026-06-02"), startdatum: "2026-06-02", enddatum: "2026-06-02" },
           entry(3, 10, "2026-06-05T08:00:00"),
           entry(4, 20, "2026-06-05T08:00:00"),
+          entry(5, 10, "2026-06-02T01:00:00"),
         ],
-        total: 4,
+        total: 5,
       },
     }),
   );
 
   const result = await service.listEvents({ from: "2026-06-01", to: "2026-06-30" });
-  // id2 (June 2, all-day), then the two 08:00 timed events (facility 10 before 20), then id1.
-  assert.deepEqual(result.items.map((item) => item.entryId), [2, 3, 4, 1]);
+  assert.deepEqual(result.items.map((item) => item.entryId), [2, 5, 3, 4, 1]);
 });
 
 // ---------------------------------------------------------------------------
@@ -302,12 +320,12 @@ test("duplicate ids dedupe within a facility but survive in different facilities
           if (query.start === "0") {
             return jsonResponse({
               data: [entry(1, 10, "2026-06-10T08:00:00"), entry(2, 10, "2026-06-11T08:00:00")],
-              total: 3,
+              total: 4,
             });
           }
           return jsonResponse({
             data: [entry(1, 10, "2026-06-10T08:00:00"), entry(1, 20, "2026-06-10T08:00:00")],
-            total: 3,
+            total: 4,
           });
         },
       },
@@ -430,14 +448,44 @@ test("a month that stops at the page limit is partial and names the page-limit n
   assert.ok(warning.action && warning.action.length > 0);
 });
 
+test("a later page failure retains confirmed entries and counts the successful page", async () => {
+  const { service } = serviceWith(pagesUpstream({
+    "2026-06": {
+      respond: ({ start }) => start === "0"
+        ? jsonResponse({ data: [entry(1, 10, "2026-06-11")], total: 2 })
+        : jsonResponse({}, 503),
+    },
+  }), { pageLimit: 1 });
+  const result = await service.listEvents({ from: "2026-06-10", to: "2026-06-12" });
+  assert.deepEqual(result.items.map((item) => item.entryId), [1]);
+  const june = result.coverage.months.find((month) => month.month === 6);
+  assert.deepEqual([june.status, june.reason, june.pages], ["partial", "fetch-failed:upstream-unavailable", 1]);
+});
+
+test("an empty page before the announced total leaves coverage partial", async () => {
+  const { service } = serviceWith(pagesUpstream({
+    "2026-06": {
+      respond: ({ start }) => jsonResponse({
+        data: start === "0" ? [entry(1, 10, "2026-06-11")] : [],
+        total: 2,
+      }),
+    },
+  }), { pageLimit: 1 });
+  const result = await service.listEvents({ from: "2026-06-10", to: "2026-06-12" });
+  assert.equal(result.items.length, 1);
+  assert.equal(result.coverage.status, "partial");
+  assert.equal(result.coverage.months.find((month) => month.month === 6).reason, "inconsistent-total");
+});
+
 test("a repeated page ends an unproven month without claiming full coverage", async () => {
   const { service } = serviceWith(
     pagesUpstream({
       "2026-06": {
-        // Ignores `start` and `total`: the same rows come back forever.
+        // Ignores `start`: counting repeated rows would appear to reach the given total.
         respond: () =>
           jsonResponse({
             data: [entry(1, 10, "2026-06-10T08:00:00"), entry(2, 10, "2026-06-11T08:00:00")],
+            total: 4,
           }),
       },
     }),

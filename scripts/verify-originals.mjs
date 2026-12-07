@@ -119,24 +119,31 @@ async function verifyStdio(format, sourceBytes) {
   }
 }
 
-async function startHttp() {
+async function startHttp(serve = serveFixtures) {
   const directory = await mkdtemp(join(tmpdir(), "kitaplus-original-http-"));
-  const token = randomBytes(32).toString("hex");
-  const tokenPath = join(directory, "token");
-  await writeFile(tokenPath, token, { mode: 0o600 });
-  const http = await serveFixtures("0.1.0", {
-    KITAPLUS_PORT: "0",
-    KITAPLUS_MCP_TOKEN_FILE: tokenPath,
-  });
-  return {
-    token,
-    directory,
-    endpoint: new URL(`http://127.0.0.1:${http.address().port}/mcp`),
-    async close() {
-      await http[Symbol.asyncDispose]();
-      await rm(directory, { recursive: true, force: true });
-    },
-  };
+  try {
+    const token = randomBytes(32).toString("hex");
+    const tokenPath = join(directory, "token");
+    await writeFile(tokenPath, token, { mode: 0o600 });
+    const http = await serve("0.1.0", {
+      KITAPLUS_PORT: "0",
+      KITAPLUS_MCP_TOKEN_FILE: tokenPath,
+    });
+    return {
+      token,
+      endpoint: new URL(`http://127.0.0.1:${http.address().port}/mcp`),
+      async close() {
+        try {
+          await http[Symbol.asyncDispose]();
+        } finally {
+          await rm(directory, { recursive: true, force: true });
+        }
+      },
+    };
+  } catch (error) {
+    await rm(directory, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 async function verifyHttpWithClient(endpoint, token, format, sourceBytes, expectedSha256) {
@@ -258,19 +265,12 @@ async function verifyLarge(copies) {
 
     const largeHttpModule = join(temporaryRoot, "mcp", "dist", "fixture-http.js");
     const { serveFixtures: serveLargeFixtures } = await import(pathToFileURL(largeHttpModule).href);
-    const directory = await mkdtemp(join(tmpdir(), "kitaplus-original-large-http-"));
-    const token = randomBytes(32).toString("hex");
-    const tokenPath = join(directory, "token");
-    await writeFile(tokenPath, token, { mode: 0o600 });
-    const http = await serveLargeFixtures("0.1.0", {
-      KITAPLUS_PORT: "0",
-      KITAPLUS_MCP_TOKEN_FILE: tokenPath,
-    });
-    const endpoint = new URL(`http://127.0.0.1:${http.address().port}/mcp`);
+    const { endpoint, token, close } = await startHttp(serveLargeFixtures);
     try {
       const sourceBytes = await readFile(join(temporaryRoot, "mcp", "fixtures", "original.pdf"));
       const sdk = await verifyHttpWithClient(endpoint, token, "pdf", sourceBytes, sha256(sourceBytes));
       const envelope = await verifyHttpEnvelope(endpoint, token, "pdf");
+      assert.equal(envelope.sha256, sdk.sha256, "large raw response does not contain the original bytes");
       assert.ok(envelope.responseBytes < tunnelLimitBytes, "large response exceeds the tunnel limit");
       return {
         mode: "large",
@@ -282,8 +282,7 @@ async function verifyLarge(copies) {
         underTunnelLimit: envelope.underTunnelLimit,
       };
     } finally {
-      await http[Symbol.asyncDispose]();
-      await rm(directory, { recursive: true, force: true });
+      await close();
     }
   } finally {
     await rm(temporaryRoot, { recursive: true, force: true });
