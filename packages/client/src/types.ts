@@ -263,6 +263,70 @@ export interface AccountIdentity {
   raw: Readonly<Record<string, unknown>>;
 }
 
+export interface MealOrderRequest {
+  childId: number;
+  parentAccountId: number;
+  /** Start day as `YYYY-MM-DD`. */
+  from: string;
+  /** End day as `YYYY-MM-DD`. */
+  to: string;
+}
+
+export interface MealBooking {
+  /** `false` = active booking, `true` = canceled. null = KitaPlus gave no usable flag. */
+  isCancelled: boolean | null;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface MealVariant {
+  id: number | null;
+  name: string | null;
+  /** Exact price as the decimal string KitaPlus sent, for example `"3.85"`. No currency is inferred. */
+  price: string | null;
+  isOrderable: boolean | null;
+  isCancellable: boolean | null;
+  /** null when the variant carries no `bestellung`, which means nothing is booked. */
+  booking: MealBooking | null;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface MealType {
+  id: number | null;
+  name: string | null;
+  isOrderable: boolean | null;
+  isCancellable: boolean | null;
+  variants: MealVariant[];
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface MealDay {
+  /** Raw KitaPlus day value, for example `2026-06-11T00:00:00`. No timezone conversion. */
+  date: string | null;
+  mealTypes: MealType[];
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface MealOrderData {
+  days: MealDay[];
+  source: SourceInfo;
+}
+
+export interface MealAccount {
+  id: number;
+  isActive: boolean | null;
+  /**
+   * Exact balance as the decimal string KitaPlus sent, including `"0.00"`. The response carries no
+   * verified currency, so none is reported.
+   */
+  balance: string | null;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface MealAccountsResult {
+  accounts: MealAccount[];
+  source: SourceInfo;
+}
+
 export type AttachmentSource = "board" | "inbox";
 
 export interface DownloadAttachmentOptions {

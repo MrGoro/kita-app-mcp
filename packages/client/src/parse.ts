@@ -8,6 +8,11 @@ import type {
   FacilitySummary,
   InboxItem,
   InboxMessage,
+  MealAccount,
+  MealBooking,
+  MealDay,
+  MealType,
+  MealVariant,
   NamedGroup,
   ParentAccountSummary,
 } from "./types.js";
@@ -121,6 +126,79 @@ export function parseAttachmentList(
   if (value === undefined || value === null) return [];
   const list = requiredArray(value, context, path);
   return list.map((item, index) => parseAttachment(item, context, `${path}[${index}]`));
+}
+
+/**
+ * Meal plan and booking status per day. Only the first `data[]` entry is read, as the pinned
+ * reference client does; an empty `data` is a valid result without bookings.
+ */
+export function parseMealOrderData(body: Record<string, unknown>, context: ParseContext): MealDay[] {
+  const data = requiredArray(body.data, context, "data");
+  if (data.length === 0) return [];
+  const entry = requiredRecord(data[0], context, "data[0]");
+  const days = optionalArray(entry.tage, context, "data[0].tage");
+  return days.map((value, index) => parseMealDay(value, context, `data[0].tage[${index}]`));
+}
+
+export function parseMealAccounts(body: Record<string, unknown>, context: ParseContext): MealAccount[] {
+  const data = requiredArray(body.data, context, "data");
+  return data.map((value, index) => {
+    const account = requiredRecord(value, context, `data[${index}]`);
+    return {
+      id: requiredNumber(account.id, context, `data[${index}].id`),
+      isActive: optionalBoolean(account.istAktiv, context, `data[${index}].istAktiv`),
+      balance: optionalDecimal(account.kontostand, context, `data[${index}].kontostand`),
+      raw: account,
+    };
+  });
+}
+
+function parseMealDay(value: unknown, context: ParseContext, path: string): MealDay {
+  const day = requiredRecord(value, context, path);
+  const mealTypes = optionalArray(day.mahlzeitArten, context, `${path}.mahlzeitArten`);
+  return {
+    date: optionalString(day.datum, context, `${path}.datum`),
+    mealTypes: mealTypes.map((meal, index) => parseMealType(meal, context, `${path}.mahlzeitArten[${index}]`)),
+    raw: day,
+  };
+}
+
+function parseMealType(value: unknown, context: ParseContext, path: string): MealType {
+  const mealType = requiredRecord(value, context, path);
+  const variants = optionalArray(mealType.varianten, context, `${path}.varianten`);
+  return {
+    id: optionalNumber(mealType.id, context, `${path}.id`),
+    name: optionalString(mealType.name, context, `${path}.name`),
+    isOrderable: optionalBoolean(mealType.istBestellbar, context, `${path}.istBestellbar`),
+    isCancellable: optionalBoolean(mealType.istAbbestellbar, context, `${path}.istAbbestellbar`),
+    variants: variants.map((variant, index) =>
+      parseMealVariant(variant, context, `${path}.varianten[${index}]`),
+    ),
+    raw: mealType,
+  };
+}
+
+function parseMealVariant(value: unknown, context: ParseContext, path: string): MealVariant {
+  const variant = requiredRecord(value, context, path);
+  return {
+    id: optionalNumber(variant.id, context, `${path}.id`),
+    name: optionalString(variant.name, context, `${path}.name`),
+    price: optionalDecimal(variant.preis, context, `${path}.preis`),
+    isOrderable: optionalBoolean(variant.istBestellbar, context, `${path}.istBestellbar`),
+    isCancellable: optionalBoolean(variant.istAbbestellbar, context, `${path}.istAbbestellbar`),
+    booking: parseMealBooking(variant.bestellung, context, `${path}.bestellung`),
+    raw: variant,
+  };
+}
+
+/** A missing or null `bestellung` means nothing is booked; it is never turned into a booking. */
+function parseMealBooking(value: unknown, context: ParseContext, path: string): MealBooking | null {
+  const booking = optionalRecord(value);
+  if (!booking) return null;
+  return {
+    isCancelled: optionalBoolean(booking.istAbbestellt, context, `${path}.istAbbestellt`),
+    raw: booking,
+  };
 }
 
 function parseCalendarEntry(value: unknown, context: ParseContext, path: string): CalendarEntry {
@@ -283,6 +361,11 @@ function optionalRecord(value: unknown): Record<string, unknown> | undefined {
   return value as Record<string, unknown>;
 }
 
+function optionalArray(value: unknown, context: ParseContext, path: string): unknown[] {
+  if (value === undefined || value === null) return [];
+  return requiredArray(value, context, path);
+}
+
 function requiredNumber(value: unknown, context: ParseContext, path: string): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
     throw new UnexpectedResponseError(context.endpoint, context.status, `${path} must be a number.`);
@@ -307,6 +390,18 @@ function optionalBoolean(value: unknown, context: ParseContext, path: string): b
   if (value === undefined || value === null) return null;
   if (typeof value !== "boolean") {
     throw new UnexpectedResponseError(context.endpoint, context.status, `${path} must be a boolean.`);
+  }
+  return value;
+}
+
+/**
+ * A decimal value exactly as KitaPlus sent it, for example `"25.00"` or `"0.00"`. The string is
+ * kept verbatim; a value that is not a decimal string is an unexpected response, not a guess.
+ */
+function optionalDecimal(value: unknown, context: ParseContext, path: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || !/^-?\d+(?:\.\d+)?$/.test(value)) {
+    throw new UnexpectedResponseError(context.endpoint, context.status, `${path} must be a decimal string.`);
   }
   return value;
 }

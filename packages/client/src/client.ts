@@ -26,6 +26,8 @@ import {
   parseCalendarList,
   parseFacilitiesAndChildren,
   parseInboxList,
+  parseMealAccounts,
+  parseMealOrderData,
 } from "./parse.js";
 import { MemorySessionStore } from "./session.js";
 import type {
@@ -44,6 +46,9 @@ import type {
   KitaPlusClientOptions,
   LoginCredentials,
   LoginResult,
+  MealAccountsResult,
+  MealOrderData,
+  MealOrderRequest,
   PageOptions,
   PageInfo,
   PageResult,
@@ -343,6 +348,46 @@ export class KitaPlusClient {
     const { body, source } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
     const parsed = parseAccount(body, { endpoint: path, status: 200 });
     return { id: parsed.id, raw: parsed.raw, source };
+  }
+
+  /**
+   * Meal plan and booking status per day for one child. Only the first `data[]` entry is read,
+   * as the pinned reference client does. Days, meal types and variants keep their KitaPlus
+   * values; a variant without `bestellung` stays without a booking.
+   */
+  async getMealOrderData(request: MealOrderRequest): Promise<MealOrderData> {
+    if (!Number.isInteger(request.childId) || request.childId <= 0) {
+      throw new KitaPlusConfigError("childId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.parentAccountId) || request.parentAccountId <= 0) {
+      throw new KitaPlusConfigError("parentAccountId must be a positive integer.");
+    }
+    const from = strictDateOnly(request.from, "from");
+    const to = strictDateOnly(request.to, "to");
+    if (from > to) {
+      throw new KitaPlusConfigError("from must not be after to.");
+    }
+    const path = "/vpp/bestelldaten";
+    const query: Record<string, string | number | boolean> = {
+      kindId: request.childId,
+      elternkontoId: request.parentAccountId,
+      startdatum: from,
+      enddatum: to,
+      ignoriereSchliesstage: 1,
+    };
+    const { body, source } = await this.#authorizedJson(path, query, this.#maxJsonResponseBytes);
+    return { days: parseMealOrderData(body, { endpoint: path, status: 200 }), source };
+  }
+
+  /**
+   * Meal (Verpflegung) accounts with their exact balance string. Bank connection data that the
+   * response may contain stays in `raw` and is never projected. No currency is reported because
+   * the verified responses carry none.
+   */
+  async listMealAccounts(): Promise<MealAccountsResult> {
+    const path = "/vpp/verpflegungskonten";
+    const { body, source } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
+    return { accounts: parseMealAccounts(body, { endpoint: path, status: 200 }), source };
   }
 
   /**
@@ -980,6 +1025,29 @@ function validateYearMonth(year: number, month: number): void {
   if (!Number.isInteger(month) || month < 1 || month > 12) {
     throw new KitaPlusConfigError("month must be an integer from 1 to 12.");
   }
+}
+
+/** A strict `YYYY-MM-DD` calendar date. Anything else is a caller error, not a KitaPlus problem. */
+function strictDateOnly(value: string, label: string): string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+    throw new KitaPlusConfigError(`${label} must be a date in YYYY-MM-DD form.`);
+  }
+  const parts = value.split("-");
+  const year = Number(parts[0]);
+  const month = Number(parts[1]);
+  const day = Number(parts[2]);
+  if (year < 1 || year > 9999) {
+    throw new KitaPlusConfigError(`${label} must be a date in YYYY-MM-DD form.`);
+  }
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    throw new KitaPlusConfigError(`${label} is not an existing calendar date.`);
+  }
+  return value;
 }
 
 function tryParseJson(body: Uint8Array): unknown {

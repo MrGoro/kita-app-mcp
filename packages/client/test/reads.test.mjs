@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   KitaPlusClient,
+  KitaPlusConfigError,
   MemorySessionStore,
   ReauthRequiredError,
   UnexpectedResponseError,
@@ -556,6 +557,248 @@ test("the request log contains only documented GETs and auth POSTs", async () =>
     }
   }
   assert.equal(transport.posts.length, 1, "only the refresh POST is expected here");
+});
+
+test("meal orders request the exact documented query and keep active, canceled and unknown states apart", async () => {
+  const { client, transport } = clientWith(() =>
+    jsonResponse({
+      success: true,
+      data: [
+        {
+          kindId: 9090,
+          verpflegungskonto: { id: 9087, istAktiv: true, kontostand: "25.00" },
+          tage: [
+            {
+              datum: "2026-06-11T00:00:00",
+              mahlzeitArten: [
+                {
+                  id: 9094,
+                  name: "Mittagessen",
+                  istBestellbar: true,
+                  istAbbestellbar: true,
+                  varianten: [
+                    {
+                      id: 9093,
+                      name: "Nudeln",
+                      preis: "3.85",
+                      istBestellbar: true,
+                      istAbbestellbar: true,
+                      bestellung: {
+                        id: 9099,
+                        datum: "2026-06-11",
+                        istAbbestellt: false,
+                        bestellDatum: "2026-06-06T19:08:55",
+                        betrag: "3.85",
+                      },
+                    },
+                    {
+                      id: 9095,
+                      name: "Brot",
+                      preis: "2.50",
+                      bestellung: { id: 9100, datum: "2026-06-11", istAbbestellt: true },
+                    },
+                    {
+                      id: 9096,
+                      name: "Suppe",
+                      bestellung: { id: 9101, datum: "2026-06-11" },
+                    },
+                    { id: 9097, name: "Obst", bestellung: null },
+                  ],
+                },
+              ],
+            },
+            { datum: "2026-06-16" },
+          ],
+        },
+      ],
+    }),
+  );
+
+  const result = await client.getMealOrderData({
+    childId: 9090,
+    parentAccountId: 9087,
+    from: "2026-06-11",
+    to: "2026-06-30",
+  });
+
+  assert.equal(transport.gets.length, 1);
+  assert.equal(transport.gets[0].method, "GET");
+  assert.equal(new URL(transport.gets[0].url).pathname, "/vpp/bestelldaten");
+  assert.deepEqual(queryOf(transport.gets[0]), {
+    kindId: "9090",
+    elternkontoId: "9087",
+    startdatum: "2026-06-11",
+    enddatum: "2026-06-30",
+    ignoriereSchliesstage: "1",
+  });
+  assert.equal(result.source.endpoint, "/vpp/bestelldaten");
+  assert.equal(result.source.query.ignoriereSchliesstage, 1);
+
+  assert.equal(result.days.length, 2);
+  assert.equal(result.days[0].date, "2026-06-11T00:00:00");
+  const variants = result.days[0].mealTypes[0].variants;
+  assert.equal(result.days[0].mealTypes[0].name, "Mittagessen");
+  assert.equal(variants[0].booking.isCancelled, false, "istAbbestellt false is an active booking");
+  assert.equal(variants[1].booking.isCancelled, true, "istAbbestellt true is a canceled booking");
+  assert.equal(variants[2].booking.isCancelled, null, "a bestellung without the flag stays unknown");
+  assert.equal(variants[3].booking, null, "a null bestellung is no booking");
+  assert.equal(variants[0].price, "3.85");
+  assert.equal(variants[0].name, "Nudeln");
+  assert.equal(variants[0].raw.bestellung.bestellDatum, "2026-06-06T19:08:55");
+  assert.equal(variants[1].isOrderable, null, "unobserved optional fields stay null");
+  assert.equal(variants[3].price, null);
+  assert.equal("currency" in variants[0], false, "no currency is synthesized");
+  assert.equal(result.days[1].date, "2026-06-16");
+  assert.deepEqual(result.days[1].mealTypes, []);
+});
+
+test("meal orders without data or without tage are valid, empty results", async () => {
+  const cases = [
+    { data: [] },
+    { data: [{ kindId: 1 }] },
+    { data: [{ kindId: 1, tage: null }] },
+  ];
+  for (const body of cases) {
+    const { client } = clientWith(() => jsonResponse({ success: true, data: body.data }));
+    const result = await client.getMealOrderData({
+      childId: 1,
+      parentAccountId: 2,
+      from: "2026-06-01",
+      to: "2026-06-07",
+    });
+    assert.deepEqual(result.days, []);
+  }
+});
+
+test("meal order input is validated before any request leaves the client", async () => {
+  const valid = { childId: 1, parentAccountId: 2, from: "2026-06-01", to: "2026-06-07" };
+  const invalid = [
+    { ...valid, childId: 0 },
+    { ...valid, childId: 1.5 },
+    { ...valid, parentAccountId: -3 },
+    { ...valid, from: "2026-6-1" },
+    { ...valid, from: "2026-02-30" },
+    { ...valid, from: "2026-06-01T00:00:00" },
+    { ...valid, to: "2026-05-31" },
+  ];
+
+  for (const input of invalid) {
+    const { client, transport } = clientWith(() => jsonResponse({ data: [] }));
+    await assert.rejects(
+      client.getMealOrderData(input),
+      (error) => error instanceof KitaPlusConfigError,
+    );
+    assert.equal(transport.requests.length, 0);
+  }
+});
+
+test("malformed meal order responses produce typed errors", async () => {
+  const valid = { childId: 1, parentAccountId: 2, from: "2026-06-01", to: "2026-06-07" };
+  const cases = [
+    {
+      body: { data: {} },
+      check: (error) =>
+        error instanceof UnexpectedResponseError && /data must be an array/.test(error.message),
+    },
+    {
+      body: { data: ["no object"] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError && /data\[0\] must be an object/.test(error.message),
+    },
+    {
+      body: { data: [{ tage: { not: "an array" } }] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError && /data\[0\]\.tage must be an array/.test(error.message),
+    },
+    {
+      body: { data: [{ tage: [{ datum: "2026-06-01", mahlzeitArten: [{ varianten: [{ bestellung: { istAbbestellt: "ja" } }] }] }] }] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError &&
+        /data\[0\]\.tage\[0\]\.mahlzeitArten\[0\]\.varianten\[0\]\.bestellung\.istAbbestellt must be a boolean/.test(
+          error.message,
+        ),
+    },
+    {
+      body: { success: false },
+      check: (error) =>
+        error instanceof UpstreamRejectedError && /rejected \/vpp\/bestelldaten/.test(error.message),
+    },
+  ];
+
+  for (const testCase of cases) {
+    const { client } = clientWith(() => jsonResponse(testCase.body));
+    await assert.rejects(client.getMealOrderData(valid), testCase.check);
+  }
+});
+
+test("meal accounts keep exact decimal balances, including zero, and drop bank data from the projection", async () => {
+  const { client, transport } = clientWith(() =>
+    jsonResponse({
+      success: true,
+      data: [
+        {
+          id: 9087,
+          istAktiv: true,
+          kontostand: "0.00",
+          iban: "DE00000000000000000000",
+          bankkontoStatus: 0,
+          einrichtungId: 9000,
+        },
+        { id: 9088, istAktiv: false, kontostand: "25.00" },
+        { id: 9089 },
+      ],
+    }),
+  );
+
+  const result = await client.listMealAccounts();
+  assert.equal(transport.gets.length, 1);
+  assert.equal(new URL(transport.gets[0].url).pathname, "/vpp/verpflegungskonten");
+  assert.equal(result.source.endpoint, "/vpp/verpflegungskonten");
+  assert.equal(result.accounts.length, 3);
+  assert.equal(result.accounts[0].id, 9087);
+  assert.equal(result.accounts[0].isActive, true);
+  assert.equal(result.accounts[0].balance, "0.00", "a zero balance is kept as sent");
+  assert.equal("iban" in result.accounts[0], false, "bank data stays out of the projection");
+  assert.equal(result.accounts[0].raw.iban, "DE00000000000000000000");
+  assert.equal(result.accounts[1].isActive, false);
+  assert.equal(result.accounts[1].balance, "25.00");
+  assert.equal(result.accounts[2].isActive, null);
+  assert.equal(result.accounts[2].balance, null);
+});
+
+test("malformed meal account responses produce typed errors", async () => {
+  const cases = [
+    {
+      body: { data: [{ id: 1, kontostand: 25.0 }] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError && /data\[0\]\.kontostand must be a decimal string/.test(error.message),
+    },
+    {
+      body: { data: [{ id: 1, istAktiv: "true" }] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError && /data\[0\]\.istAktiv must be a boolean/.test(error.message),
+    },
+    {
+      body: { data: [{ kontostand: "1.00" }] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError && /data\[0\]\.id must be a number/.test(error.message),
+    },
+    {
+      body: { data: null },
+      check: (error) =>
+        error instanceof UnexpectedResponseError && /data must be an array/.test(error.message),
+    },
+    {
+      body: { success: false },
+      check: (error) =>
+        error instanceof UpstreamRejectedError && /rejected \/vpp\/verpflegungskonten/.test(error.message),
+    },
+  ];
+
+  for (const testCase of cases) {
+    const { client } = clientWith(() => jsonResponse(testCase.body));
+    await assert.rejects(client.listMealAccounts(), testCase.check);
+  }
 });
 
 test("a session rejected after one rotation requires a new login", async () => {
