@@ -140,9 +140,8 @@ Alle Fehler erben von `KitaPlusError` und tragen einen stabilen `code`:
 `refresh-expired`, `access-denied`). `session-uncertain` enthält `reason`
 (`transport`, `unexpected-response`, `server-error`, `interrupted`).
 
-Serverseitige Diagnosetexte werden vor der Fehlermeldung bereinigt: Steuerzeichen,
-Bearer-Tokens, JWTs sowie die in der Anfrage verwendeten Zugangsdaten/Tokens werden
-entfernt. Fehlermeldungen enthalten keine Passwörter, Einmalcodes oder Sitzungsinhalte.
+Öffentliche Fehler enthalten feste Meldungen und geprüfte Diagnosewerte, keine freien
+Upstream-Texte, Rohantworten oder ursprünglichen Fehlerobjekte als `cause`.
 
 ## Transport und Wiederholungen
 
@@ -152,7 +151,8 @@ entfernt. Fehlermeldungen enthalten keine Passwörter, Einmalcodes oder Sitzungs
   synthetische Tests – an einen Loopback-HTTP-Ursprung (`localhost`, `127.0.0.1`, `::1`).
 - GET-Aufrufe werden bei `429`, `5xx` und Transportfehlern höchstens zweimal wiederholt
   (einstellbar über `retries`). Login und Refresh werden nie wiederholt.
-- `Retry-After` wird berücksichtigt und auf `maxDelayMs` begrenzt.
+- `Retry-After` bleibt unverändert erhalten. Übersteigt die Wartezeit `maxDelayMs`,
+  wird sofort ein `RateLimitedError` zurückgegeben statt zu früh erneut abzurufen.
 - Standardgrenzen: 30 s pro Anfrage, 4 MiB JSON-Antwort, 25 MiB Anhang,
   60 s Refresh-Vorlauf.
 
@@ -169,6 +169,17 @@ entfernt. Fehlermeldungen enthalten keine Passwörter, Einmalcodes oder Sitzungs
   abgewiesen;
 - ein `in-progress`-Marker nach einem abgebrochenen Refresh wird beim nächsten Lesen als
   `uncertain` sichtbar gemacht.
+
+Die Sperre setzt ein lokales Dateisystem mit atomarem `O_EXCL` und `rename` sowie
+kooperierende Prozesse im selben PID-Namensraum voraus. Ein lebender Besitzer wird auch
+nach Ablauf der Altersgrenze nicht verdrängt; ein toter Besitzer wird nach der Grenze
+bereinigt. PID-Wiederverwendung kann die Bereinigung verzögern. NFS, mehrere Hosts und
+Container mit getrennten PID-Namensräumen sind nicht unterstützt. Für Docker ist zunächst
+ein einzelner Dienstprozess mit privatem lokalem Volume vorgesehen; mehrere Container
+benötigen eine andere, ausdrücklich überprüfte Sperrlösung. Stirbt ein Prozess während
+der sehr kurzen Bereinigungssperre `<session>.break`, bleibt diese aus Sicherheitsgründen
+bestehen und Aufrufe laufen in ein Timeout. Erst wenn sicher alle beteiligten Prozesse
+beendet sind, darf die Datei manuell entfernt werden.
 
 `MemorySessionStore` ist für Tests und kurzlebige Prozesse gedacht.
 
@@ -195,6 +206,7 @@ Optionen:
 --fresh                      gespeicherte Sitzung ignorieren
 --session-only               nur eine vorhandene Sitzung prüfen, keine Eingabe
 --save-attachments <ordner>  die beiden geprüften Originale privat ablegen
+--calendar <YYYY-MM>         Monat in Europe/Berlin, z. B. für Monatswechsel
 --base-url <ursprung>        nur Loopback, für synthetische Tests
 ```
 
@@ -208,7 +220,15 @@ Standardpfad außerhalb des Repositorys:
 Der Check prüft Anmeldung, Konto, Kinderliste, aktuellen Kalendermonat, Brett, Postfach
 und je einen vorhandenen Anhang aus beiden Quellen. Fehlt ein Bereich im Konto, wird er
 als nicht live prüfbar vermerkt. Den echten Abgleich mit der PWA und dem eigenen Konto
-führt der Nutzer selbst durch; der Live-Check ersetzt diesen Abgleich nicht.
+führt der Nutzer selbst durch; der Live-Check ersetzt diesen Abgleich nicht. Vergleiche
+Kalender an der Monatsgrenze mit zwei Aufrufen `--calendar 2026-12` und `--calendar
+2027-01`, anschließend Brett, Postfach, Lesestatus und Rückmeldungen lokal mit der PWA.
+Prüfe verfügbare gespeicherte Originale lokal; das Zielverzeichnis muss privat sein,
+Dateien werden exklusiv erstellt. Die Statusausgabe unterscheidet unvollständige Abrufe,
+fehlende Prüffälle und Fehler. Ein Refresh wird nur bei beobachteter Rotation gemeldet;
+ein Zugriff ohne Refresh ist ebenfalls möglich. Beobachte eine bereits angemeldete
+Browser-PWA vor und nach dem CLI-Lauf durch erneutes Laden und einen Lesezugriff, um eine
+mögliche Verdrängung der Sitzung zu erkennen. Teile nur Status und bereinigte Fehlercodes.
 
 ## Tests und Coverage
 
@@ -216,11 +236,13 @@ führt der Nutzer selbst durch; der Live-Check ersetzt diesen Abgleich nicht.
 npm ci
 npm run typecheck
 npm test
+npm run check:consumer --workspace kitaplus-client
 
 # nur der Client, inklusive Coverage
 npm run coverage --workspace kitaplus-client
 ```
 
+Der Terminaltest benötigt `python3` und ein PTY auf macOS oder Linux.
 Die Tests laufen vollständig gegen einen synthetischen HTTP-Upstream bzw. einen
 injizierten Transport. Sie benötigen kein echtes Konto und keine echten Elternbriefe.
 Abgedeckt sind unter anderem Login/2FA, parallele und prozessübergreifende

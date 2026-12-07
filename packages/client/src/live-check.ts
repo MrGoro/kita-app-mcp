@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmod, mkdir, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, open } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -12,7 +12,10 @@ import {
   ReauthRequiredError,
   SessionStateUncertainError,
   type AttachmentRef,
+  type CollectionResult,
   type DownloadedAttachment,
+  type PersistedSession,
+  type SessionStore,
 } from "./index.js";
 
 export interface LiveCheckIO {
@@ -33,6 +36,10 @@ export interface LiveCheckOptions {
   sessionOnly?: boolean;
   /** Optional private directory for the two downloaded originals. */
   saveAttachmentsDir?: string;
+  /** Calendar month to compare locally. Defaults to the current month in Europe/Berlin. */
+  calendar?: { year: number; month: number };
+  /** Testing seam for the calendar month; defaults to the current time. */
+  now?: Date;
   io?: Partial<LiveCheckIO>;
 }
 
@@ -45,16 +52,27 @@ interface AttachmentCandidate {
   attachment: AttachmentRef;
 }
 
+interface YearMonth {
+  year: number;
+  month: number;
+}
+
+const BERLIN_TIME_ZONE = "Europe/Berlin";
+
 const USAGE = `KitaPlus live check (synthetic test suite never calls the real service)
 
 Usage:
   kitaplus-live-check [--session <file>] [--fresh | --session-only]
+                      [--calendar <YYYY-MM>]
                       [--save-attachments <private-directory>]
                       [--base-url <loopback-origin>]
 
-The password and one-time code are read without echo. The check prints only status
-lines and redacted error codes. It never prints message titles, texts, filenames or
-the session contents. The default session path is outside the repository:
+The password and one-time code are read without echo. The check prints only fixed status
+lines, counts and redacted error codes. It never prints message titles, texts, filenames or
+the session contents. The default calendar month is the current month in Europe/Berlin;
+use --calendar 2026-12 and --calendar 2027-01 to compare across a month boundary.
+
+The default session path is outside the repository:
   macOS:  ~/Library/Application Support/kitaplus/session.json
   Linux:  $XDG_STATE_HOME/kitaplus/session.json (or ~/.local/state/kitaplus/session.json)
 
@@ -78,6 +96,10 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
   const ok = (label: string, detail?: string) => {
     io.output(`[ok] ${label}${detail ? `: ${detail}` : ""}`);
   };
+  const incomplete = (label: string, detail: string) => {
+    failures += 1;
+    io.output(`[unvollständig] ${label}: ${detail}`);
+  };
   const hint = (label: string, detail: string) => {
     io.output(`[hinweis] ${label}: ${detail}`);
   };
@@ -93,8 +115,8 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
     }
   };
 
-  const store = new FileSessionStore(options.sessionPath);
-  const client = new KitaPlusClient({ sessionStore: store, baseUrl: options.baseUrl });
+  const tracker = new TrackingSessionStore(new FileSessionStore(options.sessionPath));
+  const client = new KitaPlusClient({ sessionStore: tracker, baseUrl: options.baseUrl });
 
   try {
     let authenticated = false;
@@ -105,7 +127,7 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
       } else {
         try {
           await client.getAccountId();
-          ok("Sitzung", info.state === "active" ? "wiederverwendbar" : "erneuert");
+          ok("Sitzung", "vorhandene Sitzung nutzbar");
           authenticated = true;
         } catch (error) {
           failed("Sitzung", error);
@@ -116,7 +138,7 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
       if (!options.fresh && ["active", "needs-refresh"].includes(info.state)) {
         try {
           await client.getAccountId();
-          ok("Sitzung", "wiederverwendet");
+          ok("Sitzung", "vorhandene Sitzung genutzt");
           authenticated = true;
         } catch (error) {
           if (error instanceof ReauthRequiredError || error instanceof SessionStateUncertainError) {
@@ -131,6 +153,8 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
         try {
           const username = (await io.prompt("E-Mail: ")).trim();
           const password = await io.promptHidden("Passwort: ");
+          // No session lock is held here or while a one-time code is entered. The client
+          // acquires it only inside each login/refresh request.
           let result = await client.login({ username, password, rememberMe: true });
           if (result.status === "two-factor-required") {
             ok("Anmeldung", `zweiter Faktor erforderlich (${result.challenge.method})`);
@@ -152,29 +176,35 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
       return { ok: false, failures: Math.max(failures, 1) };
     }
 
-    const now = new Date();
+    const calendarMonth = options.calendar ?? berlinYearMonth(options.now ?? new Date());
     await step("Einrichtungen und Kinder", async () => {
       const data = await client.getFacilitiesAndChildren();
       ok("Einrichtungen und Kinder", `${data.children.length} Kinder`);
     });
 
     await step("Kalender", async () => {
-      const month = await client.getCalendarMonth(now.getFullYear(), now.getMonth() + 1);
-      ok("Kalender", `${month.items.length} Einträge`);
+      const month = await client.getCalendarMonth(calendarMonth.year, calendarMonth.month);
+      reportCollection(
+        `Kalender ${formatYearMonth(calendarMonth)} (${BERLIN_TIME_ZONE})`,
+        month,
+        ok,
+        incomplete,
+        hint,
+      );
     });
 
     let boardItems: Awaited<ReturnType<KitaPlusClient["getBoardPosts"]>>["items"] = [];
     await step("Schwarzes Brett", async () => {
       const board = await client.getBoardPosts({ maxPages: 20 });
       boardItems = board.items;
-      ok("Schwarzes Brett", `${board.items.length} Einträge`);
+      reportCollection("Schwarzes Brett", board, ok, incomplete, hint);
     });
 
     let inboxItems: Awaited<ReturnType<KitaPlusClient["getInboxMessages"]>>["items"] = [];
     await step("Postfach", async () => {
       const inbox = await client.getInboxMessages({ maxPages: 20 });
       inboxItems = inbox.items;
-      ok("Postfach", `${inbox.items.length} Einträge`);
+      reportCollection("Postfach", inbox, ok, incomplete, hint);
     });
 
     await checkAttachment("Schwarzes Brett", firstAttachment(boardItems, (item) => item.attachments), "board");
@@ -183,6 +213,16 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
       firstAttachment(inboxItems, (item) => item.message?.attachments ?? []),
       "inbox",
     );
+
+    // Only a write that changed the refresh token while a refresh was in progress counts
+    // as an observed rotation. Reusing a still-valid access token is a valid success.
+    if (tracker.rotationObserved) {
+      ok("Sitzung", "Tokenrotation beobachtet");
+    } else if (tracker.refreshAttempted) {
+      hint("Sitzung", "Refresh ohne beobachtete Tokenrotation");
+    } else {
+      ok("Sitzung", "ohne Refresh genutzt");
+    }
 
     return { ok: failures === 0, failures };
   } finally {
@@ -195,15 +235,84 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
     source: "board" | "inbox",
   ): Promise<void> {
     if (!candidate) {
-      hint(label, "nicht live prüfbar (kein Anhang in den gelesenen Seiten)");
+      hint(label, "kein Prüffall (kein Anhang in den gelesenen Seiten)");
       return;
     }
     await step(label, async () => {
       const download = await client.downloadAttachment(source, candidate.attachment.id);
       if (options.saveAttachmentsDir) await saveDownloaded(options.saveAttachmentsDir, download);
-      ok(label, `${download.size} Bytes, ${download.mimeType}`);
+      ok(label, `${download.size} Bytes`);
     });
   }
+}
+
+/** A store wrapper that observes refresh attempts and actual refresh-token rotation. */
+class TrackingSessionStore implements SessionStore {
+  readonly #inner: SessionStore;
+  #lastRefreshToken: string | null = null;
+  #refreshAttempted = false;
+  #rotationObserved = false;
+
+  constructor(inner: SessionStore) {
+    this.#inner = inner;
+  }
+
+  get refreshAttempted(): boolean {
+    return this.#refreshAttempted;
+  }
+
+  get rotationObserved(): boolean {
+    return this.#rotationObserved;
+  }
+
+  async read(): Promise<PersistedSession | null> {
+    const session = await this.#inner.read();
+    if (session) this.#lastRefreshToken = session.tokens.refreshToken;
+    return session;
+  }
+
+  async write(session: PersistedSession): Promise<void> {
+    if (session.refreshState.kind === "in-progress") this.#refreshAttempted = true;
+    if (
+      this.#refreshAttempted &&
+      session.refreshState.kind === "idle" &&
+      this.#lastRefreshToken !== null &&
+      session.tokens.refreshToken !== this.#lastRefreshToken
+    ) {
+      this.#rotationObserved = true;
+    }
+    this.#lastRefreshToken = session.tokens.refreshToken;
+    await this.#inner.write(session);
+  }
+
+  async clear(): Promise<void> {
+    await this.#inner.clear();
+  }
+
+  async withExclusive<T>(operation: () => Promise<T>): Promise<T> {
+    return this.#inner.withExclusive(operation);
+  }
+}
+
+function reportCollection(
+  label: string,
+  result: CollectionResult<unknown>,
+  ok: (label: string, detail?: string) => void,
+  incomplete: (label: string, detail: string) => void,
+  hint: (label: string, detail: string) => void,
+): void {
+  if (result.complete === true) {
+    ok(label, `${result.items.length} Einträge, vollständig`);
+    return;
+  }
+  if (result.complete === false || result.truncated) {
+    incomplete(
+      label,
+      `${result.items.length} Einträge, ${result.pages.length} Seiten, Abrufgrenze erreicht`,
+    );
+    return;
+  }
+  hint(label, "keine Seite gelesen (kein Prüffall)");
 }
 
 function firstAttachment<T>(
@@ -218,14 +327,45 @@ function firstAttachment<T>(
 }
 
 async function saveDownloaded(directory: string, download: DownloadedAttachment): Promise<void> {
-  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await ensurePrivateDirectory(directory);
   const safeName = basename(download.filename)
     .replace(/[^A-Za-z0-9._-]+/g, "_")
     .replace(/^_+|_+$/g, "")
     .slice(0, 120);
-  const path = join(directory, `${download.source}-${download.attachmentId}-${safeName || "attachment"}`);
-  await writeFile(path, download.bytes, { mode: 0o600 });
-  await chmod(path, 0o600);
+  const stem = `${download.source}-${download.attachmentId}-${safeName || "attachment"}`;
+  for (let attempt = 0; attempt < 1_000; attempt += 1) {
+    const path = join(directory, attempt === 0 ? stem : `${stem}.${attempt}`);
+    let handle;
+    try {
+      // O_EXCL: never truncate an existing file and never follow a pre-planted symlink.
+      handle = await open(path, "wx", 0o600);
+    } catch (error) {
+      if (isNodeError(error, "EEXIST")) continue;
+      throw error;
+    }
+    try {
+      await handle.writeFile(download.bytes);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await chmod(path, 0o600).catch(() => undefined);
+    return;
+  }
+  throw new Error("Could not create a unique attachment file.");
+}
+
+async function ensurePrivateDirectory(directory: string): Promise<void> {
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const info = await lstat(directory);
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error("The attachment path must be a real directory.");
+  }
+  if ((info.mode & 0o077) !== 0) await chmod(directory, 0o700);
+}
+
+function isNodeError(error: unknown, code: string): boolean {
+  return error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === code;
 }
 
 function redactedCode(error: unknown): string {
@@ -243,15 +383,26 @@ function redactedCode(error: unknown): string {
   return "unexpected";
 }
 
-function createTerminalPrompter(): LiveCheckIO {
+export interface TerminalPrompterStreams {
+  input?: NodeJS.ReadableStream & { isTTY?: boolean };
+  output?: NodeJS.WritableStream & { isTTY?: boolean };
+}
+
+/**
+ * The actual terminal prompter used by the CLI. Password and one-time-code characters are
+ * suppressed through readline's output hook and are never written to the output stream.
+ */
+export function createTerminalPrompter(streams: TerminalPrompterStreams = {}): LiveCheckIO {
+  const input = streams.input ?? process.stdin;
+  const output = streams.output ?? process.stdout;
   const rl = createInterface({
-    input: process.stdin,
-    output: process.stdout,
-    terminal: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    input,
+    output,
+    terminal: Boolean(input.isTTY),
   });
   let muted = false;
   const writeOutput = (text: string) => {
-    if (!muted) process.stdout.write(text);
+    if (!muted) output.write(text);
   };
   // `_writeToOutput` is the stable readline hook used to suppress the echo of typed characters.
   (rl as unknown as { _writeToOutput?: (text: string) => void })._writeToOutput = writeOutput;
@@ -263,18 +414,18 @@ function createTerminalPrompter(): LiveCheckIO {
       });
     },
     promptHidden(label: string): Promise<string> {
-      process.stdout.write(label);
+      output.write(label);
       muted = true;
       return new Promise((resolve) => {
         rl.question("", (answer) => {
           muted = false;
-          process.stdout.write("\n");
+          output.write("\n");
           resolve(answer);
         });
       });
     },
     output(line: string): void {
-      process.stdout.write(`${line}\n`);
+      output.write(`${line}\n`);
     },
     close(): void {
       rl.close();
@@ -299,6 +450,7 @@ export interface LiveCheckCliOptions {
   fresh: boolean;
   sessionOnly: boolean;
   saveAttachmentsDir: string | undefined;
+  calendar: YearMonth | undefined;
 }
 
 /** Parse the CLI flags without touching the terminal or the network. */
@@ -310,6 +462,7 @@ export function parseLiveCheckArgs(argv: string[], defaultSession = defaultSessi
     fresh: false,
     sessionOnly: false,
     saveAttachmentsDir: undefined,
+    calendar: undefined,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
@@ -331,6 +484,10 @@ export function parseLiveCheckArgs(argv: string[], defaultSession = defaultSessi
       const value = argv[++index];
       if (!value) throw new Error("--save-attachments requires a directory.");
       options.saveAttachmentsDir = value;
+    } else if (argument === "--calendar") {
+      const value = argv[++index];
+      if (!value) throw new Error("--calendar requires a month in YYYY-MM form.");
+      options.calendar = parseYearMonth(value);
     } else {
       throw new Error(`Unknown argument: ${argument}`);
     }
@@ -339,6 +496,38 @@ export function parseLiveCheckArgs(argv: string[], defaultSession = defaultSessi
     throw new Error("--fresh and --session-only cannot be combined.");
   }
   return options;
+}
+
+export function parseYearMonth(value: string): YearMonth {
+  const match = /^(\d{4})-(\d{2})$/.exec(value);
+  if (!match) throw new Error("--calendar requires a month in YYYY-MM form.");
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  if (!Number.isInteger(year) || year < 1 || year > 9999) {
+    throw new Error("--calendar year must be between 1 and 9999.");
+  }
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    throw new Error("--calendar month must be between 1 and 12.");
+  }
+  return { year, month };
+}
+
+export function berlinYearMonth(date: Date): YearMonth {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: BERLIN_TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(date);
+  const year = Number(parts.find((part) => part.type === "year")?.value);
+  const month = Number(parts.find((part) => part.type === "month")?.value);
+  if (!Number.isInteger(year) || !Number.isInteger(month)) {
+    throw new Error("Could not determine the Europe/Berlin calendar month.");
+  }
+  return { year, month };
+}
+
+function formatYearMonth(value: YearMonth): string {
+  return `${String(value.year).padStart(4, "0")}-${String(value.month).padStart(2, "0")}`;
 }
 
 async function main(): Promise<void> {
@@ -357,6 +546,7 @@ async function main(): Promise<void> {
   const result = await runLiveCheck({
     sessionPath: parsed.sessionPath,
     ...(parsed.baseUrl ? { baseUrl: parsed.baseUrl } : {}),
+    ...(parsed.calendar ? { calendar: parsed.calendar } : {}),
     fresh: parsed.fresh,
     sessionOnly: parsed.sessionOnly,
     ...(parsed.saveAttachmentsDir ? { saveAttachmentsDir: parsed.saveAttachmentsDir } : {}),

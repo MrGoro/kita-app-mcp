@@ -38,12 +38,15 @@ function clientWith(handler, options = {}) {
 
 test("maintenance is a typed error even when the HTTP status is 200", async () => {
   const { client } = clientWith(() =>
-    jsonResponse({ isWartungAktiv: true, message: "Wartung bis 18 Uhr" }),
+    jsonResponse({ isWartungAktiv: true, message: "Wartung bis 18 Uhr im Haus Sonnenschein" }),
   );
-  await assert.rejects(
-    client.getAccountId(),
-    (error) => error instanceof MaintenanceError && /Wartung/.test(error.message),
-  );
+  await assert.rejects(client.getAccountId(), (error) => {
+    assert.ok(error instanceof MaintenanceError);
+    assert.equal(error.code, "maintenance");
+    assert.equal(error.message, "KitaPlus is in maintenance.");
+    expectNoSecret(error.message, ["Wartung bis 18 Uhr", "Haus Sonnenschein"]);
+    return true;
+  });
 });
 
 test("maintenance is recognised before a misleading 401 is treated as a token rejection", async () => {
@@ -54,19 +57,37 @@ test("maintenance is recognised before a misleading 401 is treated as a token re
   assert.equal(transport.posts.length, 0);
 });
 
-test("429 is retried deterministically and then reported with its wait", async () => {
+test("a Retry-After above the local budget is returned immediately and is not shortened", async () => {
   const sleeps = [];
   const { client, transport } = clientWith(
-    () => jsonResponse({ message: "slow down" }, 429, { "retry-after": "10" }),
+    () => jsonResponse({ message: "slow down" }, 429, { "retry-after": "60" }),
+    { retries: { maxRetries: 2, maxDelayMs: 2_000 }, sleep: async (ms) => sleeps.push(ms) },
+  );
+
+  await assert.rejects(client.getAccountId(), (error) => {
+    assert.ok(error instanceof RateLimitedError);
+    assert.equal(error.retryAfterMs, 60_000, "the actual server recommendation is preserved");
+    return true;
+  });
+  assert.equal(transport.requests.length, 1, "no automatic request before the server wait");
+  assert.deepEqual(sleeps, []);
+});
+
+test("a Retry-After within the budget is waited out before the next request", async () => {
+  const sleeps = [];
+  const { client, transport } = clientWith(
+    (request, count) =>
+      count === 1
+        ? jsonResponse({}, 429, { "retry-after": "0.12" })
+        : jsonResponse({ success: true, data: { id: 7 } }),
     { retries: { maxRetries: 2, maxDelayMs: 1_000 }, sleep: async (ms) => sleeps.push(ms) },
   );
 
-  await assert.rejects(
-    client.getAccountId(),
-    (error) => error instanceof RateLimitedError && error.retryAfterMs === 1_000,
-  );
-  assert.equal(transport.requests.length, 3);
-  assert.deepEqual(sleeps, [1_000, 1_000]);
+  const account = await client.getAccountId();
+  assert.equal(account.id, 7);
+  assert.equal(transport.requests.length, 2);
+  assert.deepEqual(sleeps, [120]);
+  assert.ok(sleeps[0] >= 120, "the automatic retry never precedes the server wait");
 });
 
 test("a transient 429 is retried and can succeed", async () => {
@@ -147,13 +168,17 @@ test("a redirect is not followed and becomes a typed unexpected response", async
   assert.equal(transport.requests.length, 1);
 });
 
-test("server diagnostics are sanitized before they reach an error message", async () => {
+test("upstream text, raw causes and transformed secrets never reach a public error", async () => {
+  const { inspect } = await import("node:util");
   const session = makeSession();
+  const secret = "zwei  Leerzeichen und ein  Code";
+  const privateText = "Elternbrief von Familie Beispiel";
   const { client } = clientWith(() =>
     jsonResponse(
       {
         success: false,
-        message: `Bearer ${session.tokens.accessToken} rejected\u0000 for ${session.tokens.refreshToken}`,
+        message: `Bearer ${session.tokens.accessToken} rejected\u0000 ${secret} ${privateText}`,
+        nested: { accessToken: session.tokens.accessToken, refreshToken: session.tokens.refreshToken },
       },
       400,
     ),
@@ -161,9 +186,69 @@ test("server diagnostics are sanitized before they reach an error message", asyn
 
   await assert.rejects(client.getAccountId(), (error) => {
     assert.equal(error.code, "upstream-rejected");
-    expectNoSecret(error.message, [session.tokens.accessToken, session.tokens.refreshToken]);
-    assert.match(error.message, /Bearer \[redacted\]/);
-    assert.doesNotMatch(error.message, /\u0000/);
+    assert.equal(error.status, 400);
+    assert.equal(error.serverMessage, undefined, "no free upstream text field");
+    assert.equal(error.cause, undefined, "no raw original error");
+    for (const text of [
+      error.message,
+      String(error),
+      inspect(error, { depth: 10, showHidden: true }),
+      JSON.stringify(error),
+    ]) {
+      expectNoSecret(text, [
+        session.tokens.accessToken,
+        session.tokens.refreshToken,
+        secret,
+        "zwei Leerzeichen",
+        privateText,
+        "Familie Beispiel",
+      ]);
+    }
+    return true;
+  });
+});
+
+test("transformed synthetic secrets are redacted by the public helper", async () => {
+  const { sanitizeServerMessage } = await import("kitaplus-client");
+  const secret = "alpha  beta gamma";
+  const variants = [
+    secret,
+    "alpha beta gamma",
+    "alpha beta  gamma",
+    "alpha%20%20beta%20gamma",
+    "alpha++beta+gamma",
+    JSON.stringify(secret).slice(1, -1),
+    Buffer.from(secret, "utf8").toString("base64"),
+    Buffer.from(secret, "utf8").toString("base64url"),
+  ];
+  for (const variant of variants) {
+    const sanitized = sanitizeServerMessage(`diagnostic ${variant} end`, [secret]);
+    assert.ok(sanitized, variant);
+    expectNoSecret(sanitized, [secret, "alpha beta", "alpha++beta"]);
+    assert.match(sanitized, /\[redacted\]/, variant);
+  }
+});
+
+test("a transport failure keeps only a checked diagnostic code", async () => {
+  const { inspect } = await import("node:util");
+  const original = Object.assign(new Error("connect failed for secret-token"), { code: "ECONNREFUSED" });
+  const transport = {
+    async request() {
+      throw original;
+    },
+  };
+  const client = new KitaPlusClient({
+    sessionStore: new MemorySessionStore(makeSession()),
+    transport,
+    now: () => NOW,
+    retries: { maxRetries: 0 },
+  });
+  await assert.rejects(client.getAccountId(), (error) => {
+    assert.ok(error instanceof TransportError);
+    assert.equal(error.code, "transport");
+    assert.equal(error.diagnostic, "ECONNREFUSED");
+    assert.equal(error.cause, undefined);
+    expectNoSecret(inspect(error, { depth: 10, showHidden: true }), ["secret-token"]);
     return true;
   });
 });

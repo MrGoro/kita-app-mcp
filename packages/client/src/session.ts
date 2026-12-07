@@ -9,38 +9,59 @@ import {
   rm,
   stat,
 } from "node:fs/promises";
+import type { Stats } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { SessionStoreError } from "./errors.js";
+import { SessionStoreError, safeDiagnostic } from "./errors.js";
 import type { PersistedSession, RefreshState, SessionStore } from "./types.js";
 
 const LOCK_SUFFIX = ".lock";
+const BREAKER_SUFFIX = ".break";
 const DEFAULT_LOCK_STALE_MS = 60_000;
 const DEFAULT_LOCK_TIMEOUT_MS = 30_000;
 const DEFAULT_ATOMIC_WRITER = (path: string, data: string): Promise<void> => writeFileAtomically(path, data);
 
 export interface FileSessionStoreOptions {
-  /** A lock older than this is considered abandoned. Defaults to 60 seconds. */
+  /** A lock whose heartbeat is older than this may be considered abandoned. Defaults to 60 seconds. */
   lockStaleMs?: number;
   /** How long to wait for another process. Defaults to 30 seconds. */
   lockTimeoutMs?: number;
+  /**
+   * How often the owner refreshes the lock file's mtime. Defaults to a third of `lockStaleMs`
+   * (at least one second). Set to `0` to disable the heartbeat.
+   */
+  lockHeartbeatMs?: number;
   now?: () => number;
   sleep?: (milliseconds: number) => Promise<void>;
   /** Advanced/testing seam for the atomic replacement step. */
   atomicWriter?: (filePath: string, data: string) => Promise<void>;
+  /** Advanced/testing seam around abandoned-lock cleanup. */
+  onLockCleanup?: (
+    phase: "before-rename" | "after-rename",
+    lockPath: string,
+  ) => Promise<void>;
 }
 
 /**
  * Session store for macOS and Linux. The final file is only ever replaced atomically; the
- * read-refresh-write cycle is protected by a lock file shared by all processes.
+ * read-refresh-write cycle is protected by a lock file shared by all processes on the same
+ * host. The owner keeps a heartbeat and a live PID is never evicted, even after the stale age.
+ *
+ * Abandoned-lock cleanup is serialised by a second, short-lived breaker file. While it is held
+ * no cooperating process can create or replace the main lock, so a freshly acquired lock of a
+ * different process is never removed. A live owner is protected by PID liveness even when its
+ * lock is older than `lockStaleMs`.
  */
 export class FileSessionStore implements SessionStore {
   readonly path: string;
   readonly #lockPath: string;
+  readonly #breakerPath: string;
   readonly #staleMs: number;
   readonly #timeoutMs: number;
+  readonly #heartbeatMs: number;
   readonly #now: () => number;
   readonly #sleep: (milliseconds: number) => Promise<void>;
   readonly #atomicWriter: (filePath: string, data: string) => Promise<void>;
+  readonly #onLockCleanup: FileSessionStoreOptions["onLockCleanup"];
   #queue: Promise<unknown> = Promise.resolve();
 
   constructor(path: string, options: FileSessionStoreOptions = {}) {
@@ -49,11 +70,17 @@ export class FileSessionStore implements SessionStore {
     }
     this.path = path;
     this.#lockPath = `${path}${LOCK_SUFFIX}`;
+    this.#breakerPath = `${path}${BREAKER_SUFFIX}`;
     this.#staleMs = positiveInteger(options.lockStaleMs, DEFAULT_LOCK_STALE_MS);
     this.#timeoutMs = positiveInteger(options.lockTimeoutMs, DEFAULT_LOCK_TIMEOUT_MS);
+    this.#heartbeatMs =
+      options.lockHeartbeatMs === 0
+        ? 0
+        : nonNegativeInteger(options.lockHeartbeatMs, Math.max(1_000, Math.floor(this.#staleMs / 3)));
     this.#now = options.now ?? Date.now;
     this.#sleep = options.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
     this.#atomicWriter = options.atomicWriter ?? DEFAULT_ATOMIC_WRITER;
+    this.#onLockCleanup = options.onLockCleanup;
   }
 
   async read(): Promise<PersistedSession | null> {
@@ -62,7 +89,7 @@ export class FileSessionStore implements SessionStore {
       info = await lstat(this.path);
     } catch (error) {
       if (isNodeError(error, "ENOENT")) return null;
-      throw new SessionStoreError("io", "Could not inspect the session file.", { cause: error });
+      throw new SessionStoreError("io", "Could not inspect the session file.", safeDiagnostic(error));
     }
     if (info.isSymbolicLink()) {
       throw new SessionStoreError("permissions", "The session file must not be a symbolic link.");
@@ -76,7 +103,7 @@ export class FileSessionStore implements SessionStore {
     try {
       text = await readFile(this.path, "utf8");
     } catch (error) {
-      throw new SessionStoreError("io", "Could not read the session file.", { cause: error });
+      throw new SessionStoreError("io", "Could not read the session file.", safeDiagnostic(error));
     }
     if (!text.trim()) {
       throw new SessionStoreError("invalid-session", "The session file is empty.");
@@ -86,7 +113,7 @@ export class FileSessionStore implements SessionStore {
     try {
       value = JSON.parse(text);
     } catch (error) {
-      throw new SessionStoreError("invalid-session", "The session file is not valid JSON.", { cause: error });
+      throw new SessionStoreError("invalid-session", "The session file is not valid JSON.", safeDiagnostic(error));
     }
     return parsePersistedSession(value);
   }
@@ -97,14 +124,14 @@ export class FileSessionStore implements SessionStore {
     try {
       await mkdir(directory, { recursive: true, mode: 0o700 });
     } catch (error) {
-      throw new SessionStoreError("io", "Could not create the session directory.", { cause: error });
+      throw new SessionStoreError("io", "Could not create the session directory.", safeDiagnostic(error));
     }
     const data = `${JSON.stringify(session, null, 2)}\n`;
     try {
       await this.#atomicWriter(this.path, data);
     } catch (error) {
       if (error instanceof SessionStoreError) throw error;
-      throw new SessionStoreError("io", "Could not save the session file.", { cause: error });
+      throw new SessionStoreError("io", "Could not save the session file.", safeDiagnostic(error));
     }
     const info = await stat(this.path);
     await this.#ensureOwnerOnly(this.path, info.mode, info.uid);
@@ -114,7 +141,7 @@ export class FileSessionStore implements SessionStore {
     try {
       await rm(this.path, { force: true });
     } catch (error) {
-      throw new SessionStoreError("io", "Could not clear the session file.", { cause: error });
+      throw new SessionStoreError("io", "Could not clear the session file.", safeDiagnostic(error));
     }
   }
 
@@ -141,71 +168,160 @@ export class FileSessionStore implements SessionStore {
     try {
       await mkdir(dirname(this.path), { recursive: true, mode: 0o700 });
     } catch (error) {
-      throw new SessionStoreError("io", "Could not create the session directory.", { cause: error });
+      throw new SessionStoreError("io", "Could not create the session directory.", safeDiagnostic(error));
     }
     const deadline = this.#now() + this.#timeoutMs;
     let delay = 5;
     while (true) {
+      let lease: { release: () => Promise<void> } | undefined;
+      let gate: Awaited<ReturnType<typeof open>> | undefined;
       try {
-        const handle = await open(this.#lockPath, "wx", 0o600);
+        gate = await open(this.#breakerPath, "wx", 0o600);
         try {
-          await handle.writeFile(JSON.stringify({ pid: process.pid, at: this.#now() }));
-          await handle.sync();
-        } catch (error) {
-          await handle.close().catch(() => undefined);
-          await rm(this.#lockPath, { force: true }).catch(() => undefined);
-          throw new SessionStoreError("io", "Could not write the session lock.", { cause: error });
+          try {
+            lease = await this.#createLock();
+          } catch (error) {
+            if (!isNodeError(error, "EEXIST")) throw error;
+            await this.#tryBreakAbandonedLock();
+          }
+        } finally {
+          await gate.close();
+          await rm(this.#breakerPath, { force: true });
         }
-        return async () => {
-          await handle.close().catch(() => undefined);
-          await rm(this.#lockPath, { force: true }).catch(() => undefined);
-        };
       } catch (error) {
-        if (error instanceof SessionStoreError) throw error;
         if (!isNodeError(error, "EEXIST")) {
-          throw new SessionStoreError("io", "Could not acquire the session lock.", { cause: error });
+          if (error instanceof SessionStoreError) throw error;
+          throw new SessionStoreError("io", "Could not acquire the session lock.", safeDiagnostic(error));
         }
-        if (await this.#breakAbandonedLock()) continue;
-        if (this.#now() >= deadline) {
-          throw new SessionStoreError("lock-timeout", "Timed out waiting for the session lock.");
-        }
-        await this.#sleep(delay);
-        delay = Math.min(Math.ceil(delay * 1.5), 100);
       }
+      if (lease) return lease.release;
+
+      if (this.#now() >= deadline) {
+        throw new SessionStoreError("lock-timeout", "Timed out waiting for the session lock.");
+      }
+      await this.#sleep(delay);
+      delay = Math.min(Math.ceil(delay * 1.5), 100);
     }
   }
 
-  async #breakAbandonedLock(): Promise<boolean> {
-    let info;
+  async #createLock(): Promise<{ release: () => Promise<void> }> {
+    const token = randomBytes(16).toString("hex");
+    const handle = await open(this.#lockPath, "wx", 0o600);
     try {
-      info = await lstat(this.#lockPath);
+      await handle.writeFile(
+        JSON.stringify({ version: 1, pid: process.pid, token, at: this.#now() }),
+        "utf8",
+      );
+      await handle.sync();
     } catch (error) {
-      if (isNodeError(error, "ENOENT")) return true;
-      return false;
+      await handle.close().catch(() => undefined);
+      await rm(this.#lockPath, { force: true }).catch(() => undefined);
+      throw new SessionStoreError("io", "Could not write the session lock.", safeDiagnostic(error));
     }
-    const age = this.#now() - info.mtimeMs;
-    let abandoned = age > this.#staleMs;
-    if (!abandoned) {
-      try {
-        const lock = JSON.parse(await readFile(this.#lockPath, "utf8")) as { pid?: unknown };
-        if (Number.isInteger(lock.pid) && typeof lock.pid === "number") {
-          abandoned = !isProcessAlive(lock.pid);
-        }
-      } catch {
-        abandoned = age > 1_000;
-      }
-    }
-    if (!abandoned) return false;
 
-    // Move the stale lock out of the way atomically. If another process wins the race,
-    // rename fails with ENOENT and we simply try to acquire again.
-    const stalePath = `${this.#lockPath}.stale.${process.pid}.${randomBytes(6).toString("hex")}`;
-    try {
-      await rename(this.#lockPath, stalePath);
-      await rm(stalePath, { force: true });
+    const heartbeat = this.#startHeartbeat(handle);
+    let released = false;
+    return {
+      release: async () => {
+        if (released) return;
+        released = true;
+        if (heartbeat) clearInterval(heartbeat);
+        await handle.close().catch(() => undefined);
+        await this.#removeLockIfOwned(token);
+      },
+    };
+  }
+
+  #startHeartbeat(handle: Awaited<ReturnType<typeof open>>): NodeJS.Timeout | undefined {
+    if (this.#heartbeatMs <= 0) return undefined;
+    const timer = setInterval(() => {
+      const now = new Date();
+      void handle.utimes(now, now).catch(() => undefined);
+    }, this.#heartbeatMs);
+    timer.unref?.();
+    return timer;
+  }
+
+  async #tryBreakAbandonedLock(): Promise<boolean> {
+    {
+      let info: Stats;
+      try {
+        info = await lstat(this.#lockPath);
+      } catch (error) {
+        if (isNodeError(error, "ENOENT")) return true;
+        return false;
+      }
+      const lock = await this.#readLockContent();
+      if (!this.#isAbandoned(info, lock)) return false;
+
+      await this.#onLockCleanup?.("before-rename", this.#lockPath);
+      const quarantine = `${this.#lockPath}.stale.${process.pid}.${randomBytes(6).toString("hex")}`;
+      try {
+        await rename(this.#lockPath, quarantine);
+      } catch (error) {
+        return isNodeError(error, "ENOENT");
+      }
+
+      await this.#onLockCleanup?.("after-rename", this.#lockPath);
+      // Remove only the quarantined file. A new owner may already have created a fresh lock
+      // at `lockPath`; that file is never touched by this cleanup path.
+      const moved = await readLockFile(quarantine);
+      if (sameLock(lock, moved)) {
+        await rm(quarantine, { force: true }).catch(() => undefined);
+      } else {
+        await restoreQuarantinedLock(quarantine, this.#lockPath);
+      }
       return true;
-    } catch (error) {
-      return isNodeError(error, "ENOENT");
+    }
+  }
+
+  async #readLockContent(): Promise<Record<string, unknown> | null> {
+    return readLockFile(this.#lockPath);
+  }
+
+  #isAbandoned(info: Stats, lock: Record<string, unknown> | null): boolean {
+    const age = this.#now() - info.mtimeMs;
+    // A fresh heartbeat always wins. All cooperating processes must share a PID namespace.
+    if (age <= this.#staleMs) return false;
+
+    const pid = lock?.pid;
+    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return true;
+    // A live writer keeps exclusivity regardless of age. Only a dead or unknown owner is
+    // evicted after the heartbeat has gone stale.
+    return processState(pid) !== "alive";
+  }
+
+  async #removeLockIfOwned(token: string): Promise<void> {
+    let content: unknown;
+    try {
+      content = JSON.parse(await readFile(this.#lockPath, "utf8"));
+    } catch {
+      return;
+    }
+    if (!isRecord(content) || content.token !== token) return;
+
+    const quarantine = `${this.#lockPath}.release.${process.pid}.${token}`;
+    try {
+      await rename(this.#lockPath, quarantine);
+    } catch {
+      return;
+    }
+    let moved: unknown;
+    try {
+      moved = JSON.parse(await readFile(quarantine, "utf8"));
+    } catch {
+      moved = undefined;
+    }
+    if (isRecord(moved) && moved.token === token) {
+      await rm(quarantine, { force: true }).catch(() => undefined);
+      return;
+    }
+    // Another process replaced the lock between the check and the rename. Restore it rather
+    // than deleting a lock that belongs to a different writer.
+    try {
+      await rename(quarantine, this.#lockPath);
+    } catch {
+      // The path is occupied again. Leave the quarantined file untouched; it is not ours.
     }
   }
 
@@ -217,9 +333,11 @@ export class FileSessionStore implements SessionStore {
       try {
         await chmod(path, 0o600);
       } catch (error) {
-        throw new SessionStoreError("permissions", "Could not make the session file owner-only.", {
-          cause: error,
-        });
+        throw new SessionStoreError(
+          "permissions",
+          "Could not make the session file owner-only.",
+          safeDiagnostic(error),
+        );
       }
     }
   }
@@ -300,17 +418,56 @@ function positiveInteger(value: number | undefined, fallback: number): number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
 }
 
+function nonNegativeInteger(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
 function isNodeError(error: unknown, code: string): boolean {
   return error instanceof Error && "code" in error && (error as NodeJS.ErrnoException).code === code;
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (pid <= 0) return false;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+async function readLockFile(path: string): Promise<Record<string, unknown> | null> {
+  try {
+    const value: unknown = JSON.parse(await readFile(path, "utf8"));
+    return isRecord(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function sameLock(
+  inspected: Record<string, unknown> | null,
+  moved: Record<string, unknown> | null,
+): boolean {
+  const left = inspected?.token;
+  const right = moved?.token;
+  if (typeof left === "string" && typeof right === "string") return left === right;
+  return left === undefined && right === undefined;
+}
+
+async function restoreQuarantinedLock(quarantine: string, lockPath: string): Promise<void> {
+  try {
+    await rename(quarantine, lockPath);
+  } catch {
+    // The path is occupied again. Leave the quarantined file untouched; it is not ours.
+  }
+}
+
+type ProcessState = "alive" | "dead" | "unknown";
+
+function processState(pid: number): ProcessState {
+  if (pid <= 0) return "dead";
   try {
     process.kill(pid, 0);
-    return true;
+    return "alive";
   } catch (error) {
-    return !isNodeError(error, "ESRCH");
+    if (isNodeError(error, "ESRCH")) return "dead";
+    if (isNodeError(error, "EPERM")) return "alive";
+    return "unknown";
   }
 }
 

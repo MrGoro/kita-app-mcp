@@ -482,8 +482,10 @@ test("missing required data and unexpected JSON produce typed errors", async () 
       check: (error) => error instanceof UnexpectedResponseError && /data\[0\]\.id/.test(error.message),
     },
     {
-      body: { success: false, message: "not allowed" },
-      check: (error) => error instanceof UpstreamRejectedError && /not allowed/.test(error.message),
+      body: { success: false, message: "not allowed private text" },
+      check: (error) =>
+        error instanceof UpstreamRejectedError &&
+        error.message === "KitaPlus rejected /termin/getTermine (HTTP 200).",
     },
   ];
 

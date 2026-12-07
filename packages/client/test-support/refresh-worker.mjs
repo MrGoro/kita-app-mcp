@@ -7,6 +7,10 @@ if (!baseUrl || !sessionPath) {
   process.exit(2);
 }
 
+if (process.env.KITAPLUS_TEST_READY === "1") {
+  process.stdout.write("ready\n");
+}
+
 const client = new KitaPlusClient({
   baseUrl,
   sessionStore: new FileSessionStore(sessionPath),

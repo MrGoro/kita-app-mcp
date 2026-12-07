@@ -26,6 +26,7 @@ export {
   UnexpectedResponseError,
   UpstreamRejectedError,
   UpstreamUnavailableError,
+  safeDiagnostic,
   sanitizeServerMessage,
   type KitaPlusErrorCode,
   type ReauthReason,

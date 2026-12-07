@@ -2,6 +2,7 @@ import {
   ResponseTooLargeError,
   TransportError,
   TransportTimeoutError,
+  safeDiagnostic,
 } from "./errors.js";
 
 export interface HttpResponse {
@@ -72,7 +73,7 @@ export class FetchTransport implements HttpTransport {
         throw new TransportTimeoutError();
       }
       if (error instanceof TransportError) throw error;
-      throw new TransportError(undefined, { cause: error });
+      throw new TransportError(undefined, safeDiagnostic(error));
     } finally {
       clearTimeout(timer);
     }

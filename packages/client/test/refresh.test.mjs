@@ -219,6 +219,37 @@ test("a lost refresh response leaves a visible uncertain state and is not retrie
   assert.equal(transport.posts.length, 1, "an uncertain rotation is never silently retried");
 });
 
+test("a rotated pair that cannot be stored becomes uncertain and the old token is not retried", async () => {
+  const inner = new MemorySessionStore(expiringSession());
+  const store = {
+    read: () => inner.read(),
+    clear: () => inner.clear(),
+    withExclusive: (operation) => inner.withExclusive(operation),
+    async write(session) {
+      if (
+        session.refreshState.kind === "idle" &&
+        session.tokens.accessToken === NEW_ACCESS
+      ) {
+        throw new Error("simulated disk full after the refresh response");
+      }
+      await inner.write(session);
+    },
+  };
+  const transport = new FakeTransport(refreshHandler());
+  const client = new KitaPlusClient({ sessionStore: store, transport, now: () => NOW });
+
+  await assert.rejects(
+    client.getAccountId(),
+    (error) => error instanceof SessionStateUncertainError && error.reason === "unexpected-response",
+  );
+  const persisted = await inner.read();
+  assert.equal(persisted.refreshState.kind, "uncertain");
+  assert.equal(persisted.tokens.refreshToken, OLD_REFRESH);
+
+  await assert.rejects(client.getAccountId(), SessionStateUncertainError);
+  assert.equal(transport.posts.length, 1, "the possibly rotated token is never sent again");
+});
+
 test("a server error or malformed refresh response also becomes uncertain", async () => {
   for (const [setup, reason] of [
     [() => jsonResponse({ message: "gateway" }, 502), "server-error"],
@@ -261,7 +292,7 @@ test("maintenance and 429 during refresh return a typed error and keep the sessi
   });
   await assert.rejects(
     rate.getAccountId(),
-    (error) => error instanceof RateLimitedError && error.retryAfterMs === 2_000,
+    (error) => error instanceof RateLimitedError && error.retryAfterMs === 5_000,
   );
   assert.equal((await rateStore.read()).refreshState.kind, "idle");
 });

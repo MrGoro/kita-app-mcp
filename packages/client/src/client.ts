@@ -5,6 +5,7 @@ import {
   AttachmentTooLargeError,
   AttachmentUnavailableError,
   KitaPlusConfigError,
+  safeDiagnostic,
   LoginRejectedError,
   MaintenanceError,
   RateLimitedError,
@@ -16,7 +17,6 @@ import {
   UnexpectedResponseError,
   UpstreamRejectedError,
   UpstreamUnavailableError,
-  sanitizeServerMessage,
 } from "./errors.js";
 import { FetchTransport } from "./transport.js";
 import type { HttpResponse, HttpTransport } from "./transport.js";
@@ -70,7 +70,6 @@ const DEFAULT_CALENDAR_LIMIT = 100;
 const DEFAULT_LIST_LIMIT = 50;
 const DEFAULT_MAX_PAGES = 100;
 const MAX_PAGES = 1_000;
-const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
 type JsonObject = Record<string, unknown>;
 
@@ -148,55 +147,63 @@ export class KitaPlusClient {
       clientInfo: this.#clientInfo,
     };
 
-    const response = await this.#transport.request({
-      method: "POST",
-      url: this.#url(path, query),
-      headers: this.#baseHeaders("application/json"),
-      body: JSON.stringify(requestBody),
-      timeoutMs: this.#requestTimeoutMs,
-      maxResponseBytes: this.#maxJsonResponseBytes,
-    });
+    // The login POST and the resulting store write share the same exclusion as a refresh.
+    // A concurrent refresh therefore either completes before this login or sees the new
+    // session afterwards; two writers cannot interleave their store mutations.
+    return this.sessionStore.withExclusive(async () => {
+      let response: HttpResponse;
+      try {
+        response = await this.#transport.request({
+          method: "POST",
+          url: this.#url(path, query),
+          headers: this.#baseHeaders("application/json"),
+          body: JSON.stringify(requestBody),
+          timeoutMs: this.#requestTimeoutMs,
+          maxResponseBytes: this.#maxJsonResponseBytes,
+        });
+      } catch (error) {
+        if (error instanceof TransportError || error instanceof ResponseTooLargeError) throw error;
+        throw new TransportError(undefined, safeDiagnostic(error));
+      }
 
-    const json = tryParseJson(response.body);
-    const body = isRecord(json) ? json : undefined;
-    const secretList = [username, password, authCode, this.#clientInfo.browserFingerprint];
-    const serverMessage = sanitizeServerMessage(serverMessageOf(body), secretList);
+      const json = tryParseJson(response.body);
+      const body = isRecord(json) ? json : undefined;
 
-    if (body?.isWartungAktiv === true) throw new MaintenanceError(serverMessage);
-    if (response.status === 429) {
-      throw new RateLimitedError(
-        path,
-        response.status,
-        parseRetryAfter(response.headers["retry-after"], this.#now(), this.#retryMaxMs),
-      );
-    }
-    if (response.status >= 500) {
-      throw new UpstreamUnavailableError(path, response.status, serverMessage);
-    }
+      if (body?.isWartungAktiv === true) throw new MaintenanceError();
+      if (response.status === 429) {
+        throw new RateLimitedError(
+          path,
+          response.status,
+          parseRetryAfter(response.headers["retry-after"], this.#now()),
+        );
+      }
+      if (response.status >= 500) throw new UpstreamUnavailableError(path, response.status);
 
-    if (body?.twoFaRequired === true) {
-      if (authCode) throw new TwoFactorRejectedError(response.status, serverMessage);
-      const deliveryTime = scalarOrUndefined(body.twoFaDelivery);
-      return {
-        status: "two-factor-required",
-        challenge: {
-          method: twoFactorMethod(body.twoFaMethod),
-          ...(deliveryTime ? { deliveryTime } : {}),
-        },
-      };
-    }
+      if (body?.twoFaRequired === true) {
+        if (authCode) throw new TwoFactorRejectedError(response.status);
+        const deliveryTime = scalarOrUndefined(body.twoFaDelivery);
+        return {
+          status: "two-factor-required" as const,
+          challenge: {
+            method: twoFactorMethod(body.twoFaMethod),
+            ...(deliveryTime ? { deliveryTime } : {}),
+          },
+        };
+      }
 
-    if (response.status >= 400) throw new LoginRejectedError(response.status, serverMessage);
-    if (body?.success === false) throw new LoginRejectedError(response.status, serverMessage);
-    if (!body || typeof body.token !== "string" || body.token.length === 0) {
-      throw new UnexpectedResponseError(path, response.status, "token must be a non-empty string.");
-    }
+      if (response.status >= 400) throw new LoginRejectedError(response.status);
+      if (body?.success === false) throw new LoginRejectedError(response.status);
+      if (!body || typeof body.token !== "string" || body.token.length === 0) {
+        throw new UnexpectedResponseError(path, response.status, "token must be a non-empty string.");
+      }
 
-    const session = this.#sessionFromAuthResponse(body, null);
-    await this.sessionStore.withExclusive(async () => {
+      const session = this.#sessionFromAuthResponse(body, null, path, rememberMe);
       await this.sessionStore.write(session);
+      return {
+        status: "authenticated" as const,
+        session: describeSession(session, this.#now()),
+      };
     });
-    return { status: "authenticated", session: describeSession(session, this.#now()) };
   }
 
   /** Explicit second step for TOTP or e-mail-code accounts. The password is sent again, as KitaPlus requires. */
@@ -384,7 +391,7 @@ export class KitaPlusClient {
     if (!mimeType) throw new AttachmentInvalidError(source, attachmentId, "MIME type is missing.");
 
     const compact = encoded.replace(/\s+/g, "");
-    if (compact.length === 0 || compact.length % 4 !== 0 || !BASE64.test(compact)) {
+    if (!isValidBase64(compact)) {
       throw new AttachmentInvalidError(source, attachmentId, "data is not valid Base64.");
     }
     const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
@@ -434,6 +441,9 @@ export class KitaPlusClient {
           maxResponseBytes,
         });
       } catch (error) {
+        if (!(error instanceof TransportError) && !(error instanceof ResponseTooLargeError)) {
+          error = new TransportError(undefined, safeDiagnostic(error));
+        }
         if (error instanceof TransportError && retries < this.#maxRetries) {
           retries += 1;
           await this.#sleep(this.#retryDelay(undefined, retries));
@@ -444,10 +454,9 @@ export class KitaPlusClient {
 
       const json = tryParseJson(response.body);
       const body = isRecord(json) ? json : undefined;
-      const serverMessage = await this.#redactServerMessage(body, token);
 
       // Maintenance can arrive with any status, including a gateway's 401. Report it first.
-      if (body?.isWartungAktiv === true) throw new MaintenanceError(serverMessage);
+      if (body?.isWartungAktiv === true) throw new MaintenanceError();
 
       if (response.status === 401 || response.status === 403) {
         if (!refreshed) {
@@ -459,7 +468,12 @@ export class KitaPlusClient {
       }
 
       if (response.status === 429) {
-        const retryAfter = parseRetryAfter(response.headers["retry-after"], this.#now(), this.#retryMaxMs);
+        const retryAfter = parseRetryAfter(response.headers["retry-after"], this.#now());
+        // A server wait above the local retry budget is not shortened. Return the typed
+        // error immediately and let the caller decide when to try again.
+        if (retryAfter !== undefined && retryAfter > this.#retryMaxMs) {
+          throw new RateLimitedError(path, response.status, retryAfter);
+        }
         if (retries < this.#maxRetries) {
           retries += 1;
           await this.#sleep(this.#retryDelay(retryAfter, retries));
@@ -473,17 +487,17 @@ export class KitaPlusClient {
           await this.#sleep(this.#retryDelay(undefined, retries));
           continue;
         }
-        throw new UpstreamUnavailableError(path, response.status, serverMessage);
+        throw new UpstreamUnavailableError(path, response.status);
       }
       if (response.status >= 300 && response.status < 400) {
         throw new UnexpectedResponseError(path, response.status, "redirects are not followed.");
       }
-      if (response.status >= 400) throw new UpstreamRejectedError(path, response.status, serverMessage);
+      if (response.status >= 400) throw new UpstreamRejectedError(path, response.status);
       if (!body) {
         throw new UnexpectedResponseError(path, response.status, "response body must be a JSON object.");
       }
       if (body.success === false && !allowSuccessFalse) {
-        throw new UpstreamRejectedError(path, response.status, serverMessage);
+        throw new UpstreamRejectedError(path, response.status);
       }
       return { body, source: { endpoint: path, method: "GET", query: { ...query } } };
     }
@@ -532,7 +546,9 @@ export class KitaPlusClient {
       refreshState: { kind: "uncertain", at: this.#now(), reason: "interrupted" },
       updatedAt: this.#now(),
     };
-    await this.sessionStore.write(uncertain);
+    // Even if the marker cannot be rewritten, the caller must see the uncertain state and
+    // must not send the possibly rotated refresh token again.
+    await this.sessionStore.write(uncertain).catch(() => undefined);
     return uncertain;
   }
 
@@ -594,18 +610,17 @@ export class KitaPlusClient {
 
     const json = tryParseJson(response.body);
     const body = isRecord(json) ? json : undefined;
-    const serverMessage = await this.#redactServerMessage(body, session.tokens.refreshToken);
 
     if (body?.isWartungAktiv === true) {
       await this.#restoreIdle(session, now);
-      throw new MaintenanceError(serverMessage);
+      throw new MaintenanceError();
     }
     if (response.status === 429) {
       await this.#restoreIdle(session, now);
       throw new RateLimitedError(
         path,
         response.status,
-        parseRetryAfter(response.headers["retry-after"], this.#now(), this.#retryMaxMs),
+        parseRetryAfter(response.headers["retry-after"], this.#now()),
       );
     }
     if (
@@ -634,12 +649,20 @@ export class KitaPlusClient {
 
     let refreshed: PersistedSession;
     try {
-      refreshed = this.#sessionFromAuthResponse(body, session, path);
+      refreshed = this.#sessionFromAuthResponse(body, session, path, session.tokens.rememberMe);
     } catch {
       await this.#markUncertain(session, now, "unexpected-response");
       throw new SessionStateUncertainError("unexpected-response");
     }
-    await this.sessionStore.write(refreshed);
+
+    try {
+      await this.sessionStore.write(refreshed);
+    } catch {
+      // The server may have accepted the rotation but the new pair was not stored safely.
+      // Do not let the caller reuse the old refresh token.
+      await this.#markUncertain(session, now, "unexpected-response");
+      throw new SessionStateUncertainError("unexpected-response");
+    }
     return refreshed;
   }
 
@@ -665,34 +688,11 @@ export class KitaPlusClient {
     await this.sessionStore.write(idle).catch(() => undefined);
   }
 
-  /**
-   * Server diagnostics may echo a token from any header or form field. Redact everything this
-   * process could have sent before the message reaches a caller-visible error.
-   */
-  async #redactServerMessage(
-    body: JsonObject | undefined,
-    ...known: (string | undefined)[]
-  ): Promise<string | undefined> {
-    const raw = serverMessageOf(body);
-    if (raw === undefined) return undefined;
-    let session: PersistedSession | null = null;
-    try {
-      session = await this.sessionStore.read();
-    } catch {
-      // A diagnostic must not be lost because the store is temporarily unreadable.
-    }
-    const secrets = [
-      ...known,
-      session?.tokens.accessToken,
-      session?.tokens.refreshToken,
-    ].filter((value): value is string => typeof value === "string" && value.length > 0);
-    return sanitizeServerMessage(raw, secrets);
-  }
-
   #sessionFromAuthResponse(
     body: JsonObject,
     previous: PersistedSession | null,
     endpoint = "/app/login_check",
+    fallbackRememberMe = true,
   ): PersistedSession {
     if (typeof body.token !== "string" || body.token.length === 0) {
       throw new UnexpectedResponseError(endpoint, 200, "token must be a non-empty string.");
@@ -716,7 +716,9 @@ export class KitaPlusClient {
       previous?.tokens.refreshTokenExpiresAt ??
       null;
     const rememberMe =
-      typeof body.rememberMe === "boolean" ? body.rememberMe : (previous?.tokens.rememberMe ?? true);
+      typeof body.rememberMe === "boolean"
+        ? body.rememberMe
+        : (previous?.tokens.rememberMe ?? fallbackRememberMe);
     return {
       version: 1,
       tokens: {
@@ -824,7 +826,9 @@ export class KitaPlusClient {
   }
 
   #retryDelay(retryAfterMs: number | undefined, attempt: number): number {
-    if (retryAfterMs !== undefined) return Math.min(Math.max(0, retryAfterMs), this.#retryMaxMs);
+    // The server's Retry-After is an actual wait recommendation. It is only used when it
+    // fits the local retry budget; otherwise the caller receives RateLimitedError directly.
+    if (retryAfterMs !== undefined) return Math.max(0, retryAfterMs);
     const exponential = this.#retryBaseMs * 2 ** Math.max(0, attempt - 1);
     return Math.min(Math.max(0, exponential), this.#retryMaxMs);
   }
@@ -994,9 +998,29 @@ function isRecord(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function serverMessageOf(body: JsonObject | undefined): unknown {
-  if (!body) return undefined;
-  return body.msg ?? body.message ?? body.error;
+function isValidBase64(value: string): boolean {
+  if (value.length === 0 || value.length % 4 !== 0) return false;
+  let padding = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0x3d) {
+      // '=' may only appear in the final one or two positions.
+      padding += 1;
+      if (padding > 2 || index < value.length - 2) return false;
+      continue;
+    }
+    if (padding > 0) return false;
+    const base64 =
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      (code >= 0x30 && code <= 0x39) ||
+      code === 0x2b ||
+      code === 0x2f;
+    if (!base64) return false;
+  }
+  // The modulo-4 check plus padding position rules also reject impossible combinations
+  // such as a single trailing '=' after only two data characters.
+  return true;
 }
 
 function scalarOrUndefined(value: unknown): string | undefined {
@@ -1043,14 +1067,14 @@ function absoluteExpiry(value: unknown): number | null {
   return null;
 }
 
-function parseRetryAfter(value: string | undefined, now: number, maxDelayMs: number): number | undefined {
+function parseRetryAfter(value: string | undefined, now: number): number | undefined {
   if (!value) return undefined;
   const seconds = Number(value);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(seconds * 1000, maxDelayMs);
+    return seconds * 1000;
   }
   const date = Date.parse(value);
-  if (Number.isFinite(date)) return Math.min(Math.max(0, date - now), maxDelayMs);
+  if (Number.isFinite(date)) return Math.max(0, date - now);
   return undefined;
 }
 

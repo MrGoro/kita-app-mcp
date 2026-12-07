@@ -9,12 +9,14 @@ import {
   UnexpectedResponseError,
 } from "kitaplus-client";
 import {
+  FAR_FUTURE,
   FakeTransport,
   FUTURE,
   NOW,
   accountHandler,
   expectNoSecret,
   jsonResponse,
+  jwt,
   makeSession,
   routes,
 } from "../test-support/upstream.mjs";
@@ -163,6 +165,48 @@ test("a login response without a token is a typed unexpected response", async ()
     client.login({ username: USERNAME, password: PASSWORD }),
     (error) => error instanceof UnexpectedResponseError && error.code === "unexpected-response",
   );
+});
+
+test("rememberMe=false survives login and refresh when the upstream omits the field", async () => {
+  const store = new MemorySessionStore();
+  const sent = [];
+  const transport = new FakeTransport((request, count) => {
+    const path = new URL(request.url).pathname;
+    if (path === "/app/login_check") {
+      sent.push(JSON.parse(request.body));
+      return jsonResponse({
+        success: true,
+        token: "login-access-without-expiry",
+        refresh_token: "login-refresh",
+        refresh_token_expiration: Math.floor(FAR_FUTURE / 1000),
+      });
+    }
+    if (path === "/app/refresh_token") {
+      sent.push(Object.fromEntries(new URLSearchParams(request.body)));
+      return jsonResponse({
+        success: true,
+        token: jwt(FAR_FUTURE),
+        refresh_token: "rotated-refresh",
+        refresh_token_expiration: Math.floor(FAR_FUTURE / 1000),
+      });
+    }
+    return jsonResponse({ success: true, data: { id: 7 } }, count === 0 ? 500 : 200);
+  });
+  const client = new KitaPlusClient({ sessionStore: store, transport, now: () => NOW });
+
+  const login = await client.login({
+    username: USERNAME,
+    password: PASSWORD,
+    rememberMe: false,
+  });
+  assert.equal(login.status, "authenticated");
+  assert.equal(sent[0].rememberMe, false);
+  assert.equal((await store.read()).tokens.rememberMe, false);
+
+  const account = await client.getAccountId();
+  assert.equal(account.id, 7);
+  assert.equal(sent[1].rememberMe, "false", "the refresh form keeps the stored preference");
+  assert.equal((await store.read()).tokens.rememberMe, false);
 });
 
 test("a stored session is reused by a second client without another login", async () => {

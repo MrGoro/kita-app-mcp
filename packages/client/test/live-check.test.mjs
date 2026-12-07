@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { mkdtemp, lstat, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { parseLiveCheckArgs, runLiveCheck } from "../dist/live-check.js";
+import { createTerminalPrompter, parseLiveCheckArgs, runLiveCheck } from "../dist/live-check.js";
 import {
   FAR_FUTURE,
   expectNoSecret,
@@ -33,6 +34,9 @@ async function syntheticUpstream(options = {}) {
     refreshCalls: 0,
     requireTwoFactor: options.requireTwoFactor ?? false,
     rejectLogin: options.rejectLogin ?? false,
+    rotateRefresh: options.rotateRefresh ?? true,
+    includeAttachments: options.includeAttachments ?? true,
+    truncateBoard: options.truncateBoard ?? false,
   };
   const server = await startServer((request, response) => {
     if (request.path === "/app/login_check") {
@@ -63,7 +67,7 @@ async function syntheticUpstream(options = {}) {
       sendJson(response, {
         success: true,
         token: jwt(FAR_FUTURE),
-        refresh_token: "live-refresh-token-2",
+        refresh_token: state.rotateRefresh ? "live-refresh-token-2" : "live-refresh-token",
       });
       return;
     }
@@ -104,6 +108,20 @@ async function syntheticUpstream(options = {}) {
       return;
     }
     if (request.path === "/orga_nachrichten/index") {
+      if (state.truncateBoard) {
+        const start = Number(request.query.start ?? 0);
+        const limit = Number(request.query.limit ?? 50);
+        sendJson(response, {
+          data: Array.from({ length: limit }, (_, index) => ({
+            id: start + index + 1,
+            einrichtungId: 10,
+            titel: TITLE,
+            text: TEXT,
+          })),
+          total: 10_000,
+        });
+        return;
+      }
       sendJson(response, {
         data: [
           {
@@ -111,7 +129,9 @@ async function syntheticUpstream(options = {}) {
             einrichtungId: 10,
             titel: TITLE,
             text: TEXT,
-            anhaenge: [{ id: 101, name: "board.pdf", endung: "pdf", mimeType: "application/pdf" }],
+            ...(state.includeAttachments
+              ? { anhaenge: [{ id: 101, name: "board.pdf", endung: "pdf", mimeType: "application/pdf" }] }
+              : {}),
           },
         ],
         total: 1,
@@ -128,7 +148,9 @@ async function syntheticUpstream(options = {}) {
               einrichtungId: 10,
               titel: TITLE,
               text: TEXT,
-              anhaenge: [{ id: 201, name: "inbox.pdf", endung: "pdf", mimeType: "application/pdf" }],
+              ...(state.includeAttachments
+                ? { anhaenge: [{ id: 201, name: "inbox.pdf", endung: "pdf", mimeType: "application/pdf" }] }
+                : {}),
             },
           },
         ],
@@ -239,7 +261,7 @@ test("a second run reuses the session and a session-only run does not prompt", {
     assert.equal(result.ok, true, second.lines.join("\n"));
     assert.equal(state.loginCalls, 1, "a stored session is reused");
     assert.deepEqual(second.prompts, []);
-    assert.ok(second.lines.some((line) => line.includes("Sitzung")));
+    assert.ok(second.lines.includes("[ok] Sitzung: ohne Refresh genutzt"));
   } finally {
     await server.close();
     await rm(directory, { recursive: true, force: true });
@@ -305,10 +327,17 @@ test("the CLI flags are parsed without prompting and reject contradictory combin
     fresh: true,
     sessionOnly: false,
     saveAttachmentsDir: undefined,
+    calendar: undefined,
   });
   assert.equal(parseLiveCheckArgs(["--help"], "/x").help, true);
+  assert.deepEqual(parseLiveCheckArgs(["--calendar", "2026-12"], "/x").calendar, {
+    year: 2026,
+    month: 12,
+  });
   assert.throws(() => parseLiveCheckArgs(["--session"], "/x"), /--session requires a path/);
   assert.throws(() => parseLiveCheckArgs(["--base-url"], "/x"), /--base-url requires an origin/);
+  assert.throws(() => parseLiveCheckArgs(["--calendar"], "/x"), /YYYY-MM form/);
+  assert.throws(() => parseLiveCheckArgs(["--calendar", "2026-13"], "/x"), /between 1 and 12/);
   assert.throws(() => parseLiveCheckArgs(["--nope"], "/x"), /Unknown argument/);
   assert.throws(
     () => parseLiveCheckArgs(["--fresh", "--session-only"], "/x"),
@@ -341,4 +370,27 @@ test("the real CLI entry point prints usage and rejects unknown flags", { timeou
   assert.equal(invalid.code, 2);
   assert.match(invalid.stderr, /Unknown argument/);
   expectNoSecret(`${help.stdout}${help.stderr}${invalid.stdout}${invalid.stderr}`, [PASSWORD, CODE]);
+});
+
+test("real CLI hides password and code with terminal stdin and redirected stdout", { timeout: 20_000 }, async () => {
+  const { server, state } = await syntheticUpstream({ requireTwoFactor: true });
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-pty-"));
+  try {
+    const probe = fileURLToPath(new URL("../test-support/terminal-probe.py", import.meta.url));
+    const cli = fileURLToPath(new URL("../dist/live-check.js", import.meta.url));
+    const child = spawn("python3", [probe, process.execPath, cli, server.baseUrl, join(directory, "session.json")]);
+    let output = "", errors = "";
+    child.stdout.on("data", chunk => output += chunk);
+    child.stderr.on("data", chunk => errors += chunk);
+    const code = await new Promise(resolve => child.on("close", resolve));
+    assert.equal(code, 0, errors);
+    const result = JSON.parse(output);
+    assert.equal(result.code, 0, JSON.stringify(result));
+    assert.equal(result.remaining, 0);
+    assert.equal(state.loginCalls, 2);
+    expectNoSecret(result.stdout + result.stderr + result.terminal, [PASSWORD, CODE]);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

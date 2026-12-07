@@ -108,6 +108,116 @@ test("separate processes share one refresh rotation on the same session file", {
   }
 });
 
+function startWorker(baseUrl, sessionPath) {
+  const child = spawn(process.execPath, [WORKER], {
+    env: {
+      ...process.env,
+      KITAPLUS_TEST_BASE_URL: baseUrl,
+      KITAPLUS_TEST_SESSION_PATH: sessionPath,
+      KITAPLUS_TEST_READY: "1",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  let readySeen = false;
+  let markReady;
+  const ready = new Promise((resolve) => {
+    markReady = resolve;
+  });
+  child.stdout.on("data", (chunk) => {
+    stdout += chunk;
+    if (!readySeen && stdout.includes("ready\n")) {
+      readySeen = true;
+      markReady();
+    }
+  });
+  child.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const done = new Promise((resolve, reject) => {
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+  });
+  return { ready, done };
+}
+
+test("a deterministically blocked rotation across processes uses exactly one refresh", { timeout: 30_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-blocked-"));
+  const sessionPath = join(directory, "session.json");
+  const store = new FileSessionStore(sessionPath);
+  const liveNow = Date.now();
+  await store.write(
+    makeSession({
+      tokens: {
+        accessToken: "old-access",
+        accessTokenExpiresAt: liveNow - 1_000,
+        refreshToken: "old-refresh",
+        refreshTokenExpiresAt: liveNow + 24 * 60 * 60 * 1000,
+      },
+      updatedAt: liveNow,
+    }),
+  );
+
+  let currentAccess = "old-access";
+  let refreshCalls = 0;
+  let releaseRefresh;
+  const gate = new Promise((resolve) => {
+    releaseRefresh = resolve;
+  });
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const upstream = await startServer(async (request, response) => {
+    if (request.path === "/app/refresh_token") {
+      refreshCalls += 1;
+      markStarted();
+      await gate;
+      currentAccess = jwt(FAR_FUTURE);
+      sendJson(response, {
+        success: true,
+        token: currentAccess,
+        refresh_token: "refresh-token-blocked-new",
+        refresh_token_expiration: Math.floor(FAR_FUTURE / 1000),
+      });
+      return;
+    }
+    if (request.path === "/benutzer/get_own") {
+      if (request.headers.authorization === `Bearer ${currentAccess}`) {
+        sendJson(response, { success: true, data: { id: 7 } });
+      } else {
+        sendJson(response, { success: false, message: "old token rejected" }, 401);
+      }
+      return;
+    }
+    sendJson(response, { success: false }, 404);
+  });
+
+  const workers = Array.from({ length: 6 }, () => startWorker(upstream.baseUrl, sessionPath));
+  try {
+    await Promise.all(workers.map((worker) => worker.ready));
+    await started;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(refreshCalls, 1, "the blocked rotation must not be repeated by another process");
+
+    releaseRefresh();
+    const results = await Promise.all(workers.map((worker) => worker.done));
+    for (const result of results) {
+      assert.equal(result.code, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout.replace("ready\n", "")), { id: 7 });
+    }
+    assert.equal(refreshCalls, 1);
+    const persisted = await store.read();
+    assert.equal(persisted.tokens.refreshToken, "refresh-token-blocked-new");
+    assert.equal(persisted.tokens.accessToken, jwt(FAR_FUTURE));
+  } finally {
+    releaseRefresh();
+    await upstream.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("an interrupted atomic write never leaves a partial session file", { timeout: 10_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "kitaplus-atomic-"));
   const sessionPath = join(directory, "session.json");

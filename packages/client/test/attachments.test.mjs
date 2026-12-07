@@ -143,6 +143,78 @@ test("the client-level attachment limit is applied when no per-call limit is giv
   );
 });
 
+function largeBytes(size) {
+  const bytes = Buffer.allocUnsafe(size);
+  for (let index = 0; index < size; index += 1) bytes[index] = (index * 31 + 7) & 0xff;
+  return bytes;
+}
+
+test("a 6-MiB attachment at the exact limit is complete, byte-exact and uses both endpoints", async () => {
+  const size = 6 * 1024 * 1024;
+  const bytes = largeBytes(size);
+  for (const [source, path, parameter] of [
+    ["board", "/orga_nachrichten/get_file", "orgAnhangId"],
+    ["inbox", "/nachrichten/get_file", "anhangId"],
+  ]) {
+    const { client, transport } = clientWith(
+      (request) => {
+        const url = new URL(request.url);
+        assert.equal(url.pathname, path);
+        assert.equal(queryOf(request)[parameter], "77");
+        return jsonResponse(attachmentBody(bytes, "gross.bin", "application/octet-stream"));
+      },
+      { maxAttachmentBytes: size },
+    );
+
+    const download = await client.downloadAttachment(source, 77);
+    assert.equal(download.size, size);
+    assert.equal(download.sha256, sha256(bytes));
+    assert.equal(Buffer.compare(Buffer.from(download.bytes), bytes), 0, "all bytes survive");
+    assert.equal(transport.requests.length, 1);
+  }
+});
+
+test("the exact attachment boundary succeeds and one byte more is a typed error without bytes", async () => {
+  const bytes = largeBytes(1024 * 1024);
+  const { client } = clientWith(
+    () => jsonResponse(attachmentBody(bytes, "genau.bin", "application/octet-stream")),
+  );
+
+  const exact = await client.downloadAttachment("board", 5, { maxBytes: bytes.byteLength });
+  assert.equal(exact.size, bytes.byteLength);
+  assert.equal(exact.sha256, sha256(bytes));
+
+  await assert.rejects(
+    client.downloadAttachment("board", 5, { maxBytes: bytes.byteLength - 1 }),
+    (error) => {
+      assert.ok(error instanceof AttachmentTooLargeError);
+      assert.equal(error.limitBytes, bytes.byteLength - 1);
+      assert.equal("bytes" in error, false, "a rejected download never exposes partial bytes");
+      return true;
+    },
+  );
+});
+
+test("large invalid Base64 is a typed error, not a RangeError or partial payload", async () => {
+  const encoded = largeBytes(2 * 1024 * 1024).toString("base64");
+  const invalidBodies = [
+    `${encoded.slice(0, -1)}!`,
+    `${encoded.slice(0, -4)}====`,
+    `${encoded.slice(0, 1024)}-${encoded.slice(1024)}`,
+  ];
+  for (const data of invalidBodies) {
+    const { client } = clientWith(() =>
+      jsonResponse({ success: true, data, filename: "kaputt.bin", type: "application/octet-stream" }),
+    );
+    await assert.rejects(client.downloadAttachment("inbox", 9), (error) => {
+      assert.ok(error instanceof AttachmentInvalidError);
+      assert.equal(error.code, "attachment-invalid");
+      assert.equal("bytes" in error, false);
+      return true;
+    });
+  }
+});
+
 test("an oversized upstream response becomes a typed attachment-too-large error", async () => {
   const server = await startServer((request, response) => {
     const body = JSON.stringify(attachmentBody(Buffer.alloc(50_000, 1), "big.bin", "application/octet-stream"));

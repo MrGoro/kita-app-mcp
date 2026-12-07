@@ -1,4 +1,11 @@
-/** Typed errors at the KitaPlus HTTP boundary. Messages never contain credentials. */
+/**
+ * Typed errors at the KitaPlus HTTP boundary.
+ *
+ * Public errors never carry upstream response text, raw response objects or an arbitrary
+ * `cause`. They expose a stable code plus checked metadata such as HTTP status, a fixed
+ * reason or an operating-system error code from a small allow-list. Diagnostics that came
+ * from the network are not part of an error object at all.
+ */
 
 export type KitaPlusErrorCode =
   | "config"
@@ -19,13 +26,26 @@ export type KitaPlusErrorCode =
   | "attachment-invalid"
   | "attachment-too-large";
 
+/** Only Node/OS errno-style codes are useful as public diagnostics. */
+const SAFE_DIAGNOSTIC = /^(?:E[A-Z0-9]+|EAI_[A-Z]+)$/;
+
+/** Return a checked diagnostic code from a local error, or `undefined`. */
+export function safeDiagnostic(error: unknown): string | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const code = (error as { code?: unknown }).code;
+  return typeof code === "string" && SAFE_DIAGNOSTIC.test(code) ? code : undefined;
+}
+
 export class KitaPlusError extends Error {
   readonly code: KitaPlusErrorCode;
+  /** Optional, checked local diagnostic (for example `EACCES`). Never upstream text. */
+  readonly diagnostic: string | undefined;
 
-  constructor(code: KitaPlusErrorCode, message: string, options?: { cause?: unknown }) {
-    super(message, options && "cause" in options ? { cause: options.cause } : undefined);
+  constructor(code: KitaPlusErrorCode, message: string, diagnostic?: string) {
+    super(message);
     this.name = new.target.name;
     this.code = code;
+    this.diagnostic = diagnostic;
   }
 }
 
@@ -39,10 +59,10 @@ export class KitaPlusConfigError extends KitaPlusError {
 export class TransportError extends KitaPlusError {
   constructor(
     message = "The KitaPlus request failed before a response was received.",
-    options?: { cause?: unknown },
+    diagnostic?: string,
     code: "transport" | "timeout" = "transport",
   ) {
-    super(code, message, options);
+    super(code, message, diagnostic);
   }
 }
 
@@ -80,38 +100,29 @@ export class UnexpectedResponseError extends KitaPlusError {
 export class UpstreamRejectedError extends KitaPlusError {
   readonly endpoint: string;
   readonly status: number;
-  readonly serverMessage: string | undefined;
 
-  constructor(endpoint: string, status: number, serverMessage?: string) {
-    super(
-      "upstream-rejected",
-      `KitaPlus rejected ${endpoint} (HTTP ${status})${serverMessage ? `: ${serverMessage}` : "."}`,
-    );
+  constructor(endpoint: string, status: number) {
+    super("upstream-rejected", `KitaPlus rejected ${endpoint} (HTTP ${status}).`);
     this.endpoint = endpoint;
     this.status = status;
-    this.serverMessage = serverMessage;
   }
 }
 
 export class UpstreamUnavailableError extends KitaPlusError {
   readonly endpoint: string;
   readonly status: number;
-  readonly serverMessage: string | undefined;
 
-  constructor(endpoint: string, status: number, serverMessage?: string) {
-    super(
-      "upstream-unavailable",
-      `KitaPlus was unavailable for ${endpoint} (HTTP ${status})${serverMessage ? `: ${serverMessage}` : "."}`,
-    );
+  constructor(endpoint: string, status: number) {
+    super("upstream-unavailable", `KitaPlus was unavailable for ${endpoint} (HTTP ${status}).`);
     this.endpoint = endpoint;
     this.status = status;
-    this.serverMessage = serverMessage;
   }
 }
 
 export class RateLimitedError extends KitaPlusError {
   readonly endpoint: string;
   readonly status: number;
+  /** Actual server recommendation in milliseconds; not shortened by a local retry budget. */
   readonly retryAfterMs: number | undefined;
 
   constructor(endpoint: string, status: number, retryAfterMs?: number) {
@@ -126,35 +137,26 @@ export class RateLimitedError extends KitaPlusError {
 }
 
 export class MaintenanceError extends KitaPlusError {
-  readonly serverMessage: string | undefined;
-
-  constructor(serverMessage?: string) {
-    super("maintenance", `KitaPlus is in maintenance${serverMessage ? `: ${serverMessage}` : "."}`);
-    this.serverMessage = serverMessage;
+  constructor() {
+    super("maintenance", "KitaPlus is in maintenance.");
   }
 }
 
 export class LoginRejectedError extends KitaPlusError {
   readonly status: number;
-  readonly serverMessage: string | undefined;
 
   constructor(
     status: number,
-    serverMessage?: string,
     code: "login-rejected" | "two-factor-rejected" = "login-rejected",
   ) {
-    super(
-      code,
-      `KitaPlus rejected the login (HTTP ${status})${serverMessage ? `: ${serverMessage}` : "."}`,
-    );
+    super(code, `KitaPlus rejected the login (HTTP ${status}).`);
     this.status = status;
-    this.serverMessage = serverMessage;
   }
 }
 
 export class TwoFactorRejectedError extends LoginRejectedError {
-  constructor(status: number, serverMessage?: string) {
-    super(status, serverMessage, "two-factor-rejected");
+  constructor(status: number) {
+    super(status, "two-factor-rejected");
     this.name = "TwoFactorRejectedError";
   }
 }
@@ -181,7 +183,8 @@ export class ReauthRequiredError extends KitaPlusError {
 
 /**
  * A refresh request may have rotated the token on the server, but the client did not receive a
- * usable response. The old token must not be sent again; the caller has to log in explicitly.
+ * usable response or could not store the new pair safely. The old token must not be sent again;
+ * the caller has to log in explicitly.
  */
 export class SessionStateUncertainError extends KitaPlusError {
   readonly reason: "transport" | "unexpected-response" | "server-error" | "interrupted";
@@ -198,8 +201,8 @@ export class SessionStateUncertainError extends KitaPlusError {
 export class SessionStoreError extends KitaPlusError {
   readonly reason: "invalid-session" | "permissions" | "lock-timeout" | "io";
 
-  constructor(reason: SessionStoreError["reason"], message: string, options?: { cause?: unknown }) {
-    super("session-store", message, options);
+  constructor(reason: SessionStoreError["reason"], message: string, diagnostic?: string) {
+    super("session-store", message, diagnostic);
     this.reason = reason;
   }
 }
@@ -244,17 +247,47 @@ export class AttachmentTooLargeError extends KitaPlusError {
   }
 }
 
-/** Remove control characters and known secret shapes from a server-provided diagnostic string. */
+/**
+ * Remove control characters and known secret shapes from a server-provided diagnostic string.
+ * Exact values, whitespace-normalised values, URL/form encodings, JSON escapes, Base64 and
+ * Base64URL encodings of every supplied secret are redacted. The helper remains public for
+ * callers that keep a diagnostic of their own, even though this client's public errors no
+ * longer include upstream text.
+ */
 export function sanitizeServerMessage(value: unknown, secrets: readonly string[] = []): string | undefined {
   if (typeof value !== "string") return undefined;
   let text = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
   if (!text) return undefined;
+
+  const variants = new Set<string>();
   for (const secret of secrets) {
-    if (secret) text = text.split(secret).join("[redacted]");
+    if (typeof secret === "string") addSecretVariants(variants, secret);
   }
+  for (const secret of [...variants].sort((left, right) => right.length - left.length)) {
+    if (secret.length < 3) continue;
+    text = text.split(secret).join("[redacted]");
+  }
+
   text = text
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
     .replace(/eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g, "[redacted-jwt]");
   if (text.length > 300) text = `${text.slice(0, 297)}...`;
   return text || undefined;
+}
+
+function addSecretVariants(target: Set<string>, secret: string): void {
+  if (!secret) return;
+  const add = (variant: string): void => {
+    if (variant.length >= 3) target.add(variant);
+  };
+  add(secret);
+  add(secret.trim());
+  add(secret.replace(/\s+/g, " ").trim());
+  add(secret.replace(/\s+/g, ""));
+  add(encodeURIComponent(secret));
+  add(new URLSearchParams([["v", secret]]).toString().slice(2));
+  add(JSON.stringify(secret).slice(1, -1));
+  const bytes = Buffer.from(secret, "utf8");
+  add(bytes.toString("base64"));
+  add(bytes.toString("base64url"));
 }
