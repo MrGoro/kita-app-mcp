@@ -1,0 +1,344 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { parseLiveCheckArgs, runLiveCheck } from "../dist/live-check.js";
+import {
+  FAR_FUTURE,
+  expectNoSecret,
+  jsonResponse,
+  jwt,
+  sendJson,
+  startServer,
+} from "../test-support/upstream.mjs";
+
+const USERNAME = "live-parent@example.test";
+const PASSWORD = "live-secret-password";
+const CODE = "654321";
+const BOARD_BYTES = Buffer.from("board attachment bytes", "utf8");
+const INBOX_BYTES = Buffer.from("inbox attachment bytes", "utf8");
+const TITLE = "Vertraulicher Titel";
+const TEXT = "Vertraulicher Nachrichtentext";
+
+function attachmentBody(bytes, filename, type) {
+  return { success: true, data: Buffer.from(bytes).toString("base64"), filename, type };
+}
+
+async function syntheticUpstream(options = {}) {
+  const state = {
+    loginCalls: 0,
+    refreshCalls: 0,
+    requireTwoFactor: options.requireTwoFactor ?? false,
+    rejectLogin: options.rejectLogin ?? false,
+  };
+  const server = await startServer((request, response) => {
+    if (request.path === "/app/login_check") {
+      state.loginCalls += 1;
+      const body = JSON.parse(request.body || "{}");
+      if (state.rejectLogin) {
+        sendJson(response, { success: false, message: `wrong password ${body.password}` }, 401);
+        return;
+      }
+      if (state.requireTwoFactor && !body.authCode) {
+        sendJson(response, { twoFaRequired: true, twoFaMethod: 1 });
+        return;
+      }
+      if (state.requireTwoFactor && body.authCode !== CODE) {
+        sendJson(response, { twoFaRequired: true, message: "wrong code" });
+        return;
+      }
+      sendJson(response, {
+        success: true,
+        token: jwt(FAR_FUTURE),
+        refresh_token: "live-refresh-token",
+        refresh_token_expiration: Math.floor(FAR_FUTURE / 1000),
+      });
+      return;
+    }
+    if (request.path === "/app/refresh_token") {
+      state.refreshCalls += 1;
+      sendJson(response, {
+        success: true,
+        token: jwt(FAR_FUTURE),
+        refresh_token: "live-refresh-token-2",
+      });
+      return;
+    }
+    if (request.path === "/benutzer/get_own") {
+      sendJson(response, { success: true, data: { id: 7 } });
+      return;
+    }
+    if (request.path === "/benutzer/get_einrichtungen_kinder") {
+      sendJson(response, {
+        kinder: [
+          {
+            id: 1,
+            vorname: "Kind",
+            elternkonto: {
+              id: 100,
+              einrichtung: { id: 10, currentStammdaten: { name: "Kita" } },
+            },
+          },
+        ],
+        gruppen: [],
+        projektgruppen: [],
+      });
+      return;
+    }
+    if (request.path === "/termin/getTermine") {
+      sendJson(response, {
+        data: [
+          {
+            id: 1,
+            einrichtungId: 10,
+            name: "Termin",
+            startdatum: "2026-12-07T08:00:00",
+            enddatum: "2026-12-07T12:00:00",
+          },
+        ],
+        total: 1,
+      });
+      return;
+    }
+    if (request.path === "/orga_nachrichten/index") {
+      sendJson(response, {
+        data: [
+          {
+            id: 1,
+            einrichtungId: 10,
+            titel: TITLE,
+            text: TEXT,
+            anhaenge: [{ id: 101, name: "board.pdf", endung: "pdf", mimeType: "application/pdf" }],
+          },
+        ],
+        total: 1,
+      });
+      return;
+    }
+    if (request.path === "/nachrichten/getNachrichten") {
+      sendJson(response, {
+        data: [
+          {
+            id: 2,
+            nachricht: {
+              id: 200,
+              einrichtungId: 10,
+              titel: TITLE,
+              text: TEXT,
+              anhaenge: [{ id: 201, name: "inbox.pdf", endung: "pdf", mimeType: "application/pdf" }],
+            },
+          },
+        ],
+        total: 1,
+      });
+      return;
+    }
+    if (request.path === "/orga_nachrichten/get_file") {
+      sendJson(response, attachmentBody(BOARD_BYTES, "board.pdf", "application/pdf"));
+      return;
+    }
+    if (request.path === "/nachrichten/get_file") {
+      sendJson(response, attachmentBody(INBOX_BYTES, "inbox.pdf", "application/pdf"));
+      return;
+    }
+    sendJson(response, { success: false }, 404);
+  });
+  return { server, state };
+}
+
+function recorder() {
+  const lines = [];
+  const prompts = [];
+  const io = {
+    prompt(label) {
+      prompts.push(label);
+      return Promise.resolve(USERNAME);
+    },
+    promptHidden(label) {
+      prompts.push(label);
+      return Promise.resolve(label.includes("Passwort") ? PASSWORD : CODE);
+    },
+    output(line) {
+      lines.push(line);
+    },
+  };
+  return { lines, prompts, io };
+}
+
+test("the live check runs against the fake upstream and prints only status lines", { timeout: 20_000 }, async () => {
+  const { server, state } = await syntheticUpstream();
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-live-"));
+  const sessionPath = join(directory, "nested", "private", "session.json");
+  const { lines, prompts, io } = recorder();
+  try {
+    const result = await runLiveCheck({ baseUrl: server.baseUrl, sessionPath, io });
+    assert.equal(result.ok, true, lines.join("\n"));
+    assert.equal(result.failures, 0);
+    assert.equal(state.loginCalls, 1);
+    assert.equal(state.refreshCalls, 0);
+    assert.deepEqual(prompts, ["E-Mail: ", "Passwort: "]);
+    assert.ok(lines.some((line) => line.startsWith("[ok] Anmeldung")));
+    assert.ok(lines.some((line) => line.startsWith("[ok] Einrichtungen und Kinder")));
+    assert.ok(lines.some((line) => line.startsWith("[ok] Kalender")));
+    assert.ok(lines.some((line) => line.startsWith("[ok] Schwarzes Brett")));
+    assert.ok(lines.some((line) => line.startsWith("[ok] Postfach")));
+    assert.ok(lines.some((line) => line.includes("Bytes")));
+    const output = lines.join("\n");
+    expectNoSecret(output, [USERNAME, PASSWORD, CODE, TITLE, TEXT, "board.pdf", "inbox.pdf"]);
+
+    const session = JSON.parse(await readFile(sessionPath, "utf8"));
+    assert.equal(typeof session.tokens.refreshToken, "string");
+    expectNoSecret(JSON.stringify(session), [PASSWORD, CODE]);
+    assert.equal((await stat(sessionPath)).mode & 0o077, 0);
+
+    const requests = server.requests;
+    for (const request of requests) {
+      if (request.method === "POST") {
+        assert.ok(["/app/login_check", "/app/refresh_token"].includes(request.path));
+      } else {
+        assert.equal(request.method, "GET");
+      }
+    }
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the live check completes a TOTP challenge without echoing the code", { timeout: 20_000 }, async () => {
+  const { server, state } = await syntheticUpstream({ requireTwoFactor: true });
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-live-2fa-"));
+  const { lines, prompts, io } = recorder();
+  try {
+    const result = await runLiveCheck({ baseUrl: server.baseUrl, sessionPath: join(directory, "session.json"), io });
+    assert.equal(result.ok, true, lines.join("\n"));
+    assert.equal(state.loginCalls, 2);
+    assert.deepEqual(prompts, ["E-Mail: ", "Passwort: ", "Einmalcode: "]);
+    assert.ok(lines.includes("[ok] Anmeldung: zweiter Faktor erforderlich (totp)"));
+    expectNoSecret(lines.join("\n"), [USERNAME, PASSWORD, CODE]);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a second run reuses the session and a session-only run does not prompt", { timeout: 20_000 }, async () => {
+  const { server, state } = await syntheticUpstream();
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-live-reuse-"));
+  const sessionPath = join(directory, "session.json");
+  try {
+    const first = recorder();
+    assert.equal((await runLiveCheck({ baseUrl: server.baseUrl, sessionPath, io: first.io })).ok, true);
+    assert.equal(state.loginCalls, 1);
+
+    const second = recorder();
+    const result = await runLiveCheck({ baseUrl: server.baseUrl, sessionPath, sessionOnly: true, io: second.io });
+    assert.equal(result.ok, true, second.lines.join("\n"));
+    assert.equal(state.loginCalls, 1, "a stored session is reused");
+    assert.deepEqual(second.prompts, []);
+    assert.ok(second.lines.some((line) => line.includes("Sitzung")));
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a rejected login produces only a redacted code and status", { timeout: 20_000 }, async () => {
+  const { server } = await syntheticUpstream({ rejectLogin: true });
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-live-fail-"));
+  const { lines, io } = recorder();
+  try {
+    const result = await runLiveCheck({ baseUrl: server.baseUrl, sessionPath: join(directory, "session.json"), io });
+    assert.equal(result.ok, false);
+    assert.ok(result.failures >= 1);
+    const output = lines.join("\n");
+    assert.ok(output.includes("[fehler] Anmeldung: login-rejected (HTTP 401)"));
+    expectNoSecret(output, [USERNAME, PASSWORD, CODE, TITLE, TEXT]);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("saved originals are written with owner-only permissions and exact bytes", { timeout: 20_000 }, async () => {
+  const { server } = await syntheticUpstream();
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-live-files-"));
+  const sessionPath = join(directory, "session.json");
+  const attachments = join(directory, "attachments");
+  const { lines, io } = recorder();
+  try {
+    const result = await runLiveCheck({
+      baseUrl: server.baseUrl,
+      sessionPath,
+      saveAttachmentsDir: attachments,
+      io,
+    });
+    assert.equal(result.ok, true, lines.join("\n"));
+    const files = await readdir(attachments);
+    assert.equal(files.length, 2);
+    const contents = await Promise.all(files.map((file) => readFile(join(attachments, file))));
+    const all = Buffer.concat(contents);
+    assert.ok(all.includes(BOARD_BYTES));
+    assert.ok(all.includes(INBOX_BYTES));
+    for (const file of files) {
+      assert.equal((await stat(join(attachments, file))).mode & 0o077, 0);
+      assert.match(file, /^(board|inbox)-/);
+    }
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the CLI flags are parsed without prompting and reject contradictory combinations", () => {
+  const parsed = parseLiveCheckArgs(
+    ["--session", "/tmp/private/session.json", "--base-url", "http://127.0.0.1:8080", "--fresh"],
+    "/ignored/default.json",
+  );
+  assert.deepEqual(parsed, {
+    help: false,
+    sessionPath: "/tmp/private/session.json",
+    baseUrl: "http://127.0.0.1:8080",
+    fresh: true,
+    sessionOnly: false,
+    saveAttachmentsDir: undefined,
+  });
+  assert.equal(parseLiveCheckArgs(["--help"], "/x").help, true);
+  assert.throws(() => parseLiveCheckArgs(["--session"], "/x"), /--session requires a path/);
+  assert.throws(() => parseLiveCheckArgs(["--base-url"], "/x"), /--base-url requires an origin/);
+  assert.throws(() => parseLiveCheckArgs(["--nope"], "/x"), /Unknown argument/);
+  assert.throws(
+    () => parseLiveCheckArgs(["--fresh", "--session-only"], "/x"),
+    /cannot be combined/,
+  );
+});
+
+test("the real CLI entry point prints usage and rejects unknown flags", { timeout: 20_000 }, async () => {
+  const cli = fileURLToPath(new URL("../dist/live-check.js", import.meta.url));
+  const run = (args) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [cli, ...args], { stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.on("error", reject);
+      child.on("close", (code) => resolve({ code, stdout, stderr }));
+    });
+
+  const help = await run(["--help"]);
+  assert.equal(help.code, 0, help.stderr);
+  assert.match(help.stdout, /Usage:/);
+
+  const invalid = await run(["--not-a-flag"]);
+  assert.equal(invalid.code, 2);
+  assert.match(invalid.stderr, /Unknown argument/);
+  expectNoSecret(`${help.stdout}${help.stderr}${invalid.stdout}${invalid.stderr}`, [PASSWORD, CODE]);
+});

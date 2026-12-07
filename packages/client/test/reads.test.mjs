@@ -1,0 +1,566 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  KitaPlusClient,
+  MemorySessionStore,
+  ReauthRequiredError,
+  UnexpectedResponseError,
+  UpstreamRejectedError,
+} from "kitaplus-client";
+import {
+  FakeTransport,
+  FAR_FUTURE,
+  NOW,
+  accountHandler,
+  jsonResponse,
+  jwt,
+  makeSession,
+  queryOf,
+  routes,
+} from "../test-support/upstream.mjs";
+
+function clientWith(handler, options = {}) {
+  const store = options.store ?? new MemorySessionStore(makeSession());
+  const transport = new FakeTransport(handler);
+  const client = new KitaPlusClient({
+    sessionStore: store,
+    transport,
+    now: () => NOW,
+    ...(options.client ?? {}),
+  });
+  return { client, transport, store };
+}
+
+function calendarEntry(id, facilityId, startdatum, extra = {}) {
+  return {
+    id,
+    einrichtungId: facilityId,
+    name: `Termin ${id}`,
+    startdatum,
+    enddatum: startdatum,
+    istSchliesstag: false,
+    istFeiertag: false,
+    beschreibung: `Beschreibung ${id}`,
+    ...extra,
+  };
+}
+
+test("calendar collection follows pages, preserves month boundaries and source information", async () => {
+  const { client, transport } = clientWith((request) => {
+    const query = queryOf(request);
+    assert.equal(query.month, "1");
+    assert.equal(query.year, "2026");
+    assert.equal(query.openEnd, "1");
+    assert.equal(query.limit, "2");
+    if (query.start === "0") {
+      return jsonResponse({
+        data: [
+          calendarEntry(1, 10, "2026-01-31T23:59:00"),
+          calendarEntry(2, 10, "2026-02-01T00:00:00"),
+        ],
+        total: 3,
+      });
+    }
+    assert.equal(query.start, "2");
+    assert.equal(query.page, "2");
+    return jsonResponse({
+      data: [calendarEntry(3, 20, "2026-01-01T08:00:00", { istSchliesstag: true })],
+      total: 3,
+    });
+  });
+
+  const month = await client.getCalendarMonth(2026, 1, { limit: 2 });
+  assert.equal(month.year, 2026);
+  assert.equal(month.month, 1);
+  assert.equal(month.items.length, 3);
+  assert.equal(month.pages.length, 2);
+  assert.equal(month.total, 3);
+  assert.equal(month.complete, true);
+  assert.equal(month.truncated, false);
+  assert.equal(month.source.endpoint, "/termin/getTermine");
+  assert.equal(month.source.method, "GET");
+  assert.equal(month.source.query.month, 1);
+  assert.equal(month.source.query.year, 2026);
+
+  assert.equal(month.items[0].startsAt, "2026-01-31T23:59:00");
+  assert.equal(month.items[1].startsAt, "2026-02-01T00:00:00");
+  assert.equal(month.items[2].isClosureDay, true);
+  assert.equal(month.items[2].isHoliday, false);
+  assert.equal(month.items[0].facilityId, 10);
+  assert.equal(month.items[2].facilityId, 20);
+  assert.equal(transport.gets.length, 2);
+  assert.equal(transport.posts.length, 0);
+});
+
+test("calendar entries keep holiday flags and unknown fields in raw", async () => {
+  const { client } = clientWith((request) => {
+    const query = queryOf(request);
+    assert.equal(query.openEnd, "0");
+    return jsonResponse({
+      data: [
+        calendarEntry(1, 10, "2026-05-01T00:00:00", {
+          istFeiertag: true,
+          istSchliesstag: false,
+          zusatzFeld: { nested: true },
+        }),
+        calendarEntry(2, 10, "2026-05-02T00:00:00", { istSchliesstag: true, istFeiertag: false }),
+      ],
+    });
+  });
+
+  const page = await client.getCalendarPage(2026, 5, { openEnd: false });
+  assert.equal(page.items[0].isHoliday, true);
+  assert.equal(page.items[0].isClosureDay, false);
+  assert.deepEqual(page.items[0].raw.zusatzFeld, { nested: true });
+  assert.equal(page.items[1].isClosureDay, true);
+  assert.equal(page.items[1].isHoliday, false);
+  assert.equal(page.page.total, null);
+  assert.equal(page.page.hasMore, false);
+  assert.equal(page.page.nextStart, null);
+});
+
+test("calendar collection deduplicates ids per facility but keeps different facilities apart", async () => {
+  const { client } = clientWith((request) => {
+    const query = queryOf(request);
+    if (query.start === "0") {
+      return jsonResponse({
+        data: [calendarEntry(1, 10, "2026-06-01T08:00:00"), calendarEntry(1, 20, "2026-06-01T09:00:00")],
+        total: 3,
+      });
+    }
+    return jsonResponse({
+      data: [calendarEntry(1, 10, "2026-06-01T08:00:00"), calendarEntry(2, 10, "2026-06-02T08:00:00")],
+      total: 3,
+    });
+  });
+
+  const month = await client.getCalendarMonth(2026, 6, { limit: 2 });
+  assert.equal(month.items.length, 3);
+  assert.deepEqual(
+    month.items.map((entry) => `${entry.facilityId}:${entry.id}`),
+    ["10:1", "20:1", "10:2"],
+  );
+});
+
+test("a page without total stops on the first short page and stays explicit about completeness", async () => {
+  const posts = [
+    { id: 1, titel: "A", text: "a" },
+    { id: 2, titel: "B", text: "b" },
+    { id: 3, titel: "C", text: "c" },
+  ];
+  const { client, transport } = clientWith((request) => {
+    const query = queryOf(request);
+    const start = Number(query.start);
+    const limit = Number(query.limit);
+    return jsonResponse({ data: posts.slice(start, start + limit) });
+  });
+
+  const board = await client.getBoardPosts({ limit: 2 });
+  assert.equal(board.items.length, 3);
+  assert.equal(board.total, null);
+  assert.equal(board.complete, true);
+  assert.equal(board.pages.length, 2);
+  assert.deepEqual(
+    transport.gets.map((request) => queryOf(request).start),
+    ["0", "2"],
+  );
+});
+
+test("maxPages bounds collection and reports truncation", async () => {
+  const { client, transport } = clientWith((request) => {
+    const query = queryOf(request);
+    const start = Number(query.start);
+    return jsonResponse({
+      data: [
+        { id: start + 1, titel: "A" },
+        { id: start + 2, titel: "B" },
+      ],
+      total: 100,
+    });
+  });
+
+  const board = await client.getBoardPosts({ limit: 2, maxPages: 3 });
+  assert.equal(board.pages.length, 3);
+  assert.equal(board.truncated, true);
+  assert.equal(board.complete, false);
+  assert.equal(board.items.length, 6);
+  assert.equal(transport.gets.length, 3);
+});
+
+test("an empty page is a valid, complete result", async () => {
+  const { client } = clientWith(() => jsonResponse({ data: [], total: 0 }));
+  const inbox = await client.getInboxMessages();
+  assert.deepEqual(inbox.items, []);
+  assert.equal(inbox.total, 0);
+  assert.equal(inbox.complete, true);
+  assert.equal(inbox.pages.length, 1);
+  assert.equal(inbox.pages[0].nextStart, null);
+});
+
+test("board posts and attachments keep ids and optional fields apart", async () => {
+  const { client, transport } = clientWith(() =>
+    jsonResponse({
+      data: [
+        {
+          id: 11,
+          einrichtungId: 10,
+          projektgruppeId: null,
+          datum: "2026-07-01T10:00:00",
+          titel: "Sommerfest",
+          text: "Bitte anmelden",
+          ende: "2026-07-10T10:00:00",
+          anhaenge: [
+            {
+              id: 101,
+              name: "Flyer",
+              endung: "pdf",
+              mimeType: "application/pdf",
+              istDateiVorhanden: true,
+              extra: "ignored but kept",
+            },
+            { id: 102, istDateiVorhanden: false },
+          ],
+          unbekannt: 42,
+        },
+      ],
+      total: 1,
+    }),
+  );
+
+  const page = await client.getBoardPage({ limit: 5 });
+  assert.equal(page.items.length, 1);
+  const post = page.items[0];
+  assert.equal(post.id, 11);
+  assert.equal(post.facilityId, 10);
+  assert.equal(post.projectGroupId, null);
+  assert.equal(post.title, "Sommerfest");
+  assert.equal(post.attachments.length, 2);
+  assert.equal(post.attachments[0].id, 101);
+  assert.equal(post.attachments[0].extension, "pdf");
+  assert.equal(post.attachments[0].isAvailable, true);
+  assert.equal(post.attachments[1].name, null);
+  assert.equal(post.attachments[1].isAvailable, false);
+  assert.equal(post.raw.unbekannt, 42);
+  assert.equal(queryOf(transport.gets[0]).limit, "5");
+});
+
+test("inbox messages expose the nested message and follow-up chain", async () => {
+  const { client } = clientWith(() =>
+    jsonResponse({
+      data: [
+        {
+          id: 1,
+          kindId: 5,
+          initialId: 1,
+          nextId: null,
+          abrufDatum: "2026-07-02T09:00:00",
+          istBeantwortet: false,
+          istGeloescht: false,
+          istVerweigert: false,
+          status: 0,
+          nachricht: {
+            id: 500,
+            einrichtungId: 10,
+            initialId: 500,
+            previousId: null,
+            datum: "2026-07-02T08:00:00",
+            titel: "Elternbrief",
+            text: "Inhalt",
+            istBestaetigungspflichtig: true,
+            typ: 3,
+            erlaubeAntwortEltern: true,
+            rueckmeldefrist: "2026-07-09T08:00:00",
+            anhaenge: [{ id: 900, name: "Brief", endung: "pdf", type: "application/pdf" }],
+          },
+          unterNachrichtToEmpfaengerList: [
+            {
+              id: 2,
+              kindId: 5,
+              nachricht: { id: 501, titel: "Antwort", text: "Folge" },
+            },
+          ],
+        },
+      ],
+      total: 1,
+    }),
+  );
+
+  const page = await client.getInboxPage();
+  const item = page.items[0];
+  assert.equal(item.id, 1);
+  assert.equal(item.message.id, 500);
+  assert.equal(item.message.title, "Elternbrief");
+  assert.equal(item.message.requiresConfirmation, true);
+  assert.equal(item.message.allowParentReply, true);
+  assert.equal(item.message.replyDeadline, "2026-07-09T08:00:00");
+  assert.equal(item.message.attachments[0].id, 900);
+  assert.equal(item.followUps.length, 1);
+  assert.equal(item.followUps[0].id, 2);
+  assert.equal(item.followUps[0].message.title, "Antwort");
+});
+
+test("facilities and two children with different mappings are returned separately", async () => {
+  const { client, transport } = clientWith(() =>
+    jsonResponse({
+      kinder: [
+        {
+          id: 1,
+          vorname: "Anna",
+          istVppAktiv: true,
+          einrichtungId: 10,
+          elternkonto: {
+            id: 100,
+            einrichtung: {
+              id: 10,
+              idExtern: 1000,
+              istKalenderAktiv: true,
+              istPosteingangAktiv: true,
+              currentStammdaten: { name: "Kita Nord" },
+            },
+          },
+          kindToGruppes: [{ gruppe: { id: 1, name: "  Krippe  " } }],
+          kindToProjektgruppen: [{ projektgruppe: { id: 2, name: "Musik" } }],
+          unbekannt: "bleibt",
+        },
+        {
+          id: 2,
+          vorname: "Ben",
+          elternkonto: {
+            id: 200,
+            einrichtung: {
+              id: 20,
+              istVppAktiv: false,
+              currentStammdaten: { name: "Kita Süd" },
+            },
+          },
+          kindToGruppes: [{ gruppe: { id: 3, name: "Elementar" } }],
+        },
+        {
+          id: 3,
+          elternkonto: { id: 100, einrichtung: { id: 10, currentStammdaten: { name: "Kita Nord" } } },
+        },
+      ],
+      gruppen: [{ id: 1, name: "Krippe" }],
+      projektgruppen: [{ id: 2, name: "Musik" }],
+      verpflegungskonten: [{ id: 9 }],
+    }),
+  );
+
+  const data = await client.getFacilitiesAndChildren();
+  assert.equal(data.children.length, 3);
+  assert.equal(data.facilities.length, 2);
+  assert.equal(data.parentAccounts.length, 2);
+  assert.equal(data.groups.length, 1);
+  assert.equal(data.projectGroups.length, 1);
+  assert.equal(data.source.endpoint, "/benutzer/get_einrichtungen_kinder");
+  assert.deepEqual(
+    data.children.map((child) => [child.id, child.facilityId, child.parentAccountId]),
+    [
+      [1, 10, 100],
+      [2, 20, 200],
+      [3, 10, 100],
+    ],
+  );
+  assert.equal(data.children[0].firstName, "Anna");
+  assert.equal(data.children[0].vppActive, true);
+  assert.equal(data.children[0].facility.name, "Kita Nord");
+  assert.deepEqual(data.children[0].groupNames, ["Krippe"]);
+  assert.deepEqual(data.children[0].projectGroupNames, ["Musik"]);
+  assert.equal(data.children[0].raw.unbekannt, "bleibt");
+  assert.equal(data.children[1].vppActive, null, "missing optional boolean stays unknown");
+  assert.equal(data.children[2].firstName, null);
+  assert.equal(transport.gets.length, 1);
+});
+
+test("inbox messages follow a second page and report the total", async () => {
+  const { client, transport } = clientWith((request) => {
+    const query = queryOf(request);
+    if (query.start === "0") {
+      assert.equal(query.limit, "2");
+      return jsonResponse({
+        data: [
+          { id: 1, nachricht: { id: 101, titel: "Erste", text: "A" } },
+          { id: 2, nachricht: { id: 102, titel: "Zweite", text: "B" } },
+        ],
+        total: 3,
+      });
+    }
+    assert.equal(query.start, "2");
+    assert.equal(query.page, "2");
+    return jsonResponse({
+      data: [{ id: 3, nachricht: { id: 103, titel: "Dritte", text: "C" } }],
+      total: 3,
+    });
+  });
+
+  const inbox = await client.getInboxMessages({ limit: 2 });
+  assert.equal(inbox.items.length, 3);
+  assert.equal(inbox.pages.length, 2);
+  assert.equal(inbox.total, 3);
+  assert.equal(inbox.complete, true);
+  assert.deepEqual(
+    inbox.items.map((item) => item.id),
+    [1, 2, 3],
+  );
+  assert.equal(transport.gets.length, 2);
+});
+
+test("adjacent months are requested separately and keep their own dates", async () => {
+  const calls = [];
+  const { client, transport } = clientWith((request) => {
+    const query = queryOf(request);
+    calls.push(`${query.year}-${query.month}`);
+    const month = Number(query.month);
+    const year = Number(query.year);
+    return jsonResponse({
+      data: [
+        {
+          id: year * 100 + month,
+          einrichtungId: 10,
+          startdatum: `${year}-${String(month).padStart(2, "0")}-01T08:00:00`,
+        },
+      ],
+      total: 1,
+    });
+  });
+
+  const december = await client.getCalendarMonth(2026, 12);
+  const january = await client.getCalendarMonth(2027, 1);
+  assert.deepEqual(calls, ["2026-12", "2027-1"]);
+  assert.equal(december.items[0].startsAt, "2026-12-01T08:00:00");
+  assert.equal(january.items[0].startsAt, "2027-01-01T08:00:00");
+  assert.equal(december.month, 12);
+  assert.equal(january.month, 1);
+  assert.equal(transport.gets.length, 2);
+});
+
+test("the account id is read from the documented data object", async () => {
+  const { client } = clientWith(routes({ "/benutzer/get_own": accountHandler() }));
+  const account = await client.getAccountId();
+  assert.equal(account.id, 7);
+  assert.equal(account.source.endpoint, "/benutzer/get_own");
+  assert.equal(account.raw.vorname, "Synthetic");
+});
+
+test("unknown fields do not invalidate valid responses", async () => {
+  const { client } = clientWith(() =>
+    jsonResponse({
+      data: [
+        {
+          id: 1,
+          brandNeuesFeld: { deep: [1, 2, 3] },
+          name: "Termin",
+          einrichtungId: 10,
+          startdatum: "2026-08-01T08:00:00",
+        },
+      ],
+      total: 1,
+      neuerZaehler: 99,
+    }),
+  );
+  const page = await client.getCalendarPage(2026, 8);
+  assert.equal(page.items[0].id, 1);
+  assert.deepEqual(page.items[0].raw.brandNeuesFeld, { deep: [1, 2, 3] });
+});
+
+test("missing required data and unexpected JSON produce typed errors", async () => {
+  const cases = [
+    {
+      body: "this is not json",
+      check: (error) => error instanceof UnexpectedResponseError && /JSON object/.test(error.message),
+    },
+    {
+      body: [],
+      check: (error) => error instanceof UnexpectedResponseError && /JSON object/.test(error.message),
+    },
+    {
+      body: { data: {} },
+      check: (error) => error instanceof UnexpectedResponseError && /data must be an array/.test(error.message),
+    },
+    {
+      body: { data: [{ name: "no id" }] },
+      check: (error) => error instanceof UnexpectedResponseError && /data\[0\]\.id/.test(error.message),
+    },
+    {
+      body: { success: false, message: "not allowed" },
+      check: (error) => error instanceof UpstreamRejectedError && /not allowed/.test(error.message),
+    },
+  ];
+
+  for (const testCase of cases) {
+    const { client } = clientWith(() => jsonResponse(testCase.body));
+    await assert.rejects(client.getCalendarPage(2026, 8), testCase.check);
+  }
+});
+
+test("the request log contains only documented GETs and auth POSTs", async () => {
+  const store = new MemorySessionStore(
+    makeSession({
+      tokens: {
+        accessToken: "expired-access",
+        accessTokenExpiresAt: NOW - 1_000,
+        refreshTokenExpiresAt: FAR_FUTURE,
+      },
+    }),
+  );
+  const transport = new FakeTransport((request) => {
+    const path = new URL(request.url).pathname;
+    if (path === "/app/refresh_token") {
+      return jsonResponse({
+        success: true,
+        token: jwt(FAR_FUTURE),
+        refresh_token: "new-refresh",
+        refresh_token_expiration: Math.floor(FAR_FUTURE / 1000),
+      });
+    }
+    switch (path) {
+      case "/termin/getTermine":
+        return jsonResponse({ data: [], total: 0 });
+      case "/orga_nachrichten/index":
+        return jsonResponse({ data: [], total: 0 });
+      case "/nachrichten/getNachrichten":
+        return jsonResponse({ data: [], total: 0 });
+      case "/benutzer/get_einrichtungen_kinder":
+        return jsonResponse({ kinder: [], gruppen: [], projektgruppen: [] });
+      case "/benutzer/get_own":
+        return jsonResponse({ success: true, data: { id: 7 } });
+      default:
+        return jsonResponse({ success: false }, 404);
+    }
+  });
+  const client = new KitaPlusClient({ sessionStore: store, transport, now: () => NOW });
+
+  await client.getCalendarMonth(2026, 9);
+  await client.getBoardPosts();
+  await client.getInboxMessages();
+  await client.getFacilitiesAndChildren();
+  await client.getAccountId();
+
+  const allowedPosts = new Set(["/app/login_check", "/app/refresh_token"]);
+  for (const request of transport.requests) {
+    if (request.method === "POST") {
+      assert.ok(allowedPosts.has(new URL(request.url).pathname), `unexpected POST ${request.url}`);
+    } else {
+      assert.equal(request.method, "GET");
+    }
+  }
+  assert.equal(transport.posts.length, 1, "only the refresh POST is expected here");
+});
+
+test("a session rejected after one rotation requires a new login", async () => {
+  const store = new MemorySessionStore(makeSession());
+  const transport = new FakeTransport((request) => {
+    if (new URL(request.url).pathname === "/app/refresh_token") {
+      return jsonResponse({ success: true, token: "rotated-access", refresh_token: "rotated-refresh" });
+    }
+    return jsonResponse({ success: false }, 401);
+  });
+  const client = new KitaPlusClient({ sessionStore: store, transport, now: () => NOW });
+
+  await assert.rejects(
+    client.getAccountId(),
+    (error) => error instanceof ReauthRequiredError && error.reason === "access-denied",
+  );
+  assert.equal(transport.posts.length, 1, "the access token is refreshed exactly once");
+  assert.equal(transport.gets.length, 2);
+});

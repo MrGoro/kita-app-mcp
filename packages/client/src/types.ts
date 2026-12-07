@@ -1,0 +1,308 @@
+/** Public wire-level types of the read-only KitaPlus client. */
+
+import type { HttpTransport } from "./transport.js";
+
+export const KITAPLUS_API_ORIGIN = "https://eappbroker.kitaplus.de";
+export const KITAPLUS_CLIENT_VERSION = "0.1.0";
+
+export type TwoFactorMethod = "totp" | "email-code" | "unknown";
+
+export interface ClientInfo {
+  userAgent: string;
+  geraetTyp: string;
+  geraet: string;
+  browser: string;
+  browserVersion: string;
+  os: string;
+  osVersion: string;
+  cpu: string;
+  browserFingerprint: string;
+  features: string;
+  appVersion?: string;
+  bildschirmBreite?: number;
+  bildschirmHoehe?: number;
+}
+
+export interface LoginCredentials {
+  username: string;
+  password: string;
+  /** Optional TOTP or e-mail code. It is never persisted. */
+  authCode?: string | null;
+  rememberMe?: boolean;
+  locale?: string;
+}
+
+export interface TwoFactorChallenge {
+  method: TwoFactorMethod;
+  /** Delivery time supplied by KitaPlus for an e-mail code, when present. */
+  deliveryTime?: string;
+}
+
+export interface SessionInfo {
+  state: "missing" | "active" | "needs-refresh" | "expired" | "refresh-rejected" | "uncertain";
+  accessTokenExpiresAt: number | null;
+  refreshTokenExpiresAt: number | null;
+  rememberMe: boolean;
+  canRefresh: boolean;
+}
+
+export interface AuthenticatedLogin {
+  status: "authenticated";
+  session: SessionInfo;
+}
+
+export interface TwoFactorLogin {
+  status: "two-factor-required";
+  challenge: TwoFactorChallenge;
+}
+
+export type LoginResult = AuthenticatedLogin | TwoFactorLogin;
+
+export interface PersistedSessionTokens {
+  accessToken: string;
+  refreshToken: string;
+  accessTokenExpiresAt: number | null;
+  refreshTokenExpiresAt: number | null;
+  rememberMe: boolean;
+}
+
+export type RefreshState =
+  | { kind: "idle" }
+  | { kind: "in-progress"; startedAt: number }
+  | {
+      kind: "uncertain";
+      at: number;
+      reason: "transport" | "unexpected-response" | "server-error" | "interrupted";
+    }
+  | { kind: "rejected"; at: number; reason: "refresh-rejected" | "refresh-expired" };
+
+/** The complete persisted session. Access and refresh tokens are secrets. */
+export interface PersistedSession {
+  version: 1;
+  tokens: PersistedSessionTokens;
+  refreshState: RefreshState;
+  updatedAt: number;
+}
+
+/**
+ * Injectable persistence contract. `read`, `write` and `clear` are only called inside
+ * `withExclusive`, which must serialize read-refresh-write cycles across processes.
+ */
+export interface SessionStore {
+  read(): Promise<PersistedSession | null>;
+  write(session: PersistedSession): Promise<void>;
+  clear(): Promise<void>;
+  withExclusive<T>(operation: () => Promise<T>): Promise<T>;
+}
+
+export interface PageOptions {
+  page?: number;
+  start?: number;
+  limit?: number;
+}
+
+export interface CalendarOptions extends PageOptions {
+  /** KitaPlus' `openEnd` flag. Defaults to true, as in the Home Assistant client. */
+  openEnd?: boolean;
+}
+
+export interface CollectOptions extends CalendarOptions {
+  /** Safety bound for automatic page collection. Defaults to 100. */
+  maxPages?: number;
+}
+
+export interface SourceInfo {
+  endpoint: string;
+  method: "GET";
+  query: Record<string, string | number | boolean>;
+}
+
+export interface PageInfo {
+  page: number;
+  start: number;
+  limit: number;
+  total: number | null;
+  /** true = more entries are proven, false = end reached, null = upstream did not say. */
+  hasMore: boolean | null;
+  /** Cursor for the next request when `hasMore` is true or unknown. */
+  nextStart: number | null;
+}
+
+export interface PageResult<T> {
+  items: T[];
+  page: PageInfo;
+  source: SourceInfo;
+}
+
+export interface CollectionResult<T> {
+  items: T[];
+  pages: PageInfo[];
+  total: number | null;
+  /** true = end proven, false = stopped by `maxPages`, null = no page was read. */
+  complete: boolean | null;
+  truncated: boolean;
+  source: SourceInfo | null;
+}
+
+export interface CalendarMonthResult extends CollectionResult<CalendarEntry> {
+  year: number;
+  month: number;
+}
+
+export interface AttachmentRef {
+  id: number;
+  name: string | null;
+  extension: string | null;
+  mimeType: string | null;
+  isAvailable: boolean | null;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface CalendarEntry {
+  id: number;
+  facilityId: number | null;
+  name: string | null;
+  /** Raw KitaPlus local timestamp, for example `2026-06-14T14:00:00`. No timezone conversion. */
+  startsAt: string | null;
+  endsAt: string | null;
+  isClosureDay: boolean | null;
+  isHoliday: boolean | null;
+  description: string | null;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface BoardPost {
+  id: number;
+  facilityId: number | null;
+  projectGroupId: number | null;
+  date: string | null;
+  title: string | null;
+  text: string | null;
+  endsAt: string | null;
+  attachments: AttachmentRef[];
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface InboxMessage {
+  id: number;
+  facilityId: number | null;
+  initialId: number | null;
+  previousId: number | null;
+  date: string | null;
+  title: string | null;
+  text: string | null;
+  requiresConfirmation: boolean | null;
+  type: number | null;
+  allowParentReply: boolean | null;
+  replyDeadline: string | null;
+  attachments: AttachmentRef[];
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface InboxItem {
+  id: number;
+  kindId: number | null;
+  initialId: number | null;
+  nextId: number | null;
+  readAt: string | null;
+  answered: boolean | null;
+  deleted: boolean | null;
+  refused: boolean | null;
+  status: number | null;
+  message: InboxMessage | null;
+  followUps: InboxItem[];
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface FacilitySummary {
+  id: number;
+  externalId: number | null;
+  name: string | null;
+  postInboxActive: boolean | null;
+  calendarActive: boolean | null;
+  vppActive: boolean | null;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface ParentAccountSummary {
+  id: number | null;
+  facilityId: number | null;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface ChildSummary {
+  id: number;
+  facilityId: number | null;
+  parentAccountId: number | null;
+  firstName: string | null;
+  vppActive: boolean | null;
+  groupNames: string[];
+  projectGroupNames: string[];
+  facility: FacilitySummary | null;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface NamedGroup {
+  id: number;
+  name: string | null;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export interface FacilitiesAndChildren {
+  children: ChildSummary[];
+  facilities: FacilitySummary[];
+  parentAccounts: ParentAccountSummary[];
+  groups: NamedGroup[];
+  projectGroups: NamedGroup[];
+  source: SourceInfo;
+}
+
+export interface AccountIdentity {
+  id: number;
+  source: SourceInfo;
+  raw: Readonly<Record<string, unknown>>;
+}
+
+export type AttachmentSource = "board" | "inbox";
+
+export interface DownloadAttachmentOptions {
+  /** Requested upper bound. The client never allows more than its configured maximum. */
+  maxBytes?: number;
+}
+
+export interface DownloadedAttachment {
+  source: AttachmentSource;
+  attachmentId: number;
+  filename: string;
+  mimeType: string;
+  size: number;
+  sha256: string;
+  bytes: Uint8Array;
+  sourceInfo: SourceInfo;
+}
+
+export interface RetryOptions {
+  /** Retries after the first attempt. Defaults to 2. */
+  maxRetries?: number;
+  /** Base delay in milliseconds. Defaults to 250. */
+  baseDelayMs?: number;
+  /** Upper bound for a single wait. Defaults to 2000. */
+  maxDelayMs?: number;
+}
+
+export interface KitaPlusClientOptions {
+  /** Only the official HTTPS origin or a loopback HTTP origin (synthetic tests) is accepted. */
+  baseUrl?: string;
+  transport?: HttpTransport;
+  sessionStore?: SessionStore;
+  clientInfo?: Partial<ClientInfo>;
+  locale?: string;
+  appHash?: string;
+  requestTimeoutMs?: number;
+  maxJsonResponseBytes?: number;
+  maxAttachmentBytes?: number;
+  refreshMarginMs?: number;
+  retries?: RetryOptions;
+  now?: () => number;
+  sleep?: (milliseconds: number) => Promise<void>;
+}
