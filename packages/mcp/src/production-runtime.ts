@@ -26,6 +26,7 @@ import {
 } from "@modelcontextprotocol/node";
 import { FileSessionStore, KitaPlusClient } from "kitaplus-client";
 import { CalendarService } from "./calendar-service.js";
+import { MealService } from "./meal-service.js";
 import { MessageService } from "./message-service.js";
 import { CliError } from "./errors.js";
 import { createProductionServer, MAX_ORIGINAL_BYTES } from "./production-server.js";
@@ -47,6 +48,7 @@ export interface ProductionServices {
   client: KitaPlusClient;
   calendar: CalendarService;
   messages: MessageService;
+  meals: MealService;
 }
 
 export interface ProductionServicesOptions {
@@ -84,6 +86,10 @@ export async function createProductionServices(
     client,
     calendar: new CalendarService(client, options.now ? { now: options.now } : {}),
     messages: new MessageService(client, {
+      ...(options.now ? { now: options.now } : {}),
+      installationKey,
+    }),
+    meals: new MealService(client, {
       ...(options.now ? { now: options.now } : {}),
       installationKey,
     }),
@@ -148,7 +154,11 @@ export async function serveProduction(
       return;
     }
 
-    const mcp = createProductionServer(version, { calendar: services.calendar, messages: services.messages });
+    const mcp = createProductionServer(version, {
+      calendar: services.calendar,
+      messages: services.messages,
+      meals: services.meals,
+    });
     const transport = new NodeStreamableHTTPServerTransport({
       enableJsonResponse: true,
       maxRequestBodySize: MAX_MCP_REQUEST_BYTES,

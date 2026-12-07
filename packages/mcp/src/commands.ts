@@ -217,6 +217,10 @@ export async function runServeHttp(context: CommandContext, version: string): Pr
 /** `kitaplus-mcp serve stdio` — the same tool catalog over stdio. */
 export async function runServeStdio(context: CommandContext, version: string): Promise<void> {
   const services = await createProductionServices(context);
-  const server = createProductionServer(version, { calendar: services.calendar, messages: services.messages });
+  const server = createProductionServer(version, {
+    calendar: services.calendar,
+    messages: services.messages,
+    meals: services.meals,
+  });
   await server.connect(new StdioServerTransport());
 }

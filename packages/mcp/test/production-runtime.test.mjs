@@ -222,8 +222,10 @@ test("the production endpoint requires the bearer token even on loopback", async
   assert.deepEqual(names.sort(), [
     "kita_find_messages",
     "kita_get_attachment",
+    "kita_get_meal_balance",
     "kita_get_message",
     "kita_list_events",
+    "kita_list_meal_bookings",
   ]);
 
   // Non-POST methods are refused after authentication.

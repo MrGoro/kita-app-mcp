@@ -4,6 +4,7 @@ import { test } from "node:test";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { createProductionServer, mapToolError, MAX_ORIGINAL_BYTES } from "../dist/production-server.js";
 import { CalendarService } from "../dist/calendar-service.js";
+import { MealService } from "../dist/meal-service.js";
 import { MessageService } from "../dist/message-service.js";
 import {
   KitaPlusClient,
@@ -109,6 +110,12 @@ function upstreamHandler(state) {
       const spec = state.calendar[key] ?? { entries: [], total: 0 };
       return jsonResponse({ data: spec.entries, total: spec.total ?? null });
     }
+    if (url.pathname === "/vpp/bestelldaten") {
+      return jsonResponse({ success: true, data: state.mealData ?? [] });
+    }
+    if (url.pathname === "/vpp/verpflegungskonten") {
+      return jsonResponse({ success: true, data: state.mealAccounts ?? [] });
+    }
     const channel =
       url.pathname === "/orga_nachrichten/index" ? "board"
         : url.pathname === "/nachrichten/getNachrichten" ? "inbox"
@@ -140,6 +147,8 @@ function harness(spec = {}) {
     inbox: spec.inbox ?? { data: [], total: 0 },
     files: spec.files ?? {},
     downloads: [],
+    mealData: spec.mealData ?? null,
+    mealAccounts: spec.mealAccounts ?? null,
     failWith: spec.failWith ?? null,
     failStatus: spec.failStatus ?? null,
   };
@@ -153,6 +162,7 @@ function harness(spec = {}) {
   const services = {
     calendar: new CalendarService(client, { now: () => NOW }),
     messages: new MessageService(client, { now: () => NOW, installationKey: KEY }),
+    meals: new MealService(client, { now: () => NOW, installationKey: KEY }),
   };
   return { state, transport, services };
 }
@@ -219,14 +229,21 @@ const DOCX_BYTES = Buffer.from("PK\u0003\u0004 synthetic Word original B bytes")
 // Discovery
 // ---------------------------------------------------------------------------
 
-test("the production catalog exposes exactly the four read tools with safe metadata", async (t) => {
+test("the production catalog exposes exactly the six read tools with safe metadata", async (t) => {
   const { services } = harness();
   const client = await connectedClient(t, services);
 
   const { tools } = await client.listTools();
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    ["kita_list_events", "kita_find_messages", "kita_get_message", "kita_get_attachment"],
+    [
+      "kita_list_events",
+      "kita_find_messages",
+      "kita_get_message",
+      "kita_get_attachment",
+      "kita_list_meal_bookings",
+      "kita_get_meal_balance",
+    ],
   );
   assert.ok(!tools.some((tool) => tool.name === "kita_test_get_original"), "the fixture tool stays out of the catalog");
 
@@ -249,6 +266,9 @@ test("the production catalog exposes exactly the four read tools with safe metad
   assert.match(byName.kita_get_attachment, /Nachrichtendetail/);
   assert.match(byName.kita_find_messages, /kita_get_message/);
   assert.match(byName.kita_get_message, /kita_find_messages/);
+  // The meal tools point at each other for the other question kind.
+  assert.match(byName.kita_list_meal_bookings, /kita_get_meal_balance/);
+  assert.match(byName.kita_get_meal_balance, /kita_list_meal_bookings/);
 });
 
 // ---------------------------------------------------------------------------

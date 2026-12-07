@@ -1,8 +1,9 @@
 /**
- * Production MCP server factory: registers the four read tools of
+ * Production MCP server factory: registers the six read tools of
  * docs/tool-schnittstelle.md (`kita_list_events`, `kita_find_messages`,
- * `kita_get_message`, `kita_get_attachment`) on top of the existing
- * CalendarService and MessageService, which stay the single source of business
+ * `kita_get_message`, `kita_get_attachment`, `kita_list_meal_bookings`,
+ * `kita_get_meal_balance`) on top of the existing CalendarService,
+ * MessageService and MealService, which stay the single source of business
  * logic. The factory is injectable and transport-agnostic: the production
  * runtime (`production-runtime.ts`) wires it into the Streamable HTTP and
  * stdio surfaces, and the CLI read commands reuse the same services and the
@@ -33,6 +34,8 @@ import {
   MessageTokenError,
 } from "./message-tokens.js";
 import type { CalendarService, ListCalendarEventsResult } from "./calendar-service.js";
+import { MealServiceError } from "./meal-service.js";
+import type { GetMealBalanceResult, ListMealBookingsResult, MealService } from "./meal-service.js";
 import type {
   MessageService,
   FindMessagesResult,
@@ -79,6 +82,8 @@ export interface ProductionServerServices {
   calendar: CalendarService;
   /** Message search, detail and original download behind the other three tools. */
   messages: MessageService;
+  /** Meal booking and balance reads behind the two meal tools. */
+  meals: MealService;
 }
 
 const dateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Expected YYYY-MM-DD.");
@@ -116,6 +121,20 @@ const getAttachmentInput = z
   .object({
     message_ref: z.string().min(1),
     attachment_ref: z.string().min(1),
+  })
+  .strict();
+
+const listMealBookingsInput = z
+  .object({
+    from: dateString,
+    to: dateString,
+    child_ref: z.string().min(1).nullish(),
+  })
+  .strict();
+
+const getMealBalanceInput = z
+  .object({
+    meal_account_ref: z.string().min(1).nullish(),
   })
   .strict();
 
@@ -292,6 +311,67 @@ const getAttachmentOutput = z.object({
   fetchedAt: z.string(),
 });
 
+const mealDayStatusSchema = z.enum(["active", "cancelled", "no_booking", "no_offer", "unverified"]);
+
+const mealBookingLabelSchema = z.object({
+  mealType: z.string().nullable(),
+  variant: z.string().nullable(),
+  // Exact decimal price as KitaPlus sent it; no currency is inferred.
+  price: z.string().nullable(),
+});
+
+const mealChildChoiceSchema = z.object({
+  child_ref: z.string(),
+  label: z.string().nullable(),
+  facilityName: z.string().nullable(),
+});
+
+const listMealBookingsOutput = z.object({
+  child: z.object({ label: z.string().nullable(), facilityName: z.string().nullable() }).nullable(),
+  children: z.array(mealChildChoiceSchema),
+  from: dateString,
+  to: dateString,
+  // One report per window day; null while a child selection is required.
+  days: z
+    .array(
+      z.object({
+        date: dateString,
+        status: mealDayStatusSchema,
+        bookings: z.array(mealBookingLabelSchema),
+        incomplete: z.boolean(),
+      }),
+    )
+    .nullable(),
+  coverage: z.object({
+    requested: z.object({ from: dateString, to: dateString, maxDays: z.number().int() }),
+    daysRequested: z.number().int().nonnegative(),
+    daysReported: z.number().int().nonnegative(),
+    status: z.enum(["complete", "partial"]),
+  }),
+  as_of: z.string(),
+  warnings: z.array(warningSchema),
+  next_cursor: z.null(),
+});
+
+const getMealBalanceOutput = z.object({
+  accounts: z.array(
+    z.object({
+      meal_account_ref: z.string(),
+      // Name only when the response actually carries one.
+      name: z.string().nullable(),
+      // Exact decimal balance as sent; "0.00" is a success, null stays unknown.
+      balance: z.string().nullable(),
+      // Currency only when the response actually claims one.
+      currency: z.string().nullable(),
+      facilityName: z.string().nullable(),
+      childNames: z.array(z.string()),
+    }),
+  ),
+  as_of: z.string(),
+  warnings: z.array(warningSchema),
+  next_cursor: z.null(),
+});
+
 // ---------------------------------------------------------------------------
 // Projections: drop raw DTO fields and record ids, keep source, time,
 // coverage, cursor and warnings.
@@ -423,6 +503,33 @@ export function projectAttachmentMetadata(result: GetAttachmentResult) {
   };
 }
 
+/**
+ * Meal results carry no raw ids by construction; the projection lists the
+ * published fields explicitly so nothing new can leak by accident.
+ */
+export function projectMealBookings(result: ListMealBookingsResult) {
+  return {
+    child: result.child,
+    children: result.children,
+    from: result.from,
+    to: result.to,
+    days: result.days,
+    coverage: result.coverage,
+    as_of: result.as_of,
+    warnings: result.warnings,
+    next_cursor: result.next_cursor,
+  };
+}
+
+export function projectMealBalance(result: GetMealBalanceResult) {
+  return {
+    accounts: result.accounts,
+    as_of: result.as_of,
+    warnings: result.warnings,
+    next_cursor: result.next_cursor,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Error mapping: stable codes, safe messages, actionable next steps
 // ---------------------------------------------------------------------------
@@ -450,6 +557,18 @@ export function mapToolError(error: unknown): ToolFailure {
   }
   if (error instanceof MessageSnapshotChangedError) {
     return toolFailure("not_found", error.message, error.nextAction);
+  }
+  if (error instanceof MealServiceError) {
+    // Meal reference and profile failures are public-safe by construction.
+    switch (error.reason) {
+      case "malformed":
+        return toolFailure("invalid_input", error.message, error.nextAction);
+      case "not-visible":
+      case "profile-changed":
+        return toolFailure("not_found", error.message, error.nextAction);
+      case "module-unavailable":
+        return toolFailure("module_unavailable", error.message, error.nextAction);
+    }
   }
   if (error instanceof KitaPlusError) {
     switch (error.code) {
@@ -696,6 +815,51 @@ export function createProductionServer(version: string, services: ProductionServ
       }
       return response;
     },
+  );
+
+  server.registerTool(
+    "kita_list_meal_bookings",
+    {
+      title: "Verpflegung und Bestellstatus abfragen",
+      description:
+        "Listet den Verpflegungs- und Bestellstatus je Tag für genau ein Kind, für höchstens " +
+        "31 einschließbare Tage. Ohne child_ref werden bei mehreren Kindern die Auswahl mit " +
+        "Bezeichnung, Einrichtung und unsichtbarer Referenz child_ref gelistet; mit child_ref " +
+        "wird genau dieses Kind geprüft. Ein fehlender Tag, eine doppelte Meldung oder ein " +
+        "unbekannter Buchungsstand ist nie der Beweis, dass nichts gebucht ist; sichtbare " +
+        "aktive Buchungen bleiben mit Bezeichnung und Preis erhalten. Rufe dieses Werkzeug bei " +
+        "Fragen nach Mahlzeiten, Buchungen und Storno status auf. Für Guthaben nutze " +
+        "kita_get_meal_balance.",
+      inputSchema: listMealBookingsInput,
+      outputSchema: listMealBookingsOutput,
+      annotations: READ_ANNOTATIONS,
+    },
+    ({ from, to, child_ref }) =>
+      respond(
+        () => services.meals.listMealBookings({ from, to, childRef: child_ref ?? null }),
+        projectMealBookings,
+      ),
+  );
+
+  server.registerTool(
+    "kita_get_meal_balance",
+    {
+      title: "Verpflegungsguthaben abfragen",
+      description:
+        "Gibt das Verpflegungsguthaben der mit dem Elternprofil verknüpften Verpflegungskonten " +
+        "als Dezimalbetrag zurück; 0.00 ist ein gültiges Ergebnis. Bankdaten werden nie " +
+        "angedeut, die Währung nur genannt, wenn die Quelle sie tatsächlich angibt. Ohne " +
+        "meal_account_ref werden bei mehreren Konten die Auswahl mit Bezeichnung, Einrichtung " +
+        "und unsichtbarer Referenz meal_account_ref gelistet; mit meal_account_ref wird genau " +
+        "dieses Konto geprüft und nie stillschweigend ein anderes gewählt. Rufe dieses Werkzeug " +
+        "bei Fragen nach Guthaben und Kontoständen auf. Für Buchungen nutze " +
+        "kita_list_meal_bookings.",
+      inputSchema: getMealBalanceInput,
+      outputSchema: getMealBalanceOutput,
+      annotations: READ_ANNOTATIONS,
+    },
+    ({ meal_account_ref }) =>
+      respond(() => services.meals.getMealBalance({ mealAccountRef: meal_account_ref ?? null }), projectMealBalance),
   );
 
   return server;
