@@ -24,6 +24,8 @@ const TAG_BYTES = 16;
 const KEY_BYTES = 32;
 const MIN_KEY_BYTES = 32;
 const HKDF_SALT = "kitaplus-message-service/v1";
+/** Small bound on the serialized token input; issued tokens stay far below it. */
+const MAX_TOKEN_LENGTH = 2048;
 
 export type MessageTokenKind = "cursor" | "message" | "attachment";
 export type MessageTokenChannel = "board" | "inbox";
@@ -99,8 +101,12 @@ interface ReferencePayloadBase {
   v: typeof MESSAGE_TOKEN_VERSION;
   acct: number;
   source: MessageTokenChannel;
-  /** Board identity. Present instead of `inbox`, never together with it. */
-  board?: { postId: number };
+  /**
+   * Board identity, including the nullable facility: the same post id can appear
+   * in more than one facility, so the facility is part of the row identity.
+   * Present instead of `inbox`, never together with it.
+   */
+  board?: { postId: number; facilityId: number | null };
   /** Inbox identity: recipient entry and nested message. */
   inbox?: { recipientId: number; messageId: number };
   exp: number;
@@ -108,10 +114,6 @@ interface ReferencePayloadBase {
 
 export interface MessageRefPayload extends ReferencePayloadBase {
   kind: "message";
-  /** Effective window of the search that issued the reference; a re-find hint. */
-  window: { from: string | null; to: string | null };
-  /** Position of the hit in the verified result set at issuance time; a hint only. */
-  hint: number;
 }
 
 export interface AttachmentRefPayload extends ReferencePayloadBase {
@@ -189,6 +191,9 @@ export class MessageTokenCodec {
   #decrypt(token: unknown, expectedKind: MessageTokenKind, nowMs: number): unknown {
     if (typeof token !== "string") {
       throw tokenError(expectedKind, "malformed", `${describeKind(expectedKind)} must be a string token.`);
+    }
+    if (token.length > MAX_TOKEN_LENGTH) {
+      throw tokenError(expectedKind, "malformed", `The ${describeKind(expectedKind)} exceeds the maximum token length.`);
     }
     const match = /^v1\.([A-Za-z0-9_-]+)$/.exec(token);
     if (!match) {
@@ -292,18 +297,6 @@ function assertPayload(value: unknown, expectedKind: MessageTokenKind): Record<s
     }
     assertIdentity(payload, expectedKind);
   }
-  if (expectedKind === "message") {
-    const window = payload.window;
-    if (typeof window !== "object" || window === null || Array.isArray(window)) {
-      throw tokenError(expectedKind, "malformed", "The reference window is invalid.");
-    }
-    const win = window as Record<string, unknown>;
-    assertNullableDate(win.from, "from", expectedKind);
-    assertNullableDate(win.to, "to", expectedKind);
-    if (!isIntegerAtLeast(payload.hint, 0)) {
-      throw tokenError(expectedKind, "malformed", "The reference hint is invalid.");
-    }
-  }
   if (expectedKind === "attachment" && !isPositiveInteger(payload.attachmentId)) {
     throw tokenError(expectedKind, "malformed", "The attachment identity is invalid.");
   }
@@ -322,6 +315,9 @@ function assertIdentity(payload: Record<string, unknown>, expectedKind: MessageT
     const b = board as Record<string, unknown>;
     if (!isPositiveInteger(b.postId)) {
       throw tokenError(expectedKind, "malformed", "The board identity is invalid.");
+    }
+    if (!("facilityId" in b) || (b.facilityId !== null && !isIntegerAtLeast(b.facilityId, 0))) {
+      throw tokenError(expectedKind, "malformed", "The board facility binding is invalid.");
     }
   }
   if (hasInbox) {

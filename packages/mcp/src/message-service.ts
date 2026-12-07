@@ -28,17 +28,16 @@
  *   boolean from `raw` only, because the client does not project it yet.
  * - Follow-up entries (`unterNachrichtToEmpfaengerList`) are never searched as
  *   standalone hits; the scope stays top-level and is reported in the coverage.
- * - A channel is called `module-unavailable` only with actual evidence: the first
- *   page of that channel was explicitly rejected upstream (HTTP 4xx or success:false,
- *   surfaced by the client as `UpstreamRejectedError`). Transport failures are not
- *   evidence of an absent module.
+ * - A channel that rejects its first page is reported `failed` with a
+ *   `fetch-failed:<code>` reason. The client carries no specific marker that
+ *   separates a disabled module from a generic rejection, so the service never
+ *   claims module-unavailable; transport failures stay failed too.
  */
 
 import {
   AttachmentUnavailableError,
   InvalidInputError,
   KitaPlusConfigError,
-  UpstreamRejectedError,
 } from "kitaplus-client";
 import type {
   AttachmentRef,
@@ -171,10 +170,8 @@ export interface MessageSourceCoverage {
   rowsRead: number;
   /** Last consistent `total`, or `null` when the upstream never said. */
   total: number | null;
-  /** `empty-page`, `consistent-total`, `repeated-page`, `inconsistent-total`, `page-limit`, `module-unavailable` or `fetch-failed:<code>`. */
+  /** `empty-page`, `consistent-total`, `repeated-page`, `inconsistent-total`, `page-limit` or `fetch-failed:<code>`. */
   reason: string | null;
-  /** Evidence for calling the channel module-unavailable; `null` without evidence. */
-  moduleEvidence: string | null;
   /** Nested follow-up rows observed but not searched. */
   followUpsSeen: number;
   /** Rows without a parseable publication date, skipped while the date filter is active. */
@@ -247,6 +244,12 @@ export interface MessageHit {
   candidate: MessageCandidate;
   /** Versioned, authenticated, expiring reference. Opaque to models and CLI. */
   messageRef: string;
+  /**
+   * Opaque references for the downloadable attachments of this message, paired
+   * with `messageRef`, so an unambiguous original can be opened directly.
+   * Attachments explicitly marked missing are excluded.
+   */
+  attachments: MessageAttachmentDetail[];
 }
 
 export interface FindMessagesResult {
@@ -349,8 +352,6 @@ interface SourceScan {
   rowsRead: number;
   total: number | null;
   reason: string | null;
-  /** Evidence for `module-unavailable`; only from an explicit first-page rejection. */
-  moduleEvidence: string | null;
   endProven: boolean;
   rows: RawRow[];
   followUpsSeen: number;
@@ -453,8 +454,10 @@ export class MessageService {
    * Part B find: the same bounded scan, paged over the verified hits. The first
    * call pins the effective window (including resolved relative defaults) and
    * binds the filter, the account and a fingerprint of the ordered hits and
-   * coverage into an authenticated cursor. A continuation re-reads the same
-   * bounded slice and rejects altered filters (`MessageTokenError`, reason
+   * coverage into an authenticated cursor. The search is bound to one parent
+   * profile: the account is read before and after the candidate scan and no
+   * reference is minted across a profile change. A continuation re-reads the
+   * same bounded slice and rejects altered filters (`MessageTokenError`, reason
    * `filter-changed`) or a changed verified slice (`MessageSnapshotChangedError`).
    * `nextCursor` appears only while another verified hit exists; coverage and
    * warnings are reported on every page, including the exhausted one.
@@ -467,10 +470,25 @@ export class MessageService {
 
     const limit = parsePageLimit(request.limit);
     const plan = parseRequest(request, this.#now);
+    const accountBefore = await this.#currentAccountId();
     const run = await this.#runSearch(plan);
-    // The account is only fetched when the page has hits to bind or a cursor to issue.
-    const accountId = run.drafts.length === 0 ? null : await this.#currentAccountId();
-    return this.#buildPage({ codec, accountId, plan, run, offset: 0, limit });
+    const accountId = await this.#currentAccountId();
+    if (accountId !== accountBefore) {
+      // No cursors or references are minted across an account change.
+      throw new MessageTokenError(
+        "message",
+        "foreign-account",
+        "The parent profile changed during the search; no cursors or references were issued. Run a new search in the current profile.",
+      );
+    }
+    return this.#buildPage({
+      codec,
+      accountId: run.drafts.length === 0 ? null : accountId,
+      plan,
+      run,
+      offset: 0,
+      limit,
+    });
   }
 
   /**
@@ -510,10 +528,12 @@ export class MessageService {
 
   /**
    * Part B original download: confirms account, message identity and the
-   * attachment-to-message pairing against the current visible row before the
-   * client download endpoint is called once. Returns the complete, unmodified
-   * bytes with filename, MIME type, size and SHA-256. No file is written and no
-   * read state is changed. A rejected pairing never reaches the download.
+   * attachment-to-message pairing against the current visible row, rechecks the
+   * account after the lookup and again after the download, and only then calls
+   * the client download endpoint once. Returns the complete, unmodified bytes
+   * with filename, MIME type, size and SHA-256. No file is written and no read
+   * state is changed. A rejected pairing never reaches the download, and bytes
+   * are not released if the account changed during the download.
    */
   async getAttachment(request: GetAttachmentRequest): Promise<GetAttachmentResult> {
     const codec = this.#requireCodec();
@@ -564,8 +584,12 @@ export class MessageService {
       throw new AttachmentUnavailableError(ref.source, attachment.attachmentId);
     }
 
-    // Only after message, channel and attachment were all confirmed: one download.
+    // Only after message, channel and attachment were all confirmed, and after a
+    // final account recheck: one download. Bytes are released only while the
+    // profile is still the one the token was issued for.
+    await this.#assertAccount(ref.acct, "message");
     const downloaded = await this.#client.downloadAttachment(ref.source, attachment.attachmentId);
+    await this.#assertAccount(ref.acct, "message");
     const message = detailIdentity(row);
     return {
       source: downloaded.source,
@@ -597,14 +621,12 @@ export class MessageService {
         scans.push(await this.#scanSource(source));
       } catch (error) {
         firstPageErrors.push({ source, error });
-        const evidence = moduleEvidenceOf(error);
         scans.push({
           source,
           pagesRead: 0,
           rowsRead: 0,
           total: null,
-          reason: evidence ? "module-unavailable" : `fetch-failed:${errorCodeOf(error)}`,
-          moduleEvidence: evidence,
+          reason: `fetch-failed:${errorCodeOf(error)}`,
           endProven: false,
           rows: [],
           followUpsSeen: 0,
@@ -645,6 +667,8 @@ export class MessageService {
     await this.#assertAccount(cursor.acct, "cursor");
     const plan = continuationPlan(codec, request, cursor);
     const run = await this.#runSearch(plan);
+    // The continuation must stay bound to the same parent profile as its cursor.
+    await this.#assertAccount(cursor.acct, "cursor");
 
     const snapshot = snapshotFingerprint(codec, run.drafts, run.sourceCoverages);
     if (snapshot !== cursor.snapshot) {
@@ -675,26 +699,41 @@ export class MessageService {
     const nowMs = this.#now();
     const expiresAtMs = nowMs + this.#tokenTtlMs;
 
-    const hits: MessageHit[] = page.map((draft, index) => {
+    const hits: MessageHit[] = page.map((draft) => {
       if (accountId === null) {
         // Unreachable in practice: a non-empty page always issues references.
         throw new KitaPlusConfigError("A hit page needs an account binding for its references.");
       }
       const candidate = draft.candidate;
+      const board = candidate.board
+        ? { postId: candidate.board.postId, facilityId: candidate.board.facilityId }
+        : null;
+      const inbox = candidate.inbox
+        ? { recipientId: candidate.inbox.recipientId, messageId: candidate.inbox.messageId }
+        : null;
       const messageRef = codec.encodeMessageRef(
         {
           acct: accountId,
           source: candidate.source,
-          board: candidate.board ? { postId: candidate.board.postId } : undefined,
-          inbox: candidate.inbox
-            ? { recipientId: candidate.inbox.recipientId, messageId: candidate.inbox.messageId }
-            : undefined,
-          window: { from: plan.from, to: plan.to },
-          hint: offset + index,
+          board: board ?? undefined,
+          inbox: inbox ?? undefined,
         },
         expiresAtMs,
       );
-      return { candidate, messageRef };
+      return {
+        candidate,
+        messageRef,
+        // Explicitly missing attachments never receive a file reference.
+        attachments: issueAttachmentRefs(
+          codec,
+          accountId,
+          candidate.source,
+          board,
+          inbox,
+          candidate.attachments.filter((attachment) => attachment.isAvailable !== false),
+          expiresAtMs,
+        ),
+      };
     });
 
     let nextCursor: string | null = null;
@@ -729,14 +768,14 @@ export class MessageService {
     return account.id;
   }
 
-  /** Fail with a recoverable error when the token belongs to another profile. */
+  /** Fail with a recoverable error when the token belongs to another profile. Account ids stay opaque. */
   async #assertAccount(accountId: number, kind: "cursor" | "message"): Promise<void> {
     const current = await this.#currentAccountId();
     if (current !== accountId) {
       throw new MessageTokenError(
         kind,
         "foreign-account",
-        `The token was issued for another parent profile (account ${accountId}, current ${current}).`,
+        `The token was issued for another parent profile. Run a new search in the current profile.`,
       );
     }
   }
@@ -775,8 +814,8 @@ export class MessageService {
           ? await this.#client.getBoardPage({ start, limit: this.#pageLimit })
           : await this.#client.getInboxPage({ start, limit: this.#pageLimit });
       } catch (error) {
-        // A failure of the first page propagates; the caller decides whether it is
-        // total or one-channel evidence. Later failures keep the rows read so far.
+        // A failure of the first page propagates; the caller decides whether it
+        // fails every channel or only one. Later failures keep the rows so far.
         if (pages === 0) throw error;
         reason = `fetch-failed:${errorCodeOf(error)}`;
         break;
@@ -833,7 +872,7 @@ export class MessageService {
       start += returned;
     }
 
-    return { source, pagesRead: pages, rowsRead, total, reason, moduleEvidence: null, endProven, rows, followUpsSeen };
+    return { source, pagesRead: pages, rowsRead, total, reason, endProven, rows, followUpsSeen };
   }
 }
 
@@ -985,23 +1024,19 @@ function queryBindingFingerprint(codec: MessageTokenCodec, plan: RequestPlan): s
   );
 }
 
-/** SHA-256-style HMAC fingerprint of the ordered verified hits and the coverages. */
+/**
+ * HMAC fingerprint of the ordered verified hits and the coverages. The full
+ * projected hit metadata is compared (title, status flags, attachment file
+ * metadata and identities), but only as a fingerprint: no hit text enters the
+ * token payload.
+ */
 function snapshotFingerprint(
   codec: MessageTokenCodec,
   drafts: CandidateDraft[],
   sourceCoverages: MessageSourceCoverage[],
 ): string {
   const canonical = JSON.stringify({
-    hits: drafts.map((draft) => {
-      const candidate = draft.candidate;
-      return [
-        candidate.source,
-        candidate.board ? candidate.board.postId : null,
-        candidate.inbox ? [candidate.inbox.recipientId, candidate.inbox.messageId] : null,
-        candidate.publishedAt,
-        candidate.attachmentCount,
-      ];
-    }),
+    hits: drafts.map((draft) => draft.candidate),
     sources: sourceCoverages.map((coverage) => [
       coverage.source,
       coverage.status,
@@ -1047,9 +1082,12 @@ function buildCoverage(run: SearchRun): MessageCoverage {
 // ---------------------------------------------------------------------------
 
 function refIdentity(
-  ref: { board?: { postId: number } | undefined; inbox?: { recipientId: number; messageId: number } | undefined },
-): { postId: number } | { recipientId: number; messageId: number } {
-  if (ref.board) return { postId: ref.board.postId };
+  ref: {
+    board?: { postId: number; facilityId: number | null } | undefined;
+    inbox?: { recipientId: number; messageId: number } | undefined;
+  },
+): { postId: number; facilityId: number | null } | { recipientId: number; messageId: number } {
+  if (ref.board) return { postId: ref.board.postId, facilityId: ref.board.facilityId };
   const inbox = ref.inbox;
   if (!inbox) {
     // Unreachable: the token codec validates exactly one channel identity.
@@ -1061,12 +1099,15 @@ function refIdentity(
 function findVisibleRow(
   rows: RawRow[],
   source: MessageCandidateSource,
-  identity: { postId: number } | { recipientId: number; messageId: number },
+  identity: { postId: number; facilityId: number | null } | { recipientId: number; messageId: number },
 ): RawRow | null {
   for (const row of rows) {
     if (row.source !== source) continue;
     if ("postId" in identity) {
-      if (row.post && row.post.id === identity.postId) return row;
+      // The same post id can exist in more than one facility: both must match.
+      if (row.post && row.post.id === identity.postId && row.post.facilityId === identity.facilityId) {
+        return row;
+      }
     } else if (
       row.item &&
       row.item.id === identity.recipientId &&
@@ -1087,12 +1128,14 @@ function isRowDeletedOrDraft(row: RawRow): boolean {
 
 /** Both references must bind the same account, channel and row identity. */
 function sameReferenceIdentity(
-  left: { acct: number; source: MessageCandidateSource; board?: { postId: number }; inbox?: { recipientId: number; messageId: number } },
-  right: { acct: number; source: MessageCandidateSource; board?: { postId: number }; inbox?: { recipientId: number; messageId: number } },
+  left: { acct: number; source: MessageCandidateSource; board?: { postId: number; facilityId: number | null }; inbox?: { recipientId: number; messageId: number } },
+  right: { acct: number; source: MessageCandidateSource; board?: { postId: number; facilityId: number | null }; inbox?: { recipientId: number; messageId: number } },
 ): boolean {
   if (left.source !== right.source) return false;
   if (Boolean(left.board) !== Boolean(right.board)) return false;
-  if (left.board && right.board) return left.board.postId === right.board.postId;
+  if (left.board && right.board) {
+    return left.board.postId === right.board.postId && left.board.facilityId === right.board.facilityId;
+  }
   if (left.inbox && right.inbox) {
     return left.inbox.recipientId === right.inbox.recipientId && left.inbox.messageId === right.inbox.messageId;
   }
@@ -1152,21 +1195,15 @@ function buildMessageDetail(
   const sourceAttachments: AttachmentRef[] = row.post
     ? row.post.attachments
     : row.item?.message?.attachments ?? [];
-  const attachments: MessageAttachmentDetail[] = sourceAttachments.map((attachment) => ({
-    ...summarizeAttachment(attachment),
-    attachmentRef: codec.encodeAttachmentRef(
-      {
-        acct: ref.acct,
-        source: identity.source,
-        board: identity.board ? { postId: identity.board.postId } : undefined,
-        inbox: identity.inbox
-          ? { recipientId: identity.inbox.recipientId, messageId: identity.inbox.messageId }
-          : undefined,
-        attachmentId: attachment.id,
-      },
-      expiresAtMs,
-    ),
-  }));
+  const attachments = issueAttachmentRefs(
+    codec,
+    ref.acct,
+    identity.source,
+    identity.board ? { postId: identity.board.postId, facilityId: identity.board.facilityId } : null,
+    identity.inbox ? { recipientId: identity.inbox.recipientId, messageId: identity.inbox.messageId } : null,
+    sourceAttachments.map(summarizeAttachment),
+    expiresAtMs,
+  );
   const rawText = row.post ? row.post.text : row.item?.message?.text;
   const fullText = typeof rawText === "string" ? htmlToPlain(rawText) : null;
   const textTruncated = fullText !== null && fullText.length > DEFAULT_MESSAGE_TEXT_LIMIT;
@@ -1208,6 +1245,35 @@ function buildMessageDetail(
     messageRef,
     resolvedAt: new Date(nowMs).toISOString(),
   };
+}
+
+/**
+ * Shared file-reference issuance for message detail and find hits: one opaque,
+ * correctly paired reference per attachment, bound to account, channel and the
+ * concrete row identity of the carrying message.
+ */
+function issueAttachmentRefs(
+  codec: MessageTokenCodec,
+  acct: number,
+  source: MessageCandidateSource,
+  board: { postId: number; facilityId: number | null } | null,
+  inbox: { recipientId: number; messageId: number } | null,
+  attachments: MessageAttachmentSummary[],
+  expiresAtMs: number,
+): MessageAttachmentDetail[] {
+  return attachments.map((attachment) => ({
+    ...attachment,
+    attachmentRef: codec.encodeAttachmentRef(
+      {
+        acct,
+        source,
+        board: board ? { postId: board.postId, facilityId: board.facilityId } : undefined,
+        inbox: inbox ? { recipientId: inbox.recipientId, messageId: inbox.messageId } : undefined,
+        attachmentId: attachment.id,
+      },
+      expiresAtMs,
+    ),
+  }));
 }
 
 /**
@@ -1495,7 +1561,6 @@ function buildSourceCoverage(
     rowsRead: scan.rowsRead,
     total: scan.total,
     reason: scan.reason,
-    moduleEvidence: scan.moduleEvidence,
     followUpsSeen: scan.followUpsSeen,
     excludedUndated,
     excludedDraftOrDeleted,
@@ -1505,7 +1570,7 @@ function buildSourceCoverage(
 
 function nextActionFor(status: MessageSourceStatus, reason: string | null): string | null {
   if (status === "complete") return null;
-  if (status === "failed" || reason === "module-unavailable") {
+  if (status === "failed") {
     return "Check whether this channel is active for the account in the KitaPlus app, then repeat the search.";
   }
   switch (reason) {
@@ -1526,14 +1591,8 @@ function buildWarnings(sourceCoverages: MessageSourceCoverage[]): MessageWarning
     const channel = coverage.source === "board" ? "board" : "inbox";
     if (coverage.status === "failed") {
       warnings.push({
-        code:
-          coverage.reason === "module-unavailable"
-            ? "source-module-unavailable"
-            : "source-fetch-failed",
-        message:
-          coverage.reason === "module-unavailable"
-            ? `The ${channel} channel rejected its first page and is treated as unavailable (${coverage.moduleEvidence}).`
-            : `The ${channel} channel failed on its first page (${coverage.reason}).`,
+        code: "source-fetch-failed",
+        message: `The ${channel} channel failed on its first page (${coverage.reason}).`,
         action: coverage.nextAction,
       });
     } else if (coverage.reason === "page-limit") {
@@ -1570,14 +1629,6 @@ function buildWarnings(sourceCoverages: MessageSourceCoverage[]): MessageWarning
     }
   }
   return warnings;
-}
-
-/** Only an explicit upstream rejection is evidence of an absent module. */
-function moduleEvidenceOf(error: unknown): string | null {
-  if (error instanceof UpstreamRejectedError) {
-    return `module-unavailable:upstream-rejected:http-${error.status}`;
-  }
-  return null;
 }
 
 function errorCodeOf(error: unknown): string {

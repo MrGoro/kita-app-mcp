@@ -119,6 +119,8 @@ function handlerFor(state) {
       const id = Number(fileChannel === "board"
         ? url.searchParams.get("orgAnhangId")
         : url.searchParams.get("anhangId"));
+      // A hook lets a test observe or alter state during the download itself.
+      if (state.fileHook) state.fileHook(fileChannel, id);
       const file = (state.files[fileChannel] ?? {})[id];
       if (!file) return jsonResponse({ success: false, message: "unknown attachment" }, 404);
       return jsonResponse({ success: true, data: file.data, filename: file.filename, type: file.type });
@@ -142,6 +144,7 @@ function partBService(spec = {}, options = {}) {
     board: spec.board ?? { data: [], total: 0 },
     inbox: spec.inbox ?? { data: [], total: 0 },
     files: spec.files ?? {},
+    fileHook: spec.fileHook ?? null,
     requests: [],
   };
   const clock = { now: spec.nowMs ?? NOW };
@@ -293,9 +296,15 @@ test("malformed cursors and references are recoverable rejections before any req
     board: { data: [boardPost(1, "2027-01-05T08:00:00"), boardPost(2, "2027-01-06T08:00:00")], total: 2 },
   });
 
-  for (const cursor of ["not-a-token", "v2.abcdefgh", "v1.short", ""]) {
+  // The length bound rejects oversized input before any Base64 or cipher work.
+  const oversized = `v1.${"A".repeat(3000)}`;
+  for (const cursor of ["not-a-token", "v2.abcdefgh", "v1.short", "", oversized]) {
     await expectTokenError(service.findMessages({ cursor }), { kind: "cursor", reason: "malformed" });
   }
+  await expectTokenError(service.getMessage({ messageRef: oversized }), {
+    kind: "message",
+    reason: "malformed",
+  });
   assert.equal(state.requests.length, 0, "a malformed cursor is rejected before any request");
 
   await assert.rejects(
@@ -332,6 +341,61 @@ test("a token issued for another parent profile is rejected as foreign-account",
     kind: "message",
     reason: "foreign-account",
   });
+  // The domain error keeps the account identity opaque: no ids in the message.
+  await assert.rejects(service.findMessages({ cursor: page1.nextCursor }), (error) => {
+    assert.ok(!String(error.message).includes(String(ACCOUNT)));
+    assert.ok(!String(error.message).includes(String(ACCOUNT + 1)));
+    return true;
+  });
+});
+
+test("an account change mid-search or mid-download stops issuance and byte release", async () => {
+  const switchAccount = { fn: null };
+  const { service, state } = partBService({
+    board: {
+      respond: () => {
+        switchAccount.fn?.("board");
+        return jsonResponse({
+          data: [
+            boardPost(1, "2027-01-11T08:00:00", { anhaenge: [attachment(90, "Zettel")] }),
+            boardPost(2, "2027-01-10T08:00:00"),
+          ],
+          total: 2,
+        });
+      },
+    },
+    files: { board: { 90: fileEntry(FILE_A, "Zettel.pdf") } },
+    fileHook: () => switchAccount.fn?.("file"),
+  });
+
+  // A profile switch during the candidate scan mints no cursors or references.
+  switchAccount.fn = () => { state.accountId = ACCOUNT + 1; };
+  await expectTokenError(service.findMessages(JANUARY), { kind: "message", reason: "foreign-account" });
+
+  // The same holds for a continuation already bound to its cursor account.
+  state.accountId = ACCOUNT;
+  switchAccount.fn = null;
+  const page1 = await service.findMessages({ ...JANUARY, limit: 1 });
+  assert.ok(page1.nextCursor);
+  switchAccount.fn = () => { state.accountId = ACCOUNT + 1; };
+  await expectTokenError(service.findMessages({ cursor: page1.nextCursor }), {
+    kind: "cursor",
+    reason: "foreign-account",
+  });
+
+  // A profile switch during the download refuses to release the bytes.
+  state.accountId = ACCOUNT;
+  switchAccount.fn = (channel) => { if (channel === "file") state.accountId = ACCOUNT + 1; };
+  const found = await service.findMessages(JANUARY);
+  const detail = await service.getMessage({ messageRef: found.hits[0].messageRef });
+  await expectTokenError(
+    service.getAttachment({
+      messageRef: detail.messageRef,
+      attachmentRef: detail.attachments[0].attachmentRef,
+    }),
+    { kind: "message", reason: "foreign-account" },
+  );
+  assert.equal(state.accountId, ACCOUNT + 1, "the switch happened during the download");
 });
 
 test("expired cursors and references are rejected with an expiry next step", async () => {
@@ -431,6 +495,55 @@ test("a changed verified slice stops the continuation with a snapshot error", as
     () => removed.service.findMessages({ cursor: first.nextCursor }),
     (error) => error instanceof MessageSnapshotChangedError,
   );
+});
+
+test("findMessages hits carry paired file references and the fingerprint covers hit metadata", async () => {
+  const { service, state } = partBService({
+    board: {
+      data: [
+        boardPost(1, "2027-01-11T08:00:00", {
+          anhaenge: [attachment(90, "Zettel"), attachment(92, "Fehlt", { istDateiVorhanden: false })],
+        }),
+        boardPost(2, "2027-01-10T08:00:00"),
+      ],
+      total: 2,
+    },
+    files: { board: { 90: fileEntry(FILE_A, "Zettel.pdf") } },
+  });
+
+  const found = await service.findMessages(JANUARY);
+  const hit = found.hits[0];
+  // The explicitly missing attachment gets no file reference; the real one does.
+  assert.deepEqual(hit.attachments.map((entry) => entry.id), [90]);
+  assert.match(hit.attachments[0].attachmentRef, /^v1\./);
+  // The unambiguous original opens directly from the hit, without getMessage.
+  const file = await service.getAttachment({
+    messageRef: hit.messageRef,
+    attachmentRef: hit.attachments[0].attachmentRef,
+  });
+  assert.ok(Buffer.from(file.bytes).equals(FILE_A));
+  assert.deepEqual(filePaths(state).map((entry) => entry.query.orgAnhangId), ["90"]);
+
+  // Title and file metadata changes are detected by the cursor fingerprint,
+  // without any hit text entering the token payload.
+  const original = state.board.data;
+  const cursorPage = await service.findMessages({ ...JANUARY, limit: 1 });
+  const changes = [
+    (post) => ({ ...post, titel: "Neu" }),
+    (post) => ({ ...post, anhaenge: [{ ...post.anhaenge[0], endung: "txt" }] }),
+    (post) => ({ ...post, anhaenge: [{ ...post.anhaenge[0], istDateiVorhanden: false }] }),
+  ];
+  for (const change of changes) {
+    state.board.data = original.map((post) => (post.id === 1 ? change(post) : post));
+    await assert.rejects(
+      () => service.findMessages({ cursor: cursorPage.nextCursor }),
+      (error) => error instanceof MessageSnapshotChangedError,
+    );
+  }
+  // The unchanged slice still continues.
+  state.board.data = original;
+  const rest = await service.findMessages({ cursor: cursorPage.nextCursor });
+  assert.deepEqual(rest.hits.map((entry) => entry.candidate.board.postId), [2]);
 });
 
 test("the pinned relative window survives the Berlin midnight rollover", async () => {
@@ -826,6 +939,68 @@ test("a wrong pairing is rejected before the download endpoint is reached", asyn
   assert.equal(filePaths(state).length, 0, "no negative lookup reaches the download endpoint");
   assert.equal(filePaths(missing.state).length, 0);
   assert.equal(state.requests.filter((entry) => entry.method === "POST").length, 0);
+});
+
+test("board references resolve the exact row when one post id lives in two facilities", async () => {
+  const { service, state } = partBService({
+    board: {
+      data: [
+        boardPost(42, "2027-01-11T08:00:00", {
+          einrichtungId: 1,
+          text: "Facility eins",
+          anhaenge: [attachment(90, "Zettel")],
+        }),
+        boardPost(42, "2027-01-10T08:00:00", {
+          einrichtungId: 2,
+          text: "Facility zwei",
+          anhaenge: [attachment(91, "Zettel")],
+        }),
+      ],
+      total: 2,
+    },
+    files: { board: { 90: fileEntry(FILE_A, "Zettel.pdf"), 91: fileEntry(FILE_B, "Zettel.pdf") } },
+  });
+
+  const found = await service.findMessages(JANUARY);
+  assert.deepEqual(found.hits.map((hit) => hit.candidate.board?.facilityId), [1, 2]);
+
+  // Independent resolution: each reference opens its own facility's row.
+  const detail1 = await service.getMessage({ messageRef: found.hits[0].messageRef });
+  assert.equal(detail1.board.postId, 42);
+  assert.equal(detail1.board.facilityId, 1);
+  assert.equal(detail1.text, "Facility eins");
+  const detail2 = await service.getMessage({ messageRef: found.hits[1].messageRef });
+  assert.equal(detail2.board.postId, 42);
+  assert.equal(detail2.board.facilityId, 2);
+  assert.equal(detail2.text, "Facility zwei");
+
+  // The attachment of facility 2 paired with the message of facility 1 never
+  // reaches the download endpoint.
+  await expectTokenError(
+    service.getAttachment({
+      messageRef: found.hits[0].messageRef,
+      attachmentRef: detail2.attachments[0].attachmentRef,
+    }),
+    { kind: "attachment", reason: "attachment-mismatch" },
+  );
+  assert.equal(filePaths(state).length, 0);
+
+  // Each confirmed pairing downloads its exact original.
+  const file1 = await service.getAttachment({
+    messageRef: found.hits[0].messageRef,
+    attachmentRef: detail1.attachments[0].attachmentRef,
+  });
+  const file2 = await service.getAttachment({
+    messageRef: found.hits[1].messageRef,
+    attachmentRef: detail2.attachments[0].attachmentRef,
+  });
+  assert.ok(Buffer.from(file1.bytes).equals(FILE_A));
+  assert.ok(Buffer.from(file2.bytes).equals(FILE_B));
+  assert.equal(file1.sha256, sha256(FILE_A));
+  assert.equal(file2.sha256, sha256(FILE_B));
+  assert.equal(file1.message.board.facilityId, 1);
+  assert.equal(file2.message.board.facilityId, 2);
+  assert.deepEqual(filePaths(state).map((entry) => entry.query.orgAnhangId), ["90", "91"]);
 });
 
 // ---------------------------------------------------------------------------

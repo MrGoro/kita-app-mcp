@@ -554,14 +554,14 @@ test("hits already read survive a later page failure and a failed second channel
   const board = result.coverage.sources.find((source) => source.source === "board");
   assert.deepEqual([board.status, board.reason, board.pagesRead, board.rowsRead], ["partial", "fetch-failed:upstream-unavailable", 1, 2]);
   const inbox = result.coverage.sources.find((source) => source.source === "inbox");
-  assert.deepEqual([inbox.status, inbox.reason, inbox.moduleEvidence], ["failed", "fetch-failed:upstream-unavailable", null]);
+  assert.deepEqual([inbox.status, inbox.reason], ["failed", "fetch-failed:upstream-unavailable"]);
   assert.equal(result.coverage.status, "partial");
   assert.ok(result.warnings.some((warning) => warning.code === "source-fetch-failed"));
   assert.ok(board.nextAction && inbox.nextAction);
   assert.equal(transport.posts.length, 0, "a search never sends a business POST");
 });
 
-test("an explicit first-page rejection is the evidence for module-unavailable", async () => {
+test("a generic first-page rejection stays failed without claiming a disabled module", async () => {
   const { service } = serviceWith(messageUpstream({
     board: { data: [boardPost(1, "2027-01-05T08:00:00")], total: 1 },
     inbox: { respond: () => jsonResponse({ success: false, message: "Modul deaktiviert" }) },
@@ -569,13 +569,14 @@ test("an explicit first-page rejection is the evidence for module-unavailable", 
 
   const result = await service.findCandidates(JANUARY);
 
+  // The client carries no specific upstream marker, so a rejection is only a
+  // failed/unknown fetch, never evidence of a disabled module.
   const inbox = result.coverage.sources.find((source) => source.source === "inbox");
   assert.equal(inbox.status, "failed");
-  assert.equal(inbox.reason, "module-unavailable");
-  assert.match(inbox.moduleEvidence ?? "", /upstream-rejected/);
+  assert.equal(inbox.reason, "fetch-failed:upstream-rejected");
   assert.match(inbox.nextAction ?? "", /KitaPlus app/);
-  const warning = result.warnings.find((entry) => entry.code === "source-module-unavailable");
-  assert.ok(warning);
+  assert.ok(result.warnings.some((entry) => entry.code === "source-fetch-failed"));
+  assert.ok(!result.warnings.some((entry) => entry.code === "source-module-unavailable"));
   // The proven board hits stay.
   assert.deepEqual(result.candidates.map((candidate) => candidate.source), ["board"]);
 });
@@ -591,7 +592,6 @@ test("a transport failure is not evidence of an absent module", async () => {
   const board = result.coverage.sources.find((source) => source.source === "board");
   assert.equal(board.status, "failed");
   assert.equal(board.reason, "fetch-failed:transport");
-  assert.equal(board.moduleEvidence, null);
 });
 
 test("every selected channel failing on its first page is a typed error", async () => {
