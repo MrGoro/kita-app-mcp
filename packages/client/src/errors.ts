@@ -119,11 +119,13 @@ export class UpstreamRejectedError extends KitaPlusError {
 export class UpstreamUnavailableError extends KitaPlusError {
   readonly endpoint: string;
   readonly status: number;
+  readonly retryAfterMs: number | undefined;
 
-  constructor(endpoint: string, status: number) {
+  constructor(endpoint: string, status: number, retryAfterMs?: number) {
     super("upstream-unavailable", `KitaPlus was unavailable for ${endpoint} (HTTP ${status}).`);
     this.endpoint = endpoint;
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 

@@ -115,8 +115,8 @@ test("calendar entries keep holiday flags and unknown fields in raw", async () =
   assert.equal(page.items[1].isClosureDay, true);
   assert.equal(page.items[1].isHoliday, false);
   assert.equal(page.page.total, null);
-  assert.equal(page.page.hasMore, false);
-  assert.equal(page.page.nextStart, null);
+  assert.equal(page.page.hasMore, null);
+  assert.equal(page.page.nextStart, 2);
 });
 
 test("calendar collection deduplicates ids per facility but keeps different facilities apart", async () => {
@@ -142,7 +142,7 @@ test("calendar collection deduplicates ids per facility but keeps different faci
   );
 });
 
-test("a page without total stops on the first short page and stays explicit about completeness", async () => {
+test("without total a short page is followed until an empty page confirms the end", async () => {
   const posts = [
     { id: 1, titel: "A", text: "a" },
     { id: 2, titel: "B", text: "b" },
@@ -159,11 +159,20 @@ test("a page without total stops on the first short page and stays explicit abou
   assert.equal(board.items.length, 3);
   assert.equal(board.total, null);
   assert.equal(board.complete, true);
-  assert.equal(board.pages.length, 2);
+  assert.equal(board.pages.length, 3);
+  assert.equal(board.pages[1].hasMore, null);
   assert.deepEqual(
     transport.gets.map((request) => queryOf(request).start),
-    ["0", "2"],
+    ["0", "2", "3"],
   );
+});
+
+test("a repeated inbox page cannot prove completeness by reaching total", async () => {
+  const { client } = clientWith(() => jsonResponse({ data: [{ id: 1 }], total: 2 }));
+  const inbox = await client.getInboxMessages({ limit: 1 });
+  assert.equal(inbox.items.length, 1);
+  assert.equal(inbox.pages.length, 2);
+  assert.equal(inbox.complete, false);
 });
 
 test("maxPages bounds collection and reports truncation", async () => {

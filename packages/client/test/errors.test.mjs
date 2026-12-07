@@ -90,6 +90,16 @@ test("a Retry-After within the budget is waited out before the next request", as
   assert.ok(sleeps[0] >= 120, "the automatic retry never precedes the server wait");
 });
 
+test("a service unavailable response does not trigger an early retry", async () => {
+  const { client, transport } = clientWith(() => jsonResponse({}, 503, { "retry-after": "60" }));
+  await assert.rejects(client.getAccountId(), (error) => {
+    assert.ok(error instanceof UpstreamUnavailableError);
+    assert.equal(error.retryAfterMs, 60_000);
+    return true;
+  });
+  assert.equal(transport.gets.length, 1);
+});
+
 test("a transient 429 is retried and can succeed", async () => {
   const { client, transport } = clientWith(
     (request, count) =>

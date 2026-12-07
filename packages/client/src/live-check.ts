@@ -57,6 +57,8 @@ interface YearMonth {
   month: number;
 }
 
+class TerminalRequiredError extends Error {}
+
 const BERLIN_TIME_ZONE = "Europe/Berlin";
 
 const USAGE = `KitaPlus live check (synthetic test suite never calls the real service)
@@ -134,8 +136,8 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
         }
       }
     } else {
-      const info = await client.getSessionInfo();
-      if (!options.fresh && ["active", "needs-refresh"].includes(info.state)) {
+      const info = options.fresh ? null : await client.getSessionInfo();
+      if (info && ["active", "needs-refresh"].includes(info.state)) {
         try {
           await client.getAccountId();
           ok("Sitzung", "vorhandene Sitzung genutzt");
@@ -249,7 +251,7 @@ export async function runLiveCheck(options: LiveCheckOptions): Promise<LiveCheck
 /** A store wrapper that observes refresh attempts and actual refresh-token rotation. */
 class TrackingSessionStore implements SessionStore {
   readonly #inner: SessionStore;
-  #lastRefreshToken: string | null = null;
+  #refreshTokenAtStart: string | null = null;
   #refreshAttempted = false;
   #rotationObserved = false;
 
@@ -265,24 +267,25 @@ class TrackingSessionStore implements SessionStore {
     return this.#rotationObserved;
   }
 
-  async read(): Promise<PersistedSession | null> {
-    const session = await this.#inner.read();
-    if (session) this.#lastRefreshToken = session.tokens.refreshToken;
-    return session;
+  read(): Promise<PersistedSession | null> {
+    return this.#inner.read();
   }
 
   async write(session: PersistedSession): Promise<void> {
-    if (session.refreshState.kind === "in-progress") this.#refreshAttempted = true;
+    await this.#inner.write(session);
+    if (session.refreshState.kind === "in-progress") {
+      this.#refreshAttempted = true;
+      this.#refreshTokenAtStart = session.tokens.refreshToken;
+      return;
+    }
     if (
-      this.#refreshAttempted &&
       session.refreshState.kind === "idle" &&
-      this.#lastRefreshToken !== null &&
-      session.tokens.refreshToken !== this.#lastRefreshToken
+      this.#refreshTokenAtStart !== null &&
+      session.tokens.refreshToken !== this.#refreshTokenAtStart
     ) {
       this.#rotationObserved = true;
     }
-    this.#lastRefreshToken = session.tokens.refreshToken;
-    await this.#inner.write(session);
+    this.#refreshTokenAtStart = null;
   }
 
   async clear(): Promise<void> {
@@ -369,6 +372,7 @@ function isNodeError(error: unknown, code: string): boolean {
 }
 
 function redactedCode(error: unknown): string {
+  if (error instanceof TerminalRequiredError) return "terminal-required";
   if (error instanceof KitaPlusError) {
     const status =
       "status" in error && typeof (error as { status?: unknown }).status === "number"
@@ -395,16 +399,24 @@ export interface TerminalPrompterStreams {
 export function createTerminalPrompter(streams: TerminalPrompterStreams = {}): LiveCheckIO {
   const input = streams.input ?? process.stdin;
   const output = streams.output ?? process.stdout;
+  if (!input.isTTY) {
+    const requireTerminal = async (): Promise<string> => { throw new TerminalRequiredError(); };
+    return {
+      prompt: requireTerminal,
+      promptHidden: requireTerminal,
+      output: (line) => output.write(`${line}\n`),
+    };
+  }
   const rl = createInterface({
     input,
     output,
-    terminal: Boolean(input.isTTY),
+    terminal: true,
   });
   let muted = false;
   const writeOutput = (text: string) => {
     if (!muted) output.write(text);
   };
-  // `_writeToOutput` is the stable readline hook used to suppress the echo of typed characters.
+  // Node's internal readline output hook is verified by the CLI pseudo-terminal test.
   (rl as unknown as { _writeToOutput?: (text: string) => void })._writeToOutput = writeOutput;
 
   return {

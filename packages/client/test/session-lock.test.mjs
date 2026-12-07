@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -24,146 +24,55 @@ function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function waitFor(predicate, timeoutMs = 2_000) {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("condition was not reached in time");
-    await sleep(10);
-  }
-}
-
-async function deadProcessId() {
-  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
-  await once(child, "exit");
-  return child.pid;
-}
-
-async function writeLock(path, pid, token, ageMs = 0) {
-  const lockPath = `${path}.lock`;
-  await writeFile(lockPath, JSON.stringify({ version: 1, pid, token, at: Date.now() }), {
-    mode: 0o600,
-  });
-  if (ageMs > 0) {
-    const old = new Date(Date.now() - ageMs);
-    await utimes(lockPath, old, old);
-  }
-}
-
-test("a live owner keeps exclusivity beyond the stale age", { timeout: 10_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "kitaplus-live-owner-"));
+test("an interrupted owner releases its lock and two waiting stores never overlap", { timeout: 10_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-interrupted-owner-"));
   const sessionPath = join(directory, "session.json");
-  const events = [];
-  const owner = new FileSessionStore(sessionPath, {
-    lockStaleMs: 50,
-    lockHeartbeatMs: 0,
-    lockTimeoutMs: 5_000,
-  });
-  const contender = new FileSessionStore(sessionPath, {
-    lockStaleMs: 50,
-    lockHeartbeatMs: 0,
-    lockTimeoutMs: 5_000,
-  });
-  try {
-    const holding = owner.withExclusive(async () => {
-      events.push("owner-start");
-      await sleep(250); // four times the stale age
-      events.push("owner-end");
-    });
-    await waitFor(() => events.includes("owner-start"));
-    await sleep(100);
-    const waiting = contender.withExclusive(async () => {
-      events.push("contender");
-    });
-    await Promise.all([holding, waiting]);
-    assert.deepEqual(events, ["owner-start", "owner-end", "contender"]);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+  const store = new FileSessionStore(sessionPath);
+  await store.write(makeSession());
+  t.after(() => rm(directory, { recursive: true, force: true }));
 
-test("the heartbeat keeps a live lock fresh", { timeout: 10_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "kitaplus-heartbeat-"));
-  const sessionPath = join(directory, "session.json");
-  const owner = new FileSessionStore(sessionPath, {
-    lockStaleMs: 120,
-    lockHeartbeatMs: 20,
-    lockTimeoutMs: 5_000,
-  });
-  try {
-    await owner.withExclusive(async () => {
-      await sleep(300);
-      const info = await stat(`${sessionPath}.lock`);
-      assert.ok(Date.now() - info.mtimeMs < 120, "the owner kept refreshing the lock mtime");
-    });
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
-
-test("an abandoned lock from a dead owner is reclaimed after the stale age", { timeout: 10_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "kitaplus-dead-owner-"));
-  const sessionPath = join(directory, "session.json");
-  const pid = await deadProcessId();
-  await writeLock(sessionPath, pid, "dead-token", 1_000);
-  const store = new FileSessionStore(sessionPath, {
-    lockStaleMs: 50,
-    lockHeartbeatMs: 0,
-    lockTimeoutMs: 2_000,
-  });
-  try {
+  const clientModule = new URL("../dist/index.js", import.meta.url);
+  const owner = spawn(process.execPath, ["--input-type=module", "-e", `
+    import { FileSessionStore } from ${JSON.stringify(clientModule.href)};
+    const store = new FileSessionStore(process.argv[1]);
     await store.withExclusive(async () => {
-      assert.equal(await store.read(), null);
+      const session = await store.read();
+      await store.write({ ...session, refreshState: { kind: "in-progress", startedAt: Date.now() } });
+      process.stdout.write("holding\\n");
+      await new Promise(() => setInterval(() => {}, 1_000));
     });
-    await assert.rejects(stat(`${sessionPath}.lock`), (error) => error.code === "ENOENT");
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+  `, sessionPath], { stdio: ["ignore", "pipe", "inherit"] });
+  const ownerExit = once(owner, "exit");
+  t.after(async () => { owner.kill("SIGKILL"); await ownerExit; });
+  const [signal] = await Promise.race([once(owner.stdout, "data"), ownerExit]);
+  assert.equal(String(signal), "holding\n");
+  assert.equal((await stat(`${sessionPath}.lock.d`)).mode & 0o777, 0o700);
 
-test("abandoned-lock cleanup cannot remove a new lock created by another owner", { timeout: 10_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "kitaplus-cleanup-race-"));
-  const sessionPath = join(directory, "session.json");
-  const lockPath = `${sessionPath}.lock`;
-  const pid = await deadProcessId();
-  await writeLock(sessionPath, pid, "stale-token", 1_000);
+  const blocked = new FileSessionStore(sessionPath, { lockTimeoutMs: 40 });
+  await assert.rejects(blocked.withExclusive(() => assert.fail("owner still holds the lock")),
+    (error) => error instanceof SessionStoreError && error.reason === "lock-timeout");
 
-  let newLockToken;
-  const store = new FileSessionStore(sessionPath, {
-    lockStaleMs: 50,
-    lockHeartbeatMs: 0,
-    lockTimeoutMs: 250,
-    onLockCleanup: async (phase) => {
-      if (phase === "before-rename") {
-        // While the breaker is held, a cooperating acquirer cannot create a new lock:
-        // the old path still exists, so O_EXCL creation fails.
-        await assert.rejects(
-          writeFile(lockPath, "should not win", { flag: "wx", mode: 0o600 }),
-          (error) => error.code === "EEXIST",
-        );
-        return;
-      }
-      // Simulate a fast new owner that acquired the path immediately after quarantine.
-      newLockToken = "fresh-owner-token";
-      await writeFile(
-        lockPath,
-        JSON.stringify({ version: 1, pid: process.pid, token: newLockToken, at: Date.now() }),
-        { flag: "wx", mode: 0o600 },
-      );
-    },
-  });
+  const events = [];
+  let active = false;
+  const work = (name) => async () => {
+    assert.equal(active, false);
+    active = true;
+    events.push(name);
+    assert.equal((await store.read()).refreshState.kind, "in-progress");
+    await sleep(20);
+    active = false;
+  };
+  const waiting = [store.withExclusive(work("first")), new FileSessionStore(sessionPath).withExclusive(work("second"))];
+  await sleep(50);
+  assert.deepEqual(events, []);
+  owner.kill("SIGKILL");
+  assert.deepEqual(await ownerExit, [null, "SIGKILL"]);
+  await Promise.all(waiting);
+  assert.deepEqual(events.sort(), ["first", "second"]);
 
-  try {
-    await assert.rejects(
-      store.withExclusive(async () => {
-        throw new Error("the new owner must keep the lock");
-      }),
-      (error) => error instanceof SessionStoreError && error.reason === "lock-timeout",
-    );
-    const fresh = JSON.parse(await readFile(lockPath, "utf8"));
-    assert.equal(fresh.token, newLockToken, "the fresh lock was neither removed nor renamed");
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
+  const transport = new FakeTransport(() => assert.fail("interrupted refresh must not be sent again"));
+  const client = new KitaPlusClient({ sessionStore: store, transport });
+  assert.equal((await client.getSessionInfo()).state, "uncertain");
 });
 
 test("login waits for a blocked refresh and leaves one consistent, usable session", { timeout: 15_000 }, async () => {
@@ -289,8 +198,8 @@ test("a two-factor challenge holds no lock while the one-time code is typed", { 
       password: "synthetic-password",
     });
     assert.equal(challenge.status, "two-factor-required");
-    await assert.rejects(stat(`${sessionPath}.lock`), (error) => error.code === "ENOENT");
-    assert.equal((await client.getSessionInfo()).state, "missing");
+    const contender = new FileSessionStore(sessionPath, { lockTimeoutMs: 100 });
+    assert.equal(await contender.withExclusive(() => contender.read()), null);
 
     const completed = await client.completeTwoFactor({
       username: "parent@example.test",
@@ -330,39 +239,4 @@ test("the in-memory store still serialises parallel login writes", async () => {
   assert.ok(
     ["first-refresh", "second-refresh"].includes(persisted.tokens.refreshToken),
   );
-});
-
-test("three contenders cannot replace a lock while abandoned-lock cleanup is paused", { timeout: 10_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "kitaplus-three-contenders-"));
-  const path = join(directory, "session.json");
-  await writeLock(path, await deadProcessId(), "abandoned", 1_000);
-  let resume, entered;
-  const paused = new Promise(resolve => entered = resolve);
-  const gate = new Promise(resolve => resume = resolve);
-  const options = { lockStaleMs: 50, lockTimeoutMs: 4_000, lockHeartbeatMs: 0 };
-  const cleaner = new FileSessionStore(path, { ...options, onLockCleanup: async phase => {
-    if (phase === "before-rename") { entered(); await gate; }
-  }});
-  const events = [];
-  let active = 0;
-  const work = name => async () => {
-    assert.equal(++active, 1);
-    events.push(name);
-    await sleep(40);
-    --active;
-  };
-  try {
-    const first = cleaner.withExclusive(work("cleaner"));
-    await paused;
-    const second = new FileSessionStore(path, options).withExclusive(work("second"));
-    const third = new FileSessionStore(path, options).withExclusive(work("third"));
-    await sleep(100);
-    assert.deepEqual(events, []);
-    resume();
-    await Promise.all([first, second, third]);
-    assert.deepEqual(new Set(events), new Set(["cleaner", "second", "third"]));
-  } finally {
-    resume();
-    await rm(directory, { recursive: true, force: true });
-  }
 });

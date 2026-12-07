@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, lstat, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { createTerminalPrompter, parseLiveCheckArgs, runLiveCheck } from "../dist/live-check.js";
+import { FileSessionStore } from "kitaplus-client";
+import { parseLiveCheckArgs, runLiveCheck } from "../dist/live-check.js";
 import {
   FAR_FUTURE,
   expectNoSecret,
-  jsonResponse,
   jwt,
+  makeSession,
   sendJson,
   startServer,
 } from "../test-support/upstream.mjs";
@@ -268,6 +268,47 @@ test("a second run reuses the session and a session-only run does not prompt", {
   }
 });
 
+test("the live check reports a rotation only when a new refresh token is stored", async (t) => {
+  for (const rotateRefresh of [true, false]) {
+    await t.test(`upstream rotates: ${rotateRefresh}`, async () => {
+      const { server, state } = await syntheticUpstream({ rotateRefresh });
+      const directory = await mkdtemp(join(tmpdir(), "kitaplus-live-refresh-"));
+      try {
+        const sessionPath = join(directory, "session.json");
+        const store = new FileSessionStore(sessionPath);
+        await store.write(makeSession({ tokens: { accessTokenExpiresAt: 0, refreshToken: "live-refresh-token" } }));
+        const { io, lines, prompts } = recorder();
+        const result = await runLiveCheck({ baseUrl: server.baseUrl, sessionPath, sessionOnly: true, io });
+        assert.equal(result.ok, true);
+        assert.equal(state.refreshCalls, 1);
+        assert.deepEqual(prompts, []);
+        assert.equal(lines.includes("[ok] Sitzung: Tokenrotation beobachtet"), rotateRefresh);
+        assert.equal(lines.includes("[hinweis] Sitzung: Refresh ohne beobachtete Tokenrotation"), !rotateRefresh);
+      } finally {
+        await server.close();
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+test("a fresh login can replace an unreadable session", async () => {
+  const { server, state } = await syntheticUpstream();
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-live-fresh-"));
+  try {
+    const sessionPath = join(directory, "session.json");
+    await writeFile(sessionPath, "invalid JSON", { mode: 0o600 });
+    const { io } = recorder();
+    const result = await runLiveCheck({ baseUrl: server.baseUrl, sessionPath, fresh: true, io });
+    assert.equal(result.ok, true);
+    assert.equal(state.loginCalls, 1);
+    assert.equal((await new FileSessionStore(sessionPath).read()).refreshState.kind, "idle");
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("a rejected login produces only a redacted code and status", { timeout: 20_000 }, async () => {
   const { server } = await syntheticUpstream({ rejectLogin: true });
   const directory = await mkdtemp(join(tmpdir(), "kitaplus-live-fail-"));
@@ -370,6 +411,26 @@ test("the real CLI entry point prints usage and rejects unknown flags", { timeou
   assert.equal(invalid.code, 2);
   assert.match(invalid.stderr, /Unknown argument/);
   expectNoSecret(`${help.stdout}${help.stderr}${invalid.stdout}${invalid.stderr}`, [PASSWORD, CODE]);
+});
+
+test("the live CLI refuses interactive login from a pipe with no terminal", { timeout: 10_000 }, async () => {
+  const { server, state } = await syntheticUpstream();
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-no-pty-"));
+  try {
+    const cli = fileURLToPath(new URL("../dist/live-check.js", import.meta.url));
+    const child = spawn(process.execPath, [cli, "--session", join(directory, "session.json"), "--base-url", server.baseUrl]);
+    child.stdin.end();
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    assert.equal(code, 1);
+    assert.match(output, /terminal-required/);
+    assert.doesNotMatch(output, /E-Mail:|Passwort:|Einmalcode:/);
+    assert.equal(state.loginCalls, 0);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("real CLI hides password and code with terminal stdin and redirected stdout", { timeout: 20_000 }, async () => {

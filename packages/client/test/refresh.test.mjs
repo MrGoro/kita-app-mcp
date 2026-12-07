@@ -252,7 +252,7 @@ test("a rotated pair that cannot be stored becomes uncertain and the old token i
 
 test("a server error or malformed refresh response also becomes uncertain", async () => {
   for (const [setup, reason] of [
-    [() => jsonResponse({ message: "gateway" }, 502), "server-error"],
+    [() => jsonResponse({ success: false, message: "gateway" }, 502), "server-error"],
     [() => jsonResponse({ unexpected: true }), "unexpected-response"],
     [() => ({ status: 200, headers: {}, body: "not json" }), "unexpected-response"],
   ]) {

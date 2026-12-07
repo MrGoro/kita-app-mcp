@@ -163,23 +163,22 @@ Upstream-Texte, Rohantworten oder ursprünglichen Fehlerobjekte als `cause`.
 - expliziter privater Pfad, Datei wird mit `0600` angelegt und bei Bedarf nachgezogen;
 - atomarer Schreibvorgang über eine temporäre Datei im selben Verzeichnis, `fsync` und
   `rename`; ein Abbruch hinterlässt keine halb geschriebene Datei;
-- prozessübergreifende Sperrdatei `<session>.lock`; Lesen, Refresh und Schreiben laufen
-  unter derselben Sperre;
+- prozessübergreifende Sperre im privaten Verzeichnis `<session>.lock.d`. Eine
+  SQLite-Transaktion ohne Datensätze hält die Sperre während Login und Refresh samt
+  Lesen und Schreiben. Die Tokens bleiben in der JSON-Datei;
 - Symlinks, fremde Eigentümer und ungültiges JSON werden mit `SessionStoreError`
   abgewiesen;
 - ein `in-progress`-Marker nach einem abgebrochenen Refresh wird beim nächsten Lesen als
   `uncertain` sichtbar gemacht.
 
-Die Sperre setzt ein lokales Dateisystem mit atomarem `O_EXCL` und `rename` sowie
-kooperierende Prozesse im selben PID-Namensraum voraus. Ein lebender Besitzer wird auch
-nach Ablauf der Altersgrenze nicht verdrängt; ein toter Besitzer wird nach der Grenze
-bereinigt. PID-Wiederverwendung kann die Bereinigung verzögern. NFS, mehrere Hosts und
-Container mit getrennten PID-Namensräumen sind nicht unterstützt. Für Docker ist zunächst
-ein einzelner Dienstprozess mit privatem lokalem Volume vorgesehen; mehrere Container
-benötigen eine andere, ausdrücklich überprüfte Sperrlösung. Stirbt ein Prozess während
-der sehr kurzen Bereinigungssperre `<session>.break`, bleibt diese aus Sicherheitsgründen
-bestehen und Aufrufe laufen in ein Timeout. Erst wenn sicher alle beteiligten Prozesse
-beendet sind, darf die Datei manuell entfernt werden.
+Die Sperre verwendet das in Node enthaltene SQLite-Modul und funktioniert auf lokalen
+Dateisystemen unter macOS und Linux. Ein Prozessabbruch gibt die Sperre frei. Das
+Wartezeitlimit beendet nur den wartenden Zugriff. Das Sperrverzeichnis muss bestehen
+bleiben, solange irgendein Prozess die Session nutzt. Für Docker ist ein privates
+lokales Volume vorgesehen. Netzwerkdateisysteme und Zugriffe über mehrere Hosts sind
+außerhalb des unterstützten Betriebs. Beim Wechsel von einem alten Entwicklungsstand
+mit `.lock` und `.break` zuerst alle alten Prozesse stoppen. Die vorhandene JSON-Datei
+kann weiterverwendet werden. [SQLite-Transaktionen](https://www.sqlite.org/lang_transaction.html)
 
 `MemorySessionStore` ist für Tests und kurzlebige Prozesse gedacht.
 
@@ -188,7 +187,8 @@ beendet sind, darf die Datei manuell entfernt werden.
 Der Live-Check ist vom automatischen Test getrennt und wird nur nach ausdrücklichem Start
 ausgeführt. Er fragt E-Mail, Passwort und ggf. den Einmalcode im lokalen Terminal ab;
 Passwort und Code werden nicht angezeigt und nicht gespeichert. Die Ausgabe besteht nur
-aus Statuszeilen und einem bereinigten Fehlercode.
+aus Statuszeilen und einem bereinigten Fehlercode. `terminal-required` bedeutet, dass
+für die Anmeldung ein Terminal an der Standardeingabe fehlt.
 
 ```bash
 # im Repository

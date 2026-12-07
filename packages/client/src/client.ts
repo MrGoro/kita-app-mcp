@@ -482,12 +482,15 @@ export class KitaPlusClient {
         throw new RateLimitedError(path, response.status, retryAfter);
       }
       if (response.status >= 500) {
-        if (retries < this.#maxRetries) {
+        const retryAfter = response.status === 503
+          ? parseRetryAfter(response.headers["retry-after"], this.#now())
+          : undefined;
+        if (retries < this.#maxRetries && (retryAfter === undefined || retryAfter <= this.#retryMaxMs)) {
           retries += 1;
-          await this.#sleep(this.#retryDelay(undefined, retries));
+          await this.#sleep(this.#retryDelay(retryAfter, retries));
           continue;
         }
-        throw new UpstreamUnavailableError(path, response.status);
+        throw new UpstreamUnavailableError(path, response.status, retryAfter);
       }
       if (response.status >= 300 && response.status < 400) {
         throw new UnexpectedResponseError(path, response.status, "redirects are not followed.");
@@ -623,6 +626,10 @@ export class KitaPlusClient {
         parseRetryAfter(response.headers["retry-after"], this.#now()),
       );
     }
+    if (response.status >= 500) {
+      await this.#markUncertain(session, now, "server-error");
+      throw new SessionStateUncertainError("server-error");
+    }
     if (
       response.status === 400 ||
       response.status === 401 ||
@@ -637,10 +644,6 @@ export class KitaPlusClient {
       };
       await this.sessionStore.write(rejected);
       throw new ReauthRequiredError("refresh-rejected");
-    }
-    if (response.status >= 500) {
-      await this.#markUncertain(session, now, "server-error");
-      throw new SessionStateUncertainError("server-error");
     }
     if (response.status !== 200 || !body || typeof body.token !== "string" || !body.token) {
       await this.#markUncertain(session, now, "unexpected-response");
@@ -748,48 +751,43 @@ export class KitaPlusClient {
     const collected: T[] = [];
     let total: number | null = null;
     let source: SourceInfo | null = null;
-    let last: PageInfo | null = null;
-    let stoppedByCap = false;
-    let stalled = false;
+    let complete = false;
+    const seen = new Set<string>();
 
     for (let index = 0; index < maxPages; index += 1) {
       const result = await fetchPage(next);
       source ??= result.source;
       pages.push(result.page);
-      collected.push(...result.items);
-      total ??= result.page.total;
-      last = result.page;
-
-      if (result.page.nextStart === null) break;
-      if (index === maxPages - 1) {
-        stoppedByCap = true;
-        break;
+      const before = collected.length;
+      for (const item of result.items) {
+        const key = keyOf(item);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        collected.push(item);
       }
-      if (result.page.nextStart === result.page.start) {
-        stalled = true;
+      const totalChanged = total !== null && result.page.total !== null && total !== result.page.total;
+      total ??= result.page.total;
+      const end = result.page.start + result.items.length;
+      const empty = result.items.length === 0;
+      if (totalChanged || (total !== null && (end > total || (empty && end < total)))) break;
+      if (!empty && collected.length === before) break;
+      if (empty || end === total) {
+        complete = true;
         break;
       }
       next = {
         page: result.page.page + 1,
-        start: result.page.nextStart,
+        start: end,
         limit: result.page.limit,
       };
     }
 
-    const seen = new Set<string>();
-    const items = collected.filter((item) => {
-      const key = keyOf(item);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
-    const complete = last !== null && last.nextStart === null && !stoppedByCap && !stalled ? true : pages.length === 0 ? null : false;
     return {
-      items,
+      items: collected,
       pages,
       total,
       complete,
-      truncated: complete === false,
+      truncated: !complete,
       source,
     };
   }
@@ -954,7 +952,6 @@ function pageInfo(returned: number, total: number | null, paging: { page: number
   let hasMore: boolean | null;
   if (total !== null) hasMore = end < total;
   else if (returned === 0) hasMore = false;
-  else if (returned < paging.limit) hasMore = false;
   else hasMore = null;
   return {
     page: paging.page,
