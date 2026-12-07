@@ -21,8 +21,14 @@ COPY --from=build /app/packages/client/dist ./packages/client/dist
 COPY --from=build /app/packages/mcp/package.json ./packages/mcp/package.json
 COPY --from=build /app/packages/mcp/dist ./packages/mcp/dist
 COPY --from=build /app/packages/mcp/fixtures ./packages/mcp/fixtures
+# Private state volume mount point; the named volume inherits this ownership,
+# so the non-root user can keep session, installation key and locks there.
+RUN mkdir -p /data && chown node:node /data
+ENV KITAPLUS_STATE_DIR=/data
 USER node
 HEALTHCHECK --interval=10s --timeout=3s --start-period=3s --start-interval=1s \
   CMD ["node", "-e", "const host = process.env.KITAPLUS_BIND_HOST === '::1' ? '[::1]' : '127.0.0.1'; fetch('http://' + host + ':' + (process.env.KITAPLUS_PORT ?? '3000') + '/healthz').then(r => { if (!r.ok) process.exitCode = 1; }).catch(() => { process.exitCode = 1; });"]
 ENTRYPOINT ["node", "/app/packages/mcp/dist/cli.js"]
-CMD ["fixture", "serve"]
+# Production is the default; the synthetic fixture service stays available as
+# an explicit command (`docker compose run --rm kitaplus-mcp fixture serve`).
+CMD ["serve", "http"]

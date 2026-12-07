@@ -9,7 +9,7 @@ export KITAPLUS_IMAGE="${tested_image:-kitaplus-mcp:smoke-${smoke_dir##*.}}"
 compose=(docker compose --project-name "kitaplus-smoke-$$" -f compose.yaml -f "$smoke_dir/compose.yaml")
 
 cleanup() {
-  "${compose[@]}" down --timeout 5
+  "${compose[@]}" down --timeout 5 --volumes
   if [[ -z "$tested_image" ]]; then
     docker image rm "$KITAPLUS_IMAGE" >/dev/null 2>&1 || true
   fi
@@ -25,6 +25,9 @@ services:
   kitaplus-mcp:
     ports:
       - "127.0.0.1::3000"
+    # The image defaults to the production endpoint; the smoke run keeps the
+    # fixture service explicit so the published test endpoint stays synthetic.
+    command: ["fixture", "serve"]
 YAML
 
 docker compose -f compose.yaml config --format json | node -e '

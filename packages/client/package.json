@@ -12,6 +12,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./prompter": {
+      "types": "./dist/prompter.d.ts",
+      "default": "./dist/prompter.js"
     }
   },
   "bin": {

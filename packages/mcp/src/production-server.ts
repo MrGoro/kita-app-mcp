@@ -3,8 +3,10 @@
  * docs/tool-schnittstelle.md (`kita_list_events`, `kita_find_messages`,
  * `kita_get_message`, `kita_get_attachment`) on top of the existing
  * CalendarService and MessageService, which stay the single source of business
- * logic. The factory is injectable and transport-agnostic so HTTP and stdio
- * surfaces can share it later; this slice adds no transport, CLI or wiring.
+ * logic. The factory is injectable and transport-agnostic: the production
+ * runtime (`production-runtime.ts`) wires it into the Streamable HTTP and
+ * stdio surfaces, and the CLI read commands reuse the same services and the
+ * projections below.
  *
  * Adapter rules:
  * - Inputs are snake_case per the documented interface and mapped to the
@@ -344,7 +346,7 @@ function projectWarning(warning: { code: string; message: string; action: string
   return warning;
 }
 
-function projectCalendarEvents(result: ListCalendarEventsResult) {
+export function projectCalendarEvents(result: ListCalendarEventsResult) {
   return {
     items: result.items.map((item) => ({
       // The source month page the entry was first seen on; the service
@@ -369,7 +371,7 @@ function projectCalendarEvents(result: ListCalendarEventsResult) {
   };
 }
 
-function projectFindMessages(result: FindMessagesResult) {
+export function projectFindMessages(result: FindMessagesResult) {
   return {
     hits: result.hits.map((hit) => ({
       ...projectCandidate(hit.candidate),
@@ -383,7 +385,7 @@ function projectFindMessages(result: FindMessagesResult) {
   };
 }
 
-function projectMessageDetail(result: GetMessageResult) {
+export function projectMessageDetail(result: GetMessageResult) {
   return {
     source: result.source,
     title: result.title,
@@ -403,7 +405,7 @@ function projectMessageDetail(result: GetMessageResult) {
   };
 }
 
-function projectAttachmentMetadata(result: GetAttachmentResult) {
+export function projectAttachmentMetadata(result: GetAttachmentResult) {
   return {
     source: result.source,
     filename: result.filename,

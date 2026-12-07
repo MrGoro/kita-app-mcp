@@ -13,8 +13,17 @@ services:
       KITAPLUS_BIND_HOST: "0.0.0.0"
       KITAPLUS_MCP_HOSTS: kitaplus-mcp
       KITAPLUS_MCP_TOKEN_FILE: /run/secrets/mcp_token
+    # Private local state (session, installation key, locks) owned by the
+    # image's non-root user; it survives container replacement.
+    volumes:
+      - kitaplus-state:/data
     secrets:
       - mcp_token
+
+# No host port is published by default; reach the service inside the compose
+# network or publish a loopback port explicitly in an override file.
+volumes:
+  kitaplus-state:
 
 secrets:
   mcp_token:

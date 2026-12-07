@@ -6,12 +6,12 @@ Der [Arbeitsvertrag für den Mitteilungsdienst](implementierung/09-mitteilungsdi
 
 | MCP-Tool | CLI-Entsprechung | Eingabe | Ergebnis |
 |---|---|---|---|
-| `kita_list_events` | `kitaplus events` | `from`, `to` als lokale Datumswerte und optional `type` mit `event`, `closure` oder `holiday` | Termine, Schließtage und Feiertage mit Titel, Beginn, Ende, Ganztagsstatus und Quelle. |
-| `kita_find_messages` | `kitaplus messages` | Optional `query`, `has_attachments`, `source` mit `board`, `inbox` oder `all` sowie `from`, `to`, `limit` und `cursor` | Titel, Datum, Quellenreferenz, Zuordnung soweit verfügbar, strukturierte Rückmeldung/Frist und Anhangsliste. Bei Stichwortsuche zusätzlich geprüfte Felder und die Felder, in denen der Begriff vorkam. |
-| `kita_get_message` | `kitaplus message` | `message_ref` aus einem Listentreffer, optional `cursor` für die Fortsetzung | Volltext in Klartext, Angaben aus der Liste und zugehörige Anhänge. Bei sehr langen Inhalten Teilgrenzen mit Fortsetzung. |
-| `kita_get_attachment` | `kitaplus attachment download` | `message_ref`, `attachment_ref` | Unveränderte Datei als binärer Inhalt für den Host. Strukturierte Metadaten enthalten Dateiname, MIME-Typ, Größe und den Bezug zur Mitteilung. |
+| `kita_list_events` | `kitaplus-mcp events` | `from`, `to` als lokale Datumswerte und optional `type` mit `event`, `closure` oder `holiday` | Termine, Schließtage und Feiertage mit Titel, Beginn, Ende, Ganztagsstatus und Quelle. |
+| `kita_find_messages` | `kitaplus-mcp messages` | Optional `query`, `has_attachments`, `source` mit `board`, `inbox` oder `all` sowie `from`, `to`, `limit` und `cursor` | Titel, Datum, Quellenreferenz, Zuordnung soweit verfügbar, strukturierte Rückmeldung/Frist und Anhangsliste. Bei Stichwortsuche zusätzlich geprüfte Felder und die Felder, in denen der Begriff vorkam. |
+| `kita_get_message` | `kitaplus-mcp message` | `message_ref` aus einem Listentreffer, optional `cursor` für die Fortsetzung | Volltext in Klartext, Angaben aus der Liste und zugehörige Anhänge. Bei sehr langen Inhalten Teilgrenzen mit Fortsetzung. |
+| `kita_get_attachment` | `kitaplus-mcp attachment download` | `message_ref`, `attachment_ref` | Unveränderte Datei als binärer Inhalt für den Host. Strukturierte Metadaten enthalten Dateiname, MIME-Typ, Größe und den Bezug zur Mitteilung. |
 
-`kitaplus login` und `kitaplus status` sind lokale Verwaltungsbefehle. Ein lokaler Download schreibt an einen vom Nutzer gewählten Pfad. Die MCP-Tools nehmen Referenzen aus sichtbaren Nachrichten an.
+`kitaplus-mcp login` und `kitaplus-mcp status` sind lokale Verwaltungsbefehle. Ein lokaler Download schreibt an einen vom Nutzer gewählten Pfad. Die MCP-Tools nehmen Referenzen aus sichtbaren Nachrichten an.
 
 ## Ein- und Ausgaben
 

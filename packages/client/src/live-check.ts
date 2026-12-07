@@ -3,8 +3,8 @@ import { chmod, lstat, mkdir, open } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { createTerminalPrompter, TerminalRequiredError } from "./prompter.js";
 import {
   FileSessionStore,
   KitaPlusClient,
@@ -57,7 +57,8 @@ interface YearMonth {
   month: number;
 }
 
-class TerminalRequiredError extends Error {}
+export { createTerminalPrompter, TerminalRequiredError };
+export type { PrompterIO, TerminalPrompterStreams } from "./prompter.js";
 
 const BERLIN_TIME_ZONE = "Europe/Berlin";
 
@@ -385,64 +386,6 @@ function redactedCode(error: unknown): string {
     return `${error.code}${reason}${status}`;
   }
   return "unexpected";
-}
-
-export interface TerminalPrompterStreams {
-  input?: NodeJS.ReadableStream & { isTTY?: boolean };
-  output?: NodeJS.WritableStream & { isTTY?: boolean };
-}
-
-/**
- * The actual terminal prompter used by the CLI. Password and one-time-code characters are
- * suppressed through readline's output hook and are never written to the output stream.
- */
-export function createTerminalPrompter(streams: TerminalPrompterStreams = {}): LiveCheckIO {
-  const input = streams.input ?? process.stdin;
-  const output = streams.output ?? process.stdout;
-  if (!input.isTTY) {
-    const requireTerminal = async (): Promise<string> => { throw new TerminalRequiredError(); };
-    return {
-      prompt: requireTerminal,
-      promptHidden: requireTerminal,
-      output: (line) => output.write(`${line}\n`),
-    };
-  }
-  const rl = createInterface({
-    input,
-    output,
-    terminal: true,
-  });
-  let muted = false;
-  const writeOutput = (text: string) => {
-    if (!muted) output.write(text);
-  };
-  // Node's internal readline output hook is verified by the CLI pseudo-terminal test.
-  (rl as unknown as { _writeToOutput?: (text: string) => void })._writeToOutput = writeOutput;
-
-  return {
-    prompt(label: string): Promise<string> {
-      return new Promise((resolve) => {
-        rl.question(label, (answer) => resolve(answer));
-      });
-    },
-    promptHidden(label: string): Promise<string> {
-      output.write(label);
-      muted = true;
-      return new Promise((resolve) => {
-        rl.question("", (answer) => {
-          muted = false;
-          output.write("\n");
-          resolve(answer);
-        });
-      });
-    },
-    output(line: string): void {
-      output.write(`${line}\n`);
-    },
-    close(): void {
-      rl.close();
-    },
-  };
 }
 
 function defaultSessionPath(): string {
