@@ -265,12 +265,24 @@ export interface AccountIdentity {
 
 export interface MealOrderRequest {
   childId: number;
+  /**
+   * The child's KitaPlus external id (`idExtern` from the parent app child list). Used only to
+   * select the matching `data` row; it is never sent as a query parameter.
+   */
+  childExternalId: number;
   parentAccountId: number;
   /** Start day as `YYYY-MM-DD`. */
   from: string;
   /** End day as `YYYY-MM-DD`. */
   to: string;
 }
+
+/**
+ * How KitaPlus reported a variant's booking:
+ * `booked` = a `bestellung` record was sent, `none` = `bestellung` was an explicit null,
+ * `unknown` = the field is absent. Absence is never read as proof that nothing is booked.
+ */
+export type MealBookingState = "booked" | "none" | "unknown";
 
 export interface MealBooking {
   /** `false` = active booking, `true` = canceled. null = KitaPlus gave no usable flag. */
@@ -285,8 +297,9 @@ export interface MealVariant {
   price: string | null;
   isOrderable: boolean | null;
   isCancellable: boolean | null;
-  /** null when the variant carries no `bestellung`, which means nothing is booked. */
+  /** The booking record, or null. `bookingState` tells booked, none (explicit null) and unknown (absent) apart. */
   booking: MealBooking | null;
+  bookingState: MealBookingState;
   raw: Readonly<Record<string, unknown>>;
 }
 
@@ -295,19 +308,26 @@ export interface MealType {
   name: string | null;
   isOrderable: boolean | null;
   isCancellable: boolean | null;
+  /** Empty only for an explicit null or empty `varianten`; a missing field is an error. */
   variants: MealVariant[];
   raw: Readonly<Record<string, unknown>>;
 }
 
 export interface MealDay {
-  /** Raw KitaPlus day value, for example `2026-06-11T00:00:00`. No timezone conversion. */
+  /** Strict `YYYY-MM-DD` day, normalized from wire values such as `2026-06-11T00:00:00`. null without `datum`. */
   date: string | null;
+  /** Empty only for an explicit null or empty `mahlzeitArten` (no offers); a missing field is an error. */
   mealTypes: MealType[];
   raw: Readonly<Record<string, unknown>>;
 }
 
 export interface MealOrderData {
   days: MealDay[];
+  /**
+   * The original `data` row selected by exact `kindKitaPlusId` match, for later stages that read
+   * account ids and opaque signed fields. null only for legitimately empty `data`.
+   */
+  row: Readonly<Record<string, unknown>> | null;
   source: SourceInfo;
 }
 

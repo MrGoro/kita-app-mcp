@@ -10,6 +10,7 @@ import type {
   InboxMessage,
   MealAccount,
   MealBooking,
+  MealBookingState,
   MealDay,
   MealType,
   MealVariant,
@@ -129,15 +130,45 @@ export function parseAttachmentList(
 }
 
 /**
- * Meal plan and booking status per day. Only the first `data[]` entry is read, as the pinned
- * reference client does; an empty `data` is a valid result without bookings.
+ * Meal plan and booking status per day. KitaPlus returns one `data` row per child; the row whose
+ * `kindKitaPlusId` equals `childExternalId` is selected exactly — never the first row, never by
+ * `kindId` — because the pinned fixtures show these are distinct id spaces. Zero or multiple
+ * matches fail closed as an unexpected response; an empty `data` is a valid result without bookings.
  */
-export function parseMealOrderData(body: Record<string, unknown>, context: ParseContext): MealDay[] {
+export function parseMealOrderData(
+  body: Record<string, unknown>,
+  childExternalId: number,
+  context: ParseContext,
+): { days: MealDay[]; row: Record<string, unknown> | null } {
   const data = requiredArray(body.data, context, "data");
-  if (data.length === 0) return [];
-  const entry = requiredRecord(data[0], context, "data[0]");
-  const days = optionalArray(entry.tage, context, "data[0].tage");
-  return days.map((value, index) => parseMealDay(value, context, `data[0].tage[${index}]`));
+  if (data.length === 0) return { days: [], row: null };
+  const matches: Array<{ index: number; row: Record<string, unknown> }> = [];
+  for (let index = 0; index < data.length; index += 1) {
+    const row = requiredRecord(data[index], context, `data[${index}]`);
+    if (row.kindKitaPlusId === childExternalId) matches.push({ index, row });
+  }
+  const selected = matches[0];
+  if (!selected) {
+    throw new UnexpectedResponseError(
+      context.endpoint,
+      context.status,
+      "data contains no row whose kindKitaPlusId matches the requested child.",
+    );
+  }
+  if (matches.length > 1) {
+    throw new UnexpectedResponseError(
+      context.endpoint,
+      context.status,
+      "data contains more than one row whose kindKitaPlusId matches the requested child.",
+    );
+  }
+  const { index, row } = selected;
+  const path = `data[${index}]`;
+  const days = optionalArray(row.tage, context, `${path}.tage`);
+  return {
+    row,
+    days: days.map((value, dayIndex) => parseMealDay(value, context, `${path}.tage[${dayIndex}]`)),
+  };
 }
 
 export function parseMealAccounts(body: Record<string, unknown>, context: ParseContext): MealAccount[] {
@@ -155,17 +186,61 @@ export function parseMealAccounts(body: Record<string, unknown>, context: ParseC
 
 function parseMealDay(value: unknown, context: ParseContext, path: string): MealDay {
   const day = requiredRecord(value, context, path);
-  const mealTypes = optionalArray(day.mahlzeitArten, context, `${path}.mahlzeitArten`);
+  const meals = offersArray(day.mahlzeitArten, context, `${path}.mahlzeitArten`);
   return {
-    date: optionalString(day.datum, context, `${path}.datum`),
-    mealTypes: mealTypes.map((meal, index) => parseMealType(meal, context, `${path}.mahlzeitArten[${index}]`)),
+    date: parseWireDate(day.datum, context, `${path}.datum`),
+    mealTypes: meals.map((meal, index) => parseMealType(meal, context, `${path}.mahlzeitArten[${index}]`)),
     raw: day,
   };
 }
 
+/**
+ * An explicit null or empty list means KitaPlus reported no offers for this day or meal type.
+ * A missing field is not proof of no offers and stays a schema error.
+ */
+function offersArray(value: unknown, context: ParseContext, path: string): unknown[] {
+  if (value === null) return [];
+  return requiredArray(value, context, path);
+}
+
+/**
+ * A wire day value as `YYYY-MM-DD` or `YYYY-MM-DDT00:00:00`, normalized to the strict existing
+ * date. Missing or null stays null; anything else is unexpected, never guessed.
+ */
+function parseWireDate(value: unknown, context: ParseContext, path: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new UnexpectedResponseError(context.endpoint, context.status, `${path} must be a string.`);
+  }
+  const match = /^(\d{4}-\d{2}-\d{2})(?:T00:00:00)?$/.exec(value);
+  const day = match ? match[1] : undefined;
+  if (!day || !isExistingCalendarDate(day)) {
+    throw new UnexpectedResponseError(
+      context.endpoint,
+      context.status,
+      `${path} must be a date as YYYY-MM-DD or YYYY-MM-DDT00:00:00.`,
+    );
+  }
+  return day;
+}
+
+/**
+ * Exact Gregorian calendar check for a `YYYY-MM-DD` string. Avoids the `Date.UTC` pitfall where
+ * years 0001–0099 map to 1901–1999, so the accepted range really is 0001–9999.
+ */
+export function isExistingCalendarDate(value: string): boolean {
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(5, 7));
+  const day = Number(value.slice(8, 10));
+  if (year < 1 || year > 9999 || month < 1 || month > 12) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day >= 1 && day <= (daysInMonth[month - 1] ?? 0);
+}
+
 function parseMealType(value: unknown, context: ParseContext, path: string): MealType {
   const mealType = requiredRecord(value, context, path);
-  const variants = optionalArray(mealType.varianten, context, `${path}.varianten`);
+  const variants = offersArray(mealType.varianten, context, `${path}.varianten`);
   return {
     id: optionalNumber(mealType.id, context, `${path}.id`),
     name: optionalString(mealType.name, context, `${path}.name`),
@@ -180,24 +255,37 @@ function parseMealType(value: unknown, context: ParseContext, path: string): Mea
 
 function parseMealVariant(value: unknown, context: ParseContext, path: string): MealVariant {
   const variant = requiredRecord(value, context, path);
+  const { booking, bookingState } = parseMealBooking(variant.bestellung, context, `${path}.bestellung`);
   return {
     id: optionalNumber(variant.id, context, `${path}.id`),
     name: optionalString(variant.name, context, `${path}.name`),
     price: optionalDecimal(variant.preis, context, `${path}.preis`),
     isOrderable: optionalBoolean(variant.istBestellbar, context, `${path}.istBestellbar`),
     isCancellable: optionalBoolean(variant.istAbbestellbar, context, `${path}.istAbbestellbar`),
-    booking: parseMealBooking(variant.bestellung, context, `${path}.bestellung`),
+    booking,
+    bookingState,
     raw: variant,
   };
 }
 
-/** A missing or null `bestellung` means nothing is booked; it is never turned into a booking. */
-function parseMealBooking(value: unknown, context: ParseContext, path: string): MealBooking | null {
-  const booking = optionalRecord(value);
-  if (!booking) return null;
+/**
+ * A `bestellung` record is projected with `requiredRecord`; a corrupt value is never dropped.
+ * An explicit null stays the distinct `none` state; an absent field stays `unknown`.
+ */
+function parseMealBooking(
+  value: unknown,
+  context: ParseContext,
+  path: string,
+): { booking: MealBooking | null; bookingState: MealBookingState } {
+  if (value === undefined) return { booking: null, bookingState: "unknown" };
+  if (value === null) return { booking: null, bookingState: "none" };
+  const booking = requiredRecord(value, context, path);
   return {
-    isCancelled: optionalBoolean(booking.istAbbestellt, context, `${path}.istAbbestellt`),
-    raw: booking,
+    booking: {
+      isCancelled: optionalBoolean(booking.istAbbestellt, context, `${path}.istAbbestellt`),
+      raw: booking,
+    },
+    bookingState: "booked",
   };
 }
 

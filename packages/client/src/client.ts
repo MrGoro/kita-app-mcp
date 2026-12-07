@@ -21,6 +21,7 @@ import {
 import { FetchTransport } from "./transport.js";
 import type { HttpResponse, HttpTransport } from "./transport.js";
 import {
+  isExistingCalendarDate,
   parseAccount,
   parseBoardList,
   parseCalendarList,
@@ -351,13 +352,28 @@ export class KitaPlusClient {
   }
 
   /**
-   * Meal plan and booking status per day for one child. Only the first `data[]` entry is read,
-   * as the pinned reference client does. Days, meal types and variants keep their KitaPlus
-   * values; a variant without `bestellung` stays without a booking.
+   * Meal plan and booking status per day for one child.
+   *
+   * KitaPlus answers with one `data` row per child. The row whose `kindKitaPlusId` equals
+   * `childExternalId` (the child's `idExtern`) is selected by exact match — never the first row,
+   * never by `kindId` — because the pinned fixtures prove these are distinct id spaces (child.id
+   * 9072, idExtern 9089, row kindId 9090, row kindKitaPlusId 9089). `childExternalId` is used for
+   * row selection only: the query keeps the documented keys, including `kindId = childId`, and
+   * never carries the external id. Zero or multiple matches fail closed as an
+   * `UnexpectedResponseError`; empty `data` is a legitimate empty result with `row: null`.
+   *
+   * The selected original row is returned as `row` so later write stages can read account ids and
+   * opaque signed fields. Days carry normalized strict `YYYY-MM-DD` dates; variants keep
+   * `booking`/`bookingState` (`booked`, `none` for an explicit null, `unknown` for an absent
+   * field). Days and meal types with an explicit null or empty offer list are empty, while a
+   * missing offer field is rejected as an unexpected response.
    */
   async getMealOrderData(request: MealOrderRequest): Promise<MealOrderData> {
     if (!Number.isInteger(request.childId) || request.childId <= 0) {
       throw new KitaPlusConfigError("childId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.childExternalId) || request.childExternalId <= 0) {
+      throw new KitaPlusConfigError("childExternalId must be a positive integer.");
     }
     if (!Number.isInteger(request.parentAccountId) || request.parentAccountId <= 0) {
       throw new KitaPlusConfigError("parentAccountId must be a positive integer.");
@@ -376,7 +392,8 @@ export class KitaPlusClient {
       ignoriereSchliesstage: 1,
     };
     const { body, source } = await this.#authorizedJson(path, query, this.#maxJsonResponseBytes);
-    return { days: parseMealOrderData(body, { endpoint: path, status: 200 }), source };
+    const parsed = parseMealOrderData(body, request.childExternalId, { endpoint: path, status: 200 });
+    return { ...parsed, source };
   }
 
   /**
@@ -1027,25 +1044,10 @@ function validateYearMonth(year: number, month: number): void {
   }
 }
 
-/** A strict `YYYY-MM-DD` calendar date. Anything else is a caller error, not a KitaPlus problem. */
+/** A strict, existing `YYYY-MM-DD` calendar date. Anything else is a caller error, not a KitaPlus problem. */
 function strictDateOnly(value: string, label: string): string {
-  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-    throw new KitaPlusConfigError(`${label} must be a date in YYYY-MM-DD form.`);
-  }
-  const parts = value.split("-");
-  const year = Number(parts[0]);
-  const month = Number(parts[1]);
-  const day = Number(parts[2]);
-  if (year < 1 || year > 9999) {
-    throw new KitaPlusConfigError(`${label} must be a date in YYYY-MM-DD form.`);
-  }
-  const date = new Date(Date.UTC(year, month - 1, day));
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day
-  ) {
-    throw new KitaPlusConfigError(`${label} is not an existing calendar date.`);
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || !isExistingCalendarDate(value)) {
+    throw new KitaPlusConfigError(`${label} must be an existing calendar date in YYYY-MM-DD form.`);
   }
   return value;
 }

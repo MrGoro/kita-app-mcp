@@ -559,13 +559,27 @@ test("the request log contains only documented GETs and auth POSTs", async () =>
   assert.equal(transport.posts.length, 1, "only the refresh POST is expected here");
 });
 
-test("meal orders request the exact documented query and keep active, canceled and unknown states apart", async () => {
+test("meal orders select the data row by exact kindKitaPlusId match, never by order or kindId", async () => {
   const { client, transport } = clientWith(() =>
     jsonResponse({
       success: true,
       data: [
         {
+          kindId: 9111,
+          kindKitaPlusId: 9088,
+          verpflegungskonto: { id: 9086, istAktiv: true, kontostand: "10.00" },
+          tage: [
+            {
+              datum: "2026-06-11T00:00:00",
+              mahlzeitArten: [
+                { id: 9999, name: "Falsches Kind", varianten: [{ id: 9998, name: "nicht zeigen" }] },
+              ],
+            },
+          ],
+        },
+        {
           kindId: 9090,
+          kindKitaPlusId: 9089,
           verpflegungskonto: { id: 9087, istAktiv: true, kontostand: "25.00" },
           tage: [
             {
@@ -603,11 +617,13 @@ test("meal orders request the exact documented query and keep active, canceled a
                       bestellung: { id: 9101, datum: "2026-06-11" },
                     },
                     { id: 9097, name: "Obst", bestellung: null },
+                    { id: 9098, name: "Kuchen" },
                   ],
                 },
               ],
             },
-            { datum: "2026-06-16" },
+            { datum: "2026-06-16", mahlzeitArten: null },
+            { datum: "2026-06-17", mahlzeitArten: [] },
           ],
         },
       ],
@@ -615,7 +631,8 @@ test("meal orders request the exact documented query and keep active, canceled a
   );
 
   const result = await client.getMealOrderData({
-    childId: 9090,
+    childId: 9072,
+    childExternalId: 9089,
     parentAccountId: 9087,
     from: "2026-06-11",
     to: "2026-06-30",
@@ -625,59 +642,115 @@ test("meal orders request the exact documented query and keep active, canceled a
   assert.equal(transport.gets[0].method, "GET");
   assert.equal(new URL(transport.gets[0].url).pathname, "/vpp/bestelldaten");
   assert.deepEqual(queryOf(transport.gets[0]), {
-    kindId: "9090",
+    kindId: "9072",
     elternkontoId: "9087",
     startdatum: "2026-06-11",
     enddatum: "2026-06-30",
     ignoriereSchliesstage: "1",
   });
+  assert.equal(
+    "kindKitaPlusId" in queryOf(transport.gets[0]),
+    false,
+    "the external id is used for selection only and never sent",
+  );
   assert.equal(result.source.endpoint, "/vpp/bestelldaten");
   assert.equal(result.source.query.ignoriereSchliesstage, 1);
 
-  assert.equal(result.days.length, 2);
-  assert.equal(result.days[0].date, "2026-06-11T00:00:00");
+  assert.equal(result.row.kindKitaPlusId, 9089, "the selected original row is kept as raw");
+  assert.equal(result.row.kindId, 9090, "the row keeps its own kindId, which is not the query kindId");
+  assert.equal(result.row.verpflegungskonto.id, 9087, "the row keeps account data for later stages");
+
+  assert.equal(result.days.length, 3, "days come from the matching row, not the first one");
+  assert.equal(result.days[0].date, "2026-06-11", "T00:00:00 wire values normalize to a strict date");
+  assert.equal(result.days[0].raw.datum, "2026-06-11T00:00:00", "raw keeps the wire value");
   const variants = result.days[0].mealTypes[0].variants;
   assert.equal(result.days[0].mealTypes[0].name, "Mittagessen");
+  assert.equal(variants[0].bookingState, "booked");
   assert.equal(variants[0].booking.isCancelled, false, "istAbbestellt false is an active booking");
+  assert.equal(variants[1].bookingState, "booked");
   assert.equal(variants[1].booking.isCancelled, true, "istAbbestellt true is a canceled booking");
+  assert.equal(variants[2].bookingState, "booked");
   assert.equal(variants[2].booking.isCancelled, null, "a bestellung without the flag stays unknown");
-  assert.equal(variants[3].booking, null, "a null bestellung is no booking");
+  assert.equal(variants[3].bookingState, "none", "an explicit null bestellung is the none state");
+  assert.equal(variants[3].booking, null);
+  assert.equal(variants[4].bookingState, "unknown", "an absent bestellung is unknown, not proof of none");
+  assert.equal(variants[4].booking, null);
   assert.equal(variants[0].price, "3.85");
   assert.equal(variants[0].name, "Nudeln");
   assert.equal(variants[0].raw.bestellung.bestellDatum, "2026-06-06T19:08:55");
   assert.equal(variants[1].isOrderable, null, "unobserved optional fields stay null");
-  assert.equal(variants[3].price, null);
+  assert.equal(variants[4].price, null);
   assert.equal("currency" in variants[0], false, "no currency is synthesized");
   assert.equal(result.days[1].date, "2026-06-16");
-  assert.deepEqual(result.days[1].mealTypes, []);
+  assert.deepEqual(result.days[1].mealTypes, [], "an explicit null mahlzeitArten means no offers");
+  assert.equal(result.days[2].date, "2026-06-17");
+  assert.deepEqual(result.days[2].mealTypes, [], "an empty mahlzeitArten list means no offers");
 });
 
-test("meal orders without data or without tage are valid, empty results", async () => {
-  const cases = [
-    { data: [] },
-    { data: [{ kindId: 1 }] },
-    { data: [{ kindId: 1, tage: null }] },
-  ];
-  for (const body of cases) {
-    const { client } = clientWith(() => jsonResponse({ success: true, data: body.data }));
-    const result = await client.getMealOrderData({
-      childId: 1,
-      parentAccountId: 2,
-      from: "2026-06-01",
-      to: "2026-06-07",
-    });
-    assert.deepEqual(result.days, []);
-  }
+test("meal order selection needs exactly one matching row and fails safely otherwise", async () => {
+  const request = {
+    childId: 9072,
+    childExternalId: 9089,
+    parentAccountId: 9087,
+    from: "2026-06-01",
+    to: "2026-06-07",
+  };
+
+  const empty = clientWith(() => jsonResponse({ success: true, data: [] }));
+  const emptyResult = await empty.client.getMealOrderData(request);
+  assert.deepEqual(emptyResult.days, []);
+  assert.equal(emptyResult.row, null, "legitimately empty data has no row");
+
+  const noMatch = clientWith(() =>
+    jsonResponse({
+      success: true,
+      data: [
+        { kindId: 9111, kindKitaPlusId: 9088, tage: [] },
+        { kindId: 9112, kindKitaPlusId: "9089", tage: [] },
+      ],
+    }),
+  );
+  await assert.rejects(
+    noMatch.client.getMealOrderData(request),
+    (error) =>
+      error instanceof UnexpectedResponseError &&
+      /no row whose kindKitaPlusId matches/.test(error.message),
+    "a different or type-mismatched external id never matches, not even by order",
+  );
+
+  const duplicates = clientWith(() =>
+    jsonResponse({
+      success: true,
+      data: [
+        { kindId: 9113, kindKitaPlusId: 9089, tage: [] },
+        { kindId: 9114, kindKitaPlusId: 9089, tage: [] },
+      ],
+    }),
+  );
+  await assert.rejects(
+    duplicates.client.getMealOrderData(request),
+    (error) =>
+      error instanceof UnexpectedResponseError && /more than one row/.test(error.message),
+  );
 });
 
 test("meal order input is validated before any request leaves the client", async () => {
-  const valid = { childId: 1, parentAccountId: 2, from: "2026-06-01", to: "2026-06-07" };
+  const valid = {
+    childId: 9072,
+    childExternalId: 9089,
+    parentAccountId: 9087,
+    from: "2026-06-01",
+    to: "2026-06-07",
+  };
   const invalid = [
     { ...valid, childId: 0 },
     { ...valid, childId: 1.5 },
+    { ...valid, childExternalId: 0 },
+    { ...valid, childExternalId: 2.5 },
     { ...valid, parentAccountId: -3 },
     { ...valid, from: "2026-6-1" },
     { ...valid, from: "2026-02-30" },
+    { ...valid, from: "0001-02-29" },
     { ...valid, from: "2026-06-01T00:00:00" },
     { ...valid, to: "2026-05-31" },
   ];
@@ -692,8 +765,29 @@ test("meal order input is validated before any request leaves the client", async
   }
 });
 
+test("meal order input accepts the whole 0001-9999 year range without Date.UTC shifting", async () => {
+  for (const from of ["0001-01-01", "0099-12-31", "0004-02-29"]) {
+    const { client } = clientWith(() => jsonResponse({ success: true, data: [] }));
+    const result = await client.getMealOrderData({
+      childId: 9072,
+      childExternalId: 9089,
+      parentAccountId: 9087,
+      from,
+      to: from,
+    });
+    assert.deepEqual(result.days, []);
+  }
+});
+
 test("malformed meal order responses produce typed errors", async () => {
-  const valid = { childId: 1, parentAccountId: 2, from: "2026-06-01", to: "2026-06-07" };
+  const valid = {
+    childId: 9072,
+    childExternalId: 9089,
+    parentAccountId: 9087,
+    from: "2026-06-01",
+    to: "2026-06-07",
+  };
+  const day = (fields) => ({ kindKitaPlusId: 9089, tage: [fields] });
   const cases = [
     {
       body: { data: {} },
@@ -706,12 +800,56 @@ test("malformed meal order responses produce typed errors", async () => {
         error instanceof UnexpectedResponseError && /data\[0\] must be an object/.test(error.message),
     },
     {
-      body: { data: [{ tage: { not: "an array" } }] },
+      body: { data: [{ kindKitaPlusId: 9089, tage: { not: "an array" } }] },
       check: (error) =>
         error instanceof UnexpectedResponseError && /data\[0\]\.tage must be an array/.test(error.message),
     },
     {
-      body: { data: [{ tage: [{ datum: "2026-06-01", mahlzeitArten: [{ varianten: [{ bestellung: { istAbbestellt: "ja" } }] }] }] }] },
+      body: { data: [day({ datum: "11.06.2026", mahlzeitArten: [] })] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError &&
+        /data\[0\]\.tage\[0\]\.datum must be a date as YYYY-MM-DD/.test(error.message),
+    },
+    {
+      body: { data: [day({ datum: "2026-02-30T00:00:00", mahlzeitArten: [] })] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError &&
+        /data\[0\]\.tage\[0\]\.datum must be a date as YYYY-MM-DD/.test(error.message),
+    },
+    {
+      body: { data: [day({ datum: "2026-06-01" })] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError &&
+        /data\[0\]\.tage\[0\]\.mahlzeitArten must be an array/.test(error.message),
+    },
+    {
+      body: { data: [day({ datum: "2026-06-01", mahlzeitArten: [{ id: 1 }] })] },
+      check: (error) =>
+        error instanceof UnexpectedResponseError &&
+        /mahlzeitArten\[0\]\.varianten must be an array/.test(error.message),
+    },
+    {
+      body: {
+        data: [
+          day({
+            datum: "2026-06-01",
+            mahlzeitArten: [{ varianten: [{ id: 2, bestellung: "ja" }] }],
+          }),
+        ],
+      },
+      check: (error) =>
+        error instanceof UnexpectedResponseError &&
+        /bestellung must be an object/.test(error.message),
+    },
+    {
+      body: {
+        data: [
+          day({
+            datum: "2026-06-01",
+            mahlzeitArten: [{ varianten: [{ bestellung: { istAbbestellt: "ja" } }] }],
+          }),
+        ],
+      },
       check: (error) =>
         error instanceof UnexpectedResponseError &&
         /data\[0\]\.tage\[0\]\.mahlzeitArten\[0\]\.varianten\[0\]\.bestellung\.istAbbestellt must be a boolean/.test(

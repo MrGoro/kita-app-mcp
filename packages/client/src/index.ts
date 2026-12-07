@@ -59,6 +59,7 @@ export {
   type MealAccount,
   type MealAccountsResult,
   type MealBooking,
+  type MealBookingState,
   type MealDay,
   type MealOrderData,
   type MealOrderRequest,
