@@ -8,8 +8,8 @@ Die erste Version soll Termine, Schließtage, Schwarzes Brett, persönliches Pos
 |---|---|---|---|
 | P0 | Repository, Workspaces und lokale Prüfkommandos | Plan | Lokal umgesetzt. |
 | P1 | Synthetischer Nachweis für Originaldateien in ChatGPT | P0, Infrastruktur I1 | Bytegenaue MCP-Übertragung und lokale Envelope-Grenze geprüft. Web und mobil offen; [Prüfprotokoll](07-p1-i1-pruefprotokoll.md) vorbereitet. |
-| P2 | KitaPlus-Sitzung, Transport und interaktive Anmeldung | P0 | Nächstes Implementierungspaket neben I1. |
-| P3 | Kalender und Nachrichten inklusive Referenzen und Originaldownload | P2 | Geplant. |
+| P2 | KitaPlus-Sitzung, Transport und interaktive Anmeldung | P0 | Bibliothek und lokale Kontoprobe synthetisch geprüft. Kontoabgleich und produktive CLI offen. |
+| P3 | Kalender und Nachrichten inklusive Referenzen und Originaldownload | P2 | Lese-Endpunkte des Clients und fachlicher Kalenderdienst synthetisch geprüft. Nachrichtensuche, Referenzauflösung und produktive Dateiübergabe offen. |
 | P4 | CLI und produktiver MCP-Adapter | P3, für Originaldateien Ergebnis aus P1 | Geplant. |
 | P5 | Container, Compose und CI-Prüfung | P0, für die vollständige Abnahme P4 | GitHub Actions baut und testet den Container und veröffentlicht den geprüften Entwicklungsstand auf GHCR. Sitzungsbetrieb folgt mit P4. |
 | P6 | Private Inbetriebnahme und Release-Kandidat | P1, P4, P5, Infrastruktur I2–I3 | Geplant. |

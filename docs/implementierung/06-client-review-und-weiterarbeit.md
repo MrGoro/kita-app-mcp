@@ -1,5 +1,7 @@
 # Review des API-Clients und nächste Arbeitspakete
 
+Dieses Dokument hält die Befunde und ursprünglichen Arbeitsaufträge zu `f5dc98b` fest. Den Stand nach der Umsetzung und dem Integrationsreview beschreibt [08 – Integrationsreview](08-integrationsreview.md).
+
 Geprüfter Kandidat ist `f5dc98b` auf `feat/api-client`. Mit Node `26.14.0` und npm `12.2.3` waren `npm ci`, Typprüfung und 78 Repository-Tests grün. Der gepackte Client ließ sich in einem frischen Verzeichnis installieren und importieren. Dort waren auch die Typprüfung des Beispiels und der Hilfeaufruf des CLI-Befehls erfolgreich. Die Client-Suite hat 75 Tests, 90,41 % Zeilen- und 80,38 % Zweigabdeckung. Vier öffentlich verfügbare, anonymisierte HA-Antworten für Kalender, Brett, Postfach und Kinder ließen sich über die öffentliche Client-Schnittstelle einlesen. Der Test mit dem eigenen Konto und die ChatGPT-Abnahme stehen aus. [Referenz-Fixtures](https://github.com/dbl-mm/ha-kitaplus/tree/2b6e47fdf048384211e6327dc857bed808534cbd/tests/fixtures)
 
 ## Reviewbefunde
