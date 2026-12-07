@@ -11,6 +11,7 @@ export {
   AttachmentInvalidError,
   AttachmentTooLargeError,
   AttachmentUnavailableError,
+  InvalidInputError,
   KitaPlusConfigError,
   KitaPlusError,
   LoginRejectedError,

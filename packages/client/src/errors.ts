@@ -9,6 +9,7 @@
 
 export type KitaPlusErrorCode =
   | "config"
+  | "invalid-input"
   | "transport"
   | "timeout"
   | "response-too-large"
@@ -53,6 +54,13 @@ export class KitaPlusError extends Error {
 export class KitaPlusConfigError extends KitaPlusError {
   constructor(message: string) {
     super("config", message);
+  }
+}
+
+/** Caller input that violates a documented domain boundary, for example a calendar window. */
+export class InvalidInputError extends KitaPlusError {
+  constructor(message: string) {
+    super("invalid-input", message);
   }
 }
 
