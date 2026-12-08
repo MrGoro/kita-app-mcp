@@ -12,8 +12,11 @@
  * shared F3 key (`deriveChildReferenceKey`/`childLedgerReference`), so an
  * absence and a meal booking for the same verified parent/child/facility
  * overlap in the ledger even though their public child references live in
- * distinct namespaces. Public references of this service use their own key
- * namespace.
+ * distinct namespaces. Public child references additionally carry the
+ * canonical meal read reference (`kita_list_meal_bookings` lists exactly it,
+ * derived through the shared `meal-reference-keys` helper), so the read-to-
+ * write handoff selects the same child; legacy booking and variant
+ * references keep this service's own key namespace.
  *
  * No write happens on an existing active meal (reported directly instead),
  * an unverified cancellation, unclear eligibility, an unclear required
@@ -41,6 +44,7 @@ import type {
 } from "kitaplus-client";
 import { ApprovalError, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
 import { childLedgerReference, deriveChildReferenceKey } from "./absence-service.js";
+import { deriveMealReferenceKey, mealReadChildReference } from "./meal-reference-keys.js";
 
 /** All local days are resolved in this timezone; the workflow is date-only. */
 export const MEAL_BOOKING_TIMEZONE = "Europe/Berlin";
@@ -168,8 +172,10 @@ interface MealBookingChild {
   child: ChildSummary;
   externalId: number;
   parentAccountId: number;
-  /** The public reference of this service's own namespace. */
+  /** The public reference of this service's own namespace (legacy accepts). */
   ref: string;
+  /** The canonical read reference `kita_list_meal_bookings` lists. */
+  readRef: string;
   /** The shared internal ledger child key, identical to the F3 absence key. */
   ledgerRef: string;
   /** An explicitly inactive meal module is not bookable; unknown stays allowed. */
@@ -193,6 +199,12 @@ interface MealBookingEffect {
   price: string;
   /** `cancelled-prior` only with a proven cancelled booking carrying its id. */
   bookingEvidence: "first" | "cancelled-prior";
+  /**
+   * The prior cancelled booking id bound from the prepare-time verified
+   * preview; `null` for a first booking. Required on every writable proposal;
+   * only older confirmed records may lack it and stay replayable.
+   */
+  priorBookingId: number | null;
 }
 
 /** An explicitly orderable, priced, addressable variant of one day. */
@@ -215,6 +227,8 @@ export class MealBookingService {
   readonly #now: () => number;
   /** This service's public-reference key; distinct from the shared ledger key. */
   readonly #publicKey: Buffer;
+  /** The canonical meal read-reference key; identical to the read service's. */
+  readonly #readKey: Buffer;
   /** The exact shared F3 ledger key; identical for the same verified tuple. */
   readonly #ledgerKey: Buffer;
 
@@ -226,14 +240,19 @@ export class MealBookingService {
     this.#publicKey = Buffer.from(
       hkdfSync("sha256", master, HKDF_SALT, "meal-booking-reference-binding", KEY_BYTES),
     );
+    this.#readKey = deriveMealReferenceKey(master);
     this.#ledgerKey = deriveChildReferenceKey(options.installationKey);
   }
 
   /**
    * Validates the single day, proves the authorized child scope, refuses an
    * active or unverifiable overlapping absence, reads the current offers and
-   * stores a short-lived approval proposal for exactly one send when the case
-   * is executable.
+   * verifies the chosen offer through the read-only client
+   * `prepareMealOrder` preflight for the same account, child, day and
+   * variant. A technical preflight failure stores nothing and sends nothing.
+   * When the case is executable, a short-lived approval proposal is stored
+   * that binds the exact verified price, meal-type and variant labels and
+   * the prior cancelled booking id for exactly one send.
    *
    * Returned instead of a proposal: an existing active booking for the day
    * (`already-booked`), several orderable variants without a choice
@@ -262,8 +281,10 @@ export class MealBookingService {
       if (bookable.length > 1) {
         return {
           kind: "child-choice-required",
+          // The canonical read reference, so a listed child_ref carries over
+          // unchanged from kita_list_meal_bookings into this tool.
           children: bookable.map((entry) => ({
-            child_ref: entry.ref,
+            child_ref: entry.readRef,
             label: entry.label,
             facilityName: entry.facilityName,
           })),
@@ -346,18 +367,48 @@ export class MealBookingService {
       };
     }
 
+    // The read-only verified preflight: the client's prepareMealOrder
+    // rebuilds every technical fact from three fresh reads for exactly this
+    // child, day and variant. It runs before the proposal is stored, so a
+    // technical failure stores no row and can never approach a send, and the
+    // proposal binds the exact verified price, labels and prior booking id.
+    const verified = await this.#client.prepareMealOrder({
+      childId: selected.child.id,
+      childExternalId: selected.externalId,
+      parentAccountId: selected.parentAccountId,
+      date,
+      variantId: offer.variantId,
+    });
+    // The fresh preview must belong to the same authenticated account, child,
+    // linked parent account, day and concrete offer the proposal is for;
+    // anything else is a refusal, and nothing was stored or sent.
+    if (
+      verified.authenticatedAccountId !== accountId ||
+      verified.childId !== selected.child.id ||
+      verified.childExternalId !== selected.externalId ||
+      verified.parentAccountId !== selected.parentAccountId ||
+      verified.date !== date ||
+      verified.variantId !== offer.variantId
+    ) {
+      throw new MealBookingServiceError(
+        "effect-changed",
+        "The verified order preview does not belong to the chosen account, child, day or offer; prepare the booking again.",
+      );
+    }
+
     const effect: MealBookingEffect = {
       kind: MEAL_BOOKING_OPERATION,
       childId: selected.child.id,
       facilityId: selected.child.facilityId,
       parentAccountId: selected.parentAccountId,
       date,
-      mealTypeId: offer.mealType.id,
-      mealTypeName: offer.mealType.name,
+      mealTypeId: verified.mealTypeId,
+      mealTypeName: verified.mealTypeName,
       variantId: offer.variantId,
-      variantName: offer.variant.name,
-      price: offer.price,
+      variantName: verified.variantName,
+      price: verified.price,
       bookingEvidence: offer.variant.bookingState === "booked" ? "cancelled-prior" : "first",
+      priorBookingId: verified.priorBookingId,
     };
     const basis = this.#basisHash(accountId, selected, effect);
 
@@ -469,6 +520,18 @@ export class MealBookingService {
       throw this.#blocked("Der Auftrag kann nicht sicher übermittelt werden; es wurde nichts gesendet.");
     }
 
+    // Only proposals of the current binding carry the verified preflight
+    // facts; an older approved row lacks the bound prior booking id and is
+    // definitely unwritable. Refusing before the recheck and the claim, and
+    // because the stored basis never matches the recomputed one again, this
+    // closes the row without any send.
+    if (effect.priorBookingId === undefined) {
+      throw new MealBookingServiceError(
+        "effect-changed",
+        "The stored proposal lacks the verified preflight facts; prepare the booking again.",
+      );
+    }
+
     // Fresh recheck of child scope, absence conflict and offers before the
     // claim, then the atomic one-shot claim with the fresh basis so a changed
     // situation (including a price or offer change) rejects the proposal as
@@ -537,7 +600,7 @@ export class MealBookingService {
   }
 
   // -----------------------------------------------------------------------
-  // Authorization and child scope (shared tuple, two reference namespaces)
+  // Authorization and child scope (shared tuple, three reference namespaces)
   // -----------------------------------------------------------------------
 
   async #authorizedProfile(): Promise<{ accountId: number; profile: FacilitiesAndChildren }> {
@@ -556,8 +619,8 @@ export class MealBookingService {
   /**
    * Children of the parsed `kinder[]` list with verified non-guest evidence
    * and a matching parent account link, exactly as in the absence service.
-   * Each entry carries both the public reference of this service and the
-   * shared internal ledger key. A child with an explicitly inactive meal
+   * Each entry carries the canonical read reference, the legacy public
+   * reference of this service and the shared internal ledger key. A child with an explicitly inactive meal
    * module stays listed but is not bookable. Duplicated identity tuples are
    * source ambiguity and reject the call instead of guessing.
    */
@@ -593,6 +656,13 @@ export class MealBookingService {
         externalId,
         parentAccountId,
         ref: this.#childRef(accountId, child, externalId, parentAccountId),
+        readRef: mealReadChildReference(this.#readKey, {
+          accountId,
+          childId: child.id,
+          externalId,
+          parentAccountId,
+          facilityId: child.facilityId,
+        }),
         ledgerRef,
         bookable: child.vppActive !== false,
         label: child.firstName,
@@ -604,7 +674,11 @@ export class MealBookingService {
 
   #selectChild(children: MealBookingChild[], supplied: string): MealBookingChild {
     this.#assertReferenceFormat(supplied, "child");
-    const match = children.find((entry) => entry.ref === supplied);
+    // The canonical read reference `kita_list_meal_bookings` lists selects the
+    // child; the legacy booking reference of this service is still accepted.
+    // Both only ever match a freshly verified current child of the same
+    // authenticated account, so a stale or foreign reference never selects.
+    const match = children.find((entry) => entry.readRef === supplied || entry.ref === supplied);
     if (!match) {
       throw new MealBookingServiceError(
         "not-visible",
@@ -862,10 +936,12 @@ export class MealBookingService {
     // The client's fresh preview must still agree with the immutable approved
     // effect in every compared fact: the authenticated account, the exact
     // child and external id, the linked parent account, the day, the variant
-    // and the exact price. A preview rebuilt after an upstream change (for
-    // example a price change between the pre-claim recheck and this read)
-    // would otherwise send the new fact; here it is definitely unwritten, so
-    // the proposal ends as a closed refusal and never as an uncertainty.
+    // and its type id, both labels, the prior cancelled booking id and the
+    // exact price. A preview rebuilt after an upstream change (for example a
+    // renamed variant or a changed prior booking between the pre-claim
+    // recheck and this read) would otherwise send the new fact; here it is
+    // definitely unwritten, so the proposal ends as a closed refusal and
+    // never as an uncertainty.
     if (
       preview.authenticatedAccountId !== authenticatedAccountId ||
       preview.childId !== effect.childId ||
@@ -873,6 +949,10 @@ export class MealBookingService {
       preview.parentAccountId !== effect.parentAccountId ||
       preview.date !== effect.date ||
       preview.variantId !== effect.variantId ||
+      preview.mealTypeId !== effect.mealTypeId ||
+      preview.mealTypeName !== effect.mealTypeName ||
+      preview.variantName !== effect.variantName ||
+      preview.priorBookingId !== effect.priorBookingId ||
       preview.price !== effect.price
     ) {
       this.#ledger.finalize(proposal.ref, "rejected");
@@ -1044,6 +1124,9 @@ export class MealBookingService {
       variantId: effect.variantId,
       price: effect.price,
       bookingEvidence: effect.bookingEvidence,
+      // Bound explicitly so an older row (which lacks the fact) can never
+      // recompute a matching basis again.
+      priorBookingId: effect.priorBookingId ?? null,
       absence: "clear",
     };
     return createHash("sha256").update(canonicalJson(basis), "utf8").digest("hex");
@@ -1106,7 +1189,13 @@ function mealBookingEffect(proposal: ApprovalProposal): MealBookingEffect {
     proposal.fromDay !== proposal.toDay ||
     typeof effect.price !== "string" ||
     effect.price.length === 0 ||
-    (effect.bookingEvidence !== "first" && effect.bookingEvidence !== "cancelled-prior")
+    (effect.bookingEvidence !== "first" && effect.bookingEvidence !== "cancelled-prior") ||
+    // A present prior booking id must be a real id; only the absence is
+    // tolerated here, for older confirmed records that stay replayable — the
+    // writable path refuses those rows explicitly before anything is claimed.
+    (effect.priorBookingId !== undefined &&
+      effect.priorBookingId !== null &&
+      !Number.isInteger(effect.priorBookingId))
   ) {
     throw new MealBookingServiceError("effect-changed", "The stored effect is not a valid meal-booking effect.");
   }

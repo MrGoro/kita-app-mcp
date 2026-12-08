@@ -374,8 +374,8 @@ export class KitaPlusClient {
    *
    * The selected original row is returned as `row` so later write stages can read account ids and
    * opaque signed fields. Days carry normalized strict `YYYY-MM-DD` dates; variants keep
-   * `booking`/`bookingState` (`booked`, `none` for an explicit null, `unknown` for an absent
-   * field). Days and meal types with an explicit null or empty offer list are empty, while an
+   * `booking`/`bookingState` (`booked`, `none` for an explicit null or an omission on a proven
+   * complete variant, `unknown` for an absent field on any other variant). Days and meal types with an explicit null or empty offer list are empty, while an
    * absent offer field is unknown coverage (`null`), never proof of no offers.
    */
   async getMealOrderData(request: MealOrderRequest): Promise<MealOrderData> {

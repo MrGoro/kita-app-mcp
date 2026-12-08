@@ -279,8 +279,11 @@ export interface MealOrderRequest {
 
 /**
  * How KitaPlus reported a variant's booking:
- * `booked` = a `bestellung` record was sent, `none` = `bestellung` was an explicit null,
- * `unknown` = the field is absent. Absence is never read as proof that nothing is booked.
+ * `booked` = a `bestellung` record was sent, `none` = `bestellung` was an explicit null or was
+ * omitted on a proven complete variant (orderable meal type and variant, positive id, exact
+ * price — production omits the field on every unbooked day and the PWA keys off the object's
+ * presence), `unknown` = the field is absent on any other variant. An absence on an incomplete
+ * or unrecognized variant is never read as proof that nothing is booked.
  */
 export type MealBookingState = "booked" | "none" | "unknown";
 
@@ -297,7 +300,7 @@ export interface MealVariant {
   price: string | null;
   isOrderable: boolean | null;
   isCancellable: boolean | null;
-  /** The booking record, or null. `bookingState` tells booked, none (explicit null) and unknown (absent) apart. */
+  /** The booking record, or null. `bookingState` tells booked, none (explicit null or an omitted field on a proven complete variant) and unknown (absent elsewhere) apart. */
   booking: MealBooking | null;
   bookingState: MealBookingState;
   raw: Readonly<Record<string, unknown>>;

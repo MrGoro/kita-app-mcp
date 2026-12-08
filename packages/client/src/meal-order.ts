@@ -15,7 +15,10 @@ const OWN_PATH = "/benutzer/get_own";
 export class MealOrderPreview {
   /** KitaPlus child id, the `kindId` namespace of the order-data query and the send form. */
   readonly childId: number;
-  /** The child's `idExtern`; used to select the exact order-data row, never sent as a query key. */
+  /**
+   * The child's `idExtern`; used to select the exact order-data row and sent as the order's
+   * `kindKitaPlusId`, never as a query key.
+   */
   readonly childExternalId: number;
   /** The child's linked `elternkonto` id, sent as the form's `elternkontoId`. Not the authenticated Benutzer id. */
   readonly parentAccountId: number;
@@ -35,7 +38,10 @@ export class MealOrderPreview {
   readonly authenticatedAccountId: number;
   /** The selected VPP user id, sent as `benutzerId` inside the order. */
   readonly vppBenutzerId: number;
-  /** The order-data row's own `kindId`, sent inside the order; not the same space as `childId`. */
+  /**
+   * The order-data row's own `kindId`; its own id space, never sent — the wire `kindId` is the
+   * profile child id. Re-derived and compared at send time.
+   */
   readonly orderKindId: number;
 
   constructor(facts: {
@@ -100,6 +106,55 @@ function positiveInteger(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
 }
 
+/**
+ * An exact decimal string as its canonical plain decimal: optional sign, digits, no trailing
+ * fractional zeros, no exponent. Two decimals denote the same monetary amount exactly when
+ * their canonical forms are equal. Returns null for anything that is not a decimal string.
+ */
+function canonicalDecimal(value: string): string | null {
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(value);
+  if (!match) return null;
+  const negative = match[1] === "-";
+  const digits = `${match[2]}${match[3] ?? ""}`;
+  // Fractional digits after the decimal point: the printed fraction minus a positive exponent.
+  const fractionDigits = (match[3]?.length ?? 0) - (match[4] === undefined ? 0 : Number(match[4]));
+  let plain: string;
+  if (fractionDigits <= 0) {
+    plain = `${digits}${"0".repeat(-fractionDigits)}`;
+  } else if (fractionDigits >= digits.length) {
+    plain = `0.${"0".repeat(fractionDigits - digits.length)}${digits}`;
+  } else {
+    const cut = digits.length - fractionDigits;
+    plain = `${digits.slice(0, cut)}.${digits.slice(cut)}`;
+  }
+  const [rawInteger, fraction] = plain.split(".");
+  const integer = (rawInteger ?? "").replace(/^0+(?=\d)/, "");
+  const trimmed = (fraction ?? "").replace(/0+$/, "");
+  const canonical = `${negative ? "-" : ""}${integer}${trimmed === "" ? "" : `.${trimmed}`}`;
+  return /^-0(?:\.0+)?$/.test(canonical) ? canonical.slice(1) : canonical;
+}
+
+/**
+ * The wire `betrag` is a numeric JSON amount (the PWA model types `preis` as float), built from
+ * the exact decimal price string only here. An emission whose nearest double is a different
+ * monetary amount rejects instead of silently substituting a value.
+ */
+function wireBetrag(price: string): number {
+  const amount = Number(price);
+  const canonicalPrice = canonicalDecimal(price);
+  if (
+    !Number.isFinite(amount) ||
+    canonicalPrice === null ||
+    canonicalPrice !== canonicalDecimal(String(amount))
+  ) {
+    throw unsupported(
+      MEAL_PATH,
+      "the variant price cannot be emitted as a JSON number without changing its monetary value; the order is unsupported.",
+    );
+  }
+  return amount;
+}
+
 function unsupported(endpoint: string, reason: string): UnexpectedResponseError {
   return new UnexpectedResponseError(endpoint, 200, reason);
 }
@@ -112,7 +167,10 @@ function unsupported(endpoint: string, reason: string): UnexpectedResponseError 
  * caller needs the separate cancellation flow, which this client never fakes as a new write.
  * The requested date must appear as exactly one day row, and no other variant on that day may
  * carry an active, ambiguous or unknown booking state: that closes the race where another
- * variant was booked after the caller inspected the day but before the send's fresh read.
+ * variant was booked after the caller inspected the day but before the send's fresh read. A
+ * sibling meal type without a variant list hides those states and fails closed for the same
+ * reason. An omitted `bestellung` only counts as unbooked where the read proves a complete,
+ * orderable variant; incomplete replies stay unsupported.
  */
 export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDerivation {
   const { request } = input;
@@ -213,6 +271,9 @@ export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDeriv
   if (found.variant.price === null) {
     throw unsupported(MEAL_PATH, "the variant carries no exact price; the order is unsupported.");
   }
+  // A price that cannot be emitted as a JSON number without changing its monetary value must
+  // fail here too: no proposal may be approved for an unrepresentable betrag.
+  wireBetrag(found.variant.price);
 
   let priorBookingId: number | null = null;
   if (found.variant.bookingState === "unknown") {
@@ -237,9 +298,16 @@ export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDeriv
 
   // A different variant on the same day holding an active, ambiguous or unknown booking
   // means the day changed (or can never be verified) since the caller inspected it. Only
-  // the known-cancelled state stays on the validated supported path; anything else fails closed.
+  // the known-cancelled state stays on the validated supported path; anything else fails
+  // closed. A sibling meal type with no variant list hides those booking states entirely
+  // and fails closed too: unreadable coverage is not permission.
   for (const mealType of day.mealTypes) {
-    if (mealType.variants === null) continue;
+    if (mealType.variants === null) {
+      throw unsupported(
+        MEAL_PATH,
+        "another meal type on the target day carries no variant list; the day's other booking states cannot be verified.",
+      );
+    }
     for (const variant of mealType.variants) {
       if (variant.id === request.variantId) continue;
       if (variant.bookingState === "booked") {
@@ -363,9 +431,12 @@ function findVariant(
  * Compares a fresh derivation against the approved preview and builds the exact send form.
  * Any changed fact rejects before dispatch; the opaque payload is reconstructed only from
  * `fresh`, never from stored preview data. The wire keeps the PWA mapping for a new
- * non-guest order: `istAbbestellt=false`, `istGast=false`, `kindVppId=null`,
- * `abbestellerId=null`, the prior booking id or null as `id`, and the verified
- * `vppBenutzerId` as `benutzerId`. The urlencoded form cannot carry a JSON null, so the
+ * non-guest order: `istAbbestellt=false`, `istGast=false`, the profile child id as `kindId`,
+ * the child's `idExtern` as `kindKitaPlusId`, `kindVppId=null`, the verified meal account as
+ * `verpflegungskontoId`, `abbestellerId=null`, the prior booking id or null as `id`, and the
+ * verified `vppBenutzerId` as `benutzerId`. The exact decimal price stays a string in the
+ * preview and becomes the numeric JSON `betrag` only here, rejecting an emission that would
+ * change its monetary value. The urlencoded form cannot carry a JSON null, so the
  * empty `pin` value stands in for the PWA's initial `pin=null`; a `pinRequired` response
  * is a typed handoff, never a resend.
  */
@@ -381,7 +452,9 @@ export function buildMealOrderSendForm(
     ["mealAccountId", fresh.preview.mealAccountId, preview.mealAccountId],
     ["date", fresh.preview.date, preview.date],
     ["mealTypeId", fresh.preview.mealTypeId, preview.mealTypeId],
+    ["mealTypeName", fresh.preview.mealTypeName, preview.mealTypeName],
     ["variantId", fresh.preview.variantId, preview.variantId],
+    ["variantName", fresh.preview.variantName, preview.variantName],
     ["price", fresh.preview.price, preview.price],
     ["priorBookingId", fresh.preview.priorBookingId, preview.priorBookingId],
     ["authenticatedAccountId", fresh.preview.authenticatedAccountId, preview.authenticatedAccountId],
@@ -398,15 +471,17 @@ export function buildMealOrderSendForm(
   const order = {
     id: fresh.preview.priorBookingId,
     datum: fresh.preview.date,
-    bezeichnung: fresh.preview.variantName,
-    preis: fresh.preview.price,
-    kindId: fresh.technical.orderKindId,
-    varianteId: fresh.preview.variantId,
     istAbbestellt: false,
     istGast: false,
+    kindId: fresh.preview.childId,
+    kindKitaPlusId: fresh.preview.childExternalId,
     kindVppId: null,
-    abbestellerId: null,
+    verpflegungskontoId: fresh.preview.mealAccountId,
+    bezeichnung: fresh.preview.variantName,
+    betrag: wireBetrag(fresh.preview.price),
+    varianteId: fresh.preview.variantId,
     benutzerId: fresh.technical.vppBenutzerId,
+    abbestellerId: null,
     vppTechInfos: fresh.technical.vppTechInfos,
     vppTechInfosSign: fresh.technical.vppTechInfosSign,
   };

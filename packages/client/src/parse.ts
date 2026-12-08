@@ -339,30 +339,47 @@ export function isExistingCalendarDate(value: string): boolean {
 function parseMealType(value: unknown, context: ParseContext, path: string): MealType {
   const mealType = requiredRecord(value, context, path);
   const variants = offersArray(mealType.varianten, context, `${path}.varianten`);
+  const isOrderable = optionalBoolean(mealType.istBestellbar, context, `${path}.istBestellbar`);
   return {
     id: optionalNumber(mealType.id, context, `${path}.id`),
     name: optionalString(mealType.name, context, `${path}.name`),
-    isOrderable: optionalBoolean(mealType.istBestellbar, context, `${path}.istBestellbar`),
+    isOrderable,
     isCancellable: optionalBoolean(mealType.istAbbestellbar, context, `${path}.istAbbestellbar`),
     variants:
       variants === null
         ? null
         : variants.map((variant, index) =>
-            parseMealVariant(variant, context, `${path}.varianten[${index}]`),
+            parseMealVariant(variant, context, `${path}.varianten[${index}]`, isOrderable),
           ),
     raw: mealType,
   };
 }
 
-function parseMealVariant(value: unknown, context: ParseContext, path: string): MealVariant {
+function parseMealVariant(
+  value: unknown,
+  context: ParseContext,
+  path: string,
+  mealTypeIsOrderable: boolean | null,
+): MealVariant {
   const variant = requiredRecord(value, context, path);
-  const { booking, bookingState } = parseMealBooking(variant.bestellung, context, `${path}.bestellung`);
+  const id = optionalNumber(variant.id, context, `${path}.id`);
+  const name = optionalString(variant.name, context, `${path}.name`);
+  const price = optionalDecimal(variant.preis, context, `${path}.preis`);
+  const isOrderable = optionalBoolean(variant.istBestellbar, context, `${path}.istBestellbar`);
+  const isCancellable = optionalBoolean(variant.istAbbestellbar, context, `${path}.istAbbestellbar`);
+  const { booking, bookingState } = parseMealBooking(
+    variant.bestellung,
+    { id, price, isOrderable },
+    mealTypeIsOrderable,
+    context,
+    `${path}.bestellung`,
+  );
   return {
-    id: optionalNumber(variant.id, context, `${path}.id`),
-    name: optionalString(variant.name, context, `${path}.name`),
-    price: optionalDecimal(variant.preis, context, `${path}.preis`),
-    isOrderable: optionalBoolean(variant.istBestellbar, context, `${path}.istBestellbar`),
-    isCancellable: optionalBoolean(variant.istAbbestellbar, context, `${path}.istAbbestellbar`),
+    id,
+    name,
+    price,
+    isOrderable,
+    isCancellable,
     booking,
     bookingState,
     raw: variant,
@@ -371,14 +388,30 @@ function parseMealVariant(value: unknown, context: ParseContext, path: string): 
 
 /**
  * A `bestellung` record is projected with `requiredRecord`; a corrupt value is never dropped.
- * An explicit null stays the distinct `none` state; an absent field stays `unknown`.
+ * An explicit null stays the distinct `none` state. An absent field derives `none` only on the
+ * proven production shape: `GET /vpp/bestelldaten` omits `bestellung` on every unbooked day of
+ * an otherwise complete reply (orderable meal type and variant, positive id, exact price) and
+ * the PWA keys an unbooked variant off the presence of the object. Anywhere else — an
+ * incomplete, ambiguous or unrecognized variant — an absence stays the conservative `unknown`
+ * and is never read as proof that nothing is booked.
  */
 function parseMealBooking(
   value: unknown,
+  variant: { id: number | null; price: string | null; isOrderable: boolean | null },
+  mealTypeIsOrderable: boolean | null,
   context: ParseContext,
   path: string,
 ): { booking: MealBooking | null; bookingState: MealBookingState } {
-  if (value === undefined) return { booking: null, bookingState: "unknown" };
+  if (value === undefined) {
+    const provenUnbooked =
+      mealTypeIsOrderable === true &&
+      variant.isOrderable === true &&
+      variant.id !== null &&
+      Number.isInteger(variant.id) &&
+      variant.id > 0 &&
+      variant.price !== null;
+    return { booking: null, bookingState: provenUnbooked ? "none" : "unknown" };
+  }
   if (value === null) return { booking: null, bookingState: "none" };
   const booking = requiredRecord(value, context, path);
   return {

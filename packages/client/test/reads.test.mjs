@@ -618,9 +618,17 @@ test("meal orders select the data row by exact kindKitaPlusId match, never by or
                     },
                     { id: 9097, name: "Obst", bestellung: null },
                     { id: 9098, name: "Kuchen" },
+                    { id: 9103, name: "Salat", preis: "1.90", istBestellbar: true },
+                    { id: 9104, name: "Reis", preis: "2.10" },
                   ],
                 },
                 { id: 9102, name: "Kleines Mittagessen" },
+                {
+                  id: 9106,
+                  name: "Brotzeit",
+                  istBestellbar: false,
+                  varianten: [{ id: 9107, name: "Belag", preis: "1.20", istBestellbar: true }],
+                },
               ],
             },
             { datum: "2026-06-16", mahlzeitArten: null },
@@ -675,8 +683,23 @@ test("meal orders select the data row by exact kindKitaPlusId match, never by or
   assert.equal(variants[2].booking.isCancelled, null, "a bestellung without the flag stays unknown");
   assert.equal(variants[3].bookingState, "none", "an explicit null bestellung is the none state");
   assert.equal(variants[3].booking, null);
-  assert.equal(variants[4].bookingState, "unknown", "an absent bestellung is unknown, not proof of none");
+  assert.equal(
+    variants[4].bookingState,
+    "unknown",
+    "an absent bestellung on an incomplete variant is unknown, not proof of none",
+  );
   assert.equal(variants[4].booking, null);
+  assert.equal(
+    variants[5].bookingState,
+    "none",
+    "an omitted bestellung on a proven complete variant is the none state, as the PWA reads it",
+  );
+  assert.equal(variants[5].booking, null);
+  assert.equal(
+    variants[6].bookingState,
+    "unknown",
+    "an omitted bestellung without an explicit orderable flag stays unknown",
+  );
   assert.equal(variants[0].price, "3.85");
   assert.equal(variants[0].name, "Nudeln");
   assert.equal(variants[0].raw.bestellung.bestellDatum, "2026-06-06T19:08:55");
@@ -702,6 +725,11 @@ test("meal orders select the data row by exact kindKitaPlusId match, never by or
     result.days[0].mealTypes[0].variants[0].bookingState,
     "booked",
     "earlier active results survive a subsequent incomplete day",
+  );
+  assert.equal(
+    result.days[0].mealTypes[2].variants[0].bookingState,
+    "unknown",
+    "an omitted bestellung on a meal type that is not orderable stays unknown",
   );
 });
 

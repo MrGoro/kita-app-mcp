@@ -153,6 +153,14 @@ async function harness(t, spec = {}) {
   const calls = { account: 0, profile: 0, reports: 0, meals: 0, prepare: 0, send: 0 };
   const state = { reports: spec.reports ?? [], profile: spec.profile };
   let lastVariantId = null;
+  // The accepted write becomes visible only after the send itself, never
+  // during the prepare-time or dispatch-time preview reads.
+  let sent = false;
+  const mealDays = (request) => {
+    if (spec.daysFor) return spec.daysFor(request, calls.meals);
+    const booked = spec.bookedAfterSend === true && (sent || spec.forceBooked === true);
+    return [booked ? bookedDay(request.from, lastVariantId, spec.bookedVariant) : freeDay(request.from)];
+  };
   const client = {
     async getAccountId() {
       calls.account += 1;
@@ -170,39 +178,52 @@ async function harness(t, spec = {}) {
     },
     async getMealOrderData(request) {
       calls.meals += 1;
-      if (spec.daysFor) return { days: spec.daysFor(request, calls), row: null, source: SRC };
-      const booked = spec.bookedAfterSend === true && lastVariantId !== null;
-      return {
-        days: [booked ? bookedDay(request.from, lastVariantId, spec.bookedVariant) : freeDay(request.from)],
-        row: null,
-        source: SRC,
-      };
+      return { days: mealDays(request), row: null, source: SRC };
     },
     async prepareMealOrder(request) {
       calls.prepare += 1;
-      if (spec.prepareError) throw spec.prepareError;
+      // `prepareErrorFrom` limits the failure to the Nth and later preview
+      // calls, so a dispatch-time failure can be told from a prepare-time one.
+      if (spec.prepareError && (spec.prepareErrorFrom === undefined || calls.prepare >= spec.prepareErrorFrom)) {
+        throw spec.prepareError;
+      }
       lastVariantId = request.variantId;
+      // The default preview facts mirror the same day fixture the order-data
+      // read serves, so a chosen variant carries its own labels and price and
+      // a cancelled prior booking carries its id.
+      const day = mealDays({ from: request.date, to: request.date }).find((entry) => entry.date === request.date);
+      const mealType = day?.mealTypes?.[0];
+      const variant = mealType?.variants?.find((entry) => entry.id === request.variantId);
+      // `previewFacts` overrides single preview facts (an object, or one
+      // computed per call) so a test can change the fresh preview after the
+      // proposal was prepared.
+      const facts = typeof spec.previewFacts === "function" ? spec.previewFacts(calls.prepare) : spec.previewFacts;
       return new MealOrderPreview({
         childId: request.childId,
         childExternalId: request.childExternalId,
         parentAccountId: request.parentAccountId,
         mealAccountId: 300,
         date: request.date,
-        mealTypeId: 1,
-        mealTypeName: "Mittagessen",
+        mealTypeId: mealType?.id ?? 1,
+        mealTypeName: mealType?.name ?? "Mittagessen",
         variantId: request.variantId,
-        variantName: "Nudeln",
-        price: "3.85",
-        priorBookingId: null,
+        variantName: variant?.name ?? "Nudeln",
+        price: variant?.price ?? "3.85",
+        priorBookingId:
+          variant?.bookingState === "booked" && variant?.booking?.isCancelled === true
+            ? (variant.booking?.raw?.id ?? 900)
+            : null,
         authenticatedAccountId: ACCOUNT,
         vppBenutzerId: 555,
         orderKindId: 777,
+        ...(facts ?? {}),
       });
     },
     async sendMealOrder(preview) {
       calls.send += 1;
       if (spec.sendError) throw spec.sendError;
       if (spec.beforeSend) spec.beforeSend();
+      sent = true;
       return {
         outcome: spec.sendOutcome ?? "accepted",
         source: { endpoint: "/vpp/bestellungen", method: "POST", query: {} },
@@ -217,7 +238,7 @@ async function harness(t, spec = {}) {
     },
   };
   const service = new MealBookingService(client, ledger, { installationKey: KEY, now: () => NOW_MS });
-  return { ledger, service, client, calls, state, setLastVariantId: (id) => (lastVariantId = id) };
+  return { ledger, service, client, calls, state, spec, setLastVariantId: (id) => (lastVariantId = id) };
 }
 
 async function absenceHarness(t, ledger) {
@@ -600,7 +621,12 @@ test("the identity proof before dispatch ends definitely unwritten", async (t) =
 });
 
 test("a pre-send preparation failure is a definite refusal, not an uncertainty", async (t) => {
-  const h = await harness(t, { prepareError: new UnexpectedResponseError("/vpp/bestelldaten", 200, "changed") });
+  // The prepare-time preflight is the first preview call; the failure lands
+  // on the dispatch-time one.
+  const h = await harness(t, {
+    prepareError: new UnexpectedResponseError("/vpp/bestelldaten", 200, "changed"),
+    prepareErrorFrom: 2,
+  });
   const result = await preparedMeal(h);
   h.ledger.decide(result.actionRef, "approve");
   await assert.rejects(
@@ -609,6 +635,110 @@ test("a pre-send preparation failure is a definite refusal, not an uncertainty",
   );
   assert.equal(h.calls.send, 0);
   assert.equal(h.ledger.get(result.actionRef).status, "rejected");
+});
+
+test("an upstream preflight failure during prepare stores no proposal and sends nothing", async (t) => {
+  // The read-only verified preview runs before the proposal is stored: a
+  // technical failure of that preflight must leave no row behind and never
+  // approach the send.
+  const h = await harness(t, { prepareError: new Error("upstream read failed") });
+  const stored = [];
+  const original = h.ledger.prepare.bind(h.ledger);
+  h.ledger.prepare = (input) => {
+    stored.push(input);
+    return original(input);
+  };
+  await assert.rejects(
+    () => h.service.prepareMealBooking({ date: DATE }),
+    (error) => error.message === "upstream read failed",
+  );
+  assert.deepEqual(stored, [], "a failed preflight must not store a proposal");
+  assert.equal(h.calls.prepare, 1, "prepare ran the client's prepareMealOrder preflight");
+  assert.equal(h.calls.send, 0);
+});
+
+test("a changed label with identical ids after approval is refused with zero sends", async (t) => {
+  const h = await harness(t);
+  const result = await preparedMeal(h);
+  h.ledger.decide(result.actionRef, "approve");
+  // The fresh preview keeps every id and the price but carries a different
+  // variant label; the dispatch comparison must refuse before any POST.
+  h.spec.previewFacts = { variantName: "Spaghetti" };
+  await assert.rejects(
+    () => h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT }),
+    (error) => {
+      assert.ok(error instanceof MealBookingServiceError);
+      assert.equal(error.reason, "effect-changed");
+      assert.match(error.message, /prepare the booking again/i);
+      return true;
+    },
+  );
+  assert.equal(h.calls.send, 0, "a changed label never reaches the wire");
+  assert.equal(h.ledger.get(result.actionRef).status, "rejected");
+});
+
+test("a changed prior cancelled booking id after approval is refused with zero sends", async (t) => {
+  const cancelled = variantSpec({ bookingState: "booked", booking: { isCancelled: true, raw: { id: 900 } } });
+  const h = await harness(t, {
+    daysFor: () => [mealDay(DATE, [cancelled])],
+    previewFacts: { priorBookingId: 900 },
+  });
+  const result = await preparedMeal(h);
+  assert.equal(result.preview.reordersCancelledPrior, true);
+  h.ledger.decide(result.actionRef, "approve");
+  // The reorder now points at a different prior booking id; the stored effect
+  // carries the verified id and the dispatch comparison must refuse.
+  h.spec.previewFacts = { priorBookingId: 901 };
+  await assert.rejects(
+    () => h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT }),
+    (error) => error instanceof MealBookingServiceError && error.reason === "effect-changed",
+  );
+  assert.equal(h.calls.send, 0, "a changed prior booking id never reaches the wire");
+  assert.equal(h.ledger.get(result.actionRef).status, "rejected");
+});
+
+test("a writable proposal without the verified preflight facts is refused", async (t) => {
+  // A proposal stored by an older prepare lacks the bound prior booking id;
+  // it is definitely unwritable and must never send.
+  const h = await harness(t);
+  const original = h.ledger.prepare.bind(h.ledger);
+  h.ledger.prepare = (input) => {
+    const { priorBookingId, ...legacy } = input.effect;
+    return original({ ...input, effect: legacy });
+  };
+  const result = await preparedMeal(h);
+  h.ledger.decide(result.actionRef, "approve");
+  await assert.rejects(
+    () => h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT }),
+    (error) => {
+      assert.ok(error instanceof MealBookingServiceError);
+      assert.equal(error.reason, "effect-changed");
+      return true;
+    },
+  );
+  assert.equal(h.calls.send, 0);
+});
+
+test("an already confirmed record without the new facts stays replayable", async (t) => {
+  // The legacy row is finalized exactly the old way (claim + finalize);
+  // a repeated submit must deliver the stored state read-only, never send.
+  const h = await harness(t, { bookedAfterSend: true });
+  const original = h.ledger.prepare.bind(h.ledger);
+  h.ledger.prepare = (input) => {
+    const { priorBookingId, ...legacy } = input.effect;
+    return original({ ...input, effect: legacy });
+  };
+  const result = await preparedMeal(h);
+  h.ledger.decide(result.actionRef, "approve");
+  const proposal = h.ledger.get(result.actionRef);
+  h.ledger.claim(proposal.ref, { accountId: ACCOUNT, effectBasisHash: proposal.effectBasisHash });
+  h.ledger.finalize(proposal.ref, "confirmed");
+  // The order is visible upstream even though this simulation never POSTed.
+  h.spec.forceBooked = true;
+  const replay = await h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT });
+  assert.equal(replay.kind, "submitted");
+  assert.match(replay.summary, /already confirmed; nothing was sent again/);
+  assert.equal(h.calls.send, 0);
 });
 
 test("a price or offer change since the proposal rejects the claim as stale", async (t) => {
@@ -890,13 +1020,14 @@ async function wireHarness(t, hooks = {}) {
 }
 
 test("an approved price change after the claim is refused by the fresh preview comparison, with zero POSTs", async (t) => {
-  // The post-claim absence projection (#3) already returned clear at the
-  // approved price; the price flips on the profile read of the fresh preview
-  // (kinder #3), so the client's fresh preview comes back at the new 4.00
-  // while the approved effect still carries the approved 3.85.
+  // The post-claim absence projection already returned clear at the approved
+  // price; the price flips on the profile read of the fresh preview (kinder
+  // #4: two prepare reads plus the prepare-time preflight, then the
+  // pre-claim recheck), so the client's fresh preview comes back at the new
+  // 4.00 while the approved effect still carries the approved 3.85.
   const h = await wireHarness(t, {
     kinder: (count, state) => {
-      if (count === 3) wireVariant(state).preis = "4.00";
+      if (count === 4) wireVariant(state).preis = "4.00";
     },
   });
   const prepared = await h.service.prepareMealBooking({ date: DATE });
@@ -919,12 +1050,13 @@ test("an approved price change after the claim is refused by the fresh preview c
 
 test("the client's final changed-order refusal maps to effect-changed, not identity-not-proven", async (t) => {
   // The price flips after the fresh preview is built but before the send's
-  // own fresh read (the fourth order-data read): the client rejects the
-  // changed order before dispatch and the answer must be prepare again,
-  // never log in again.
+  // own fresh read (the fifth order-data read: two prepare reads, the
+  // prepare-time preflight and the pre-claim recheck precede it): the client
+  // rejects the changed order before dispatch and the answer must be prepare
+  // again, never log in again.
   const h = await wireHarness(t, {
     meal: (count, state) => {
-      if (count === 4) wireVariant(state).preis = "4.00";
+      if (count === 5) wireVariant(state).preis = "4.00";
     },
   });
   const prepared = await h.service.prepareMealBooking({ date: DATE });
@@ -945,13 +1077,14 @@ test("the client's final changed-order refusal maps to effect-changed, not ident
 });
 
 test("a genuine identity failure during the sending-bearer proof stays identity-not-proven", async (t) => {
-  // The sixth `/benutzer/get_own` read is the one-shot sender's identity
-  // proof: prepare (2 reads), the submit gate (1), the fresh preview (1) and
-  // the send's derivation read (1) precede it. A foreign account there is a
-  // real authentication failure and keeps its own typed refusal.
+  // The seventh `/benutzer/get_own` read is the one-shot sender's identity
+  // proof: prepare (2 gate reads plus the prepare-time preflight), the submit
+  // gate (1), the fresh preview (1) and the send's derivation read (1) precede
+  // it. A foreign account there is a real authentication failure and keeps its
+  // own typed refusal.
   const h = await wireHarness(t, {
     own: (count, state) => {
-      if (count === 6) state.own.id = ACCOUNT + 1;
+      if (count === 7) state.own.id = ACCOUNT + 1;
     },
   });
   const prepared = await h.service.prepareMealBooking({ date: DATE });

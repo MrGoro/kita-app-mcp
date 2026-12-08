@@ -78,10 +78,17 @@ function variant(id, name, mode) {
   return {
     id,
     name,
-    preis: PRICE,
+    // `unknown` drops the exact price, so an omitted `bestellung` stays unclear
+    // coverage. `omitted` keeps the proven-complete shape without `bestellung`.
+    ...(mode === "unknown" ? {} : { preis: PRICE }),
     istBestellbar: true,
-    // `unknown` omits the field, `booked` proves an active order.
-    ...(mode === "unknown" ? {} : { bestellung: mode === "booked" ? { istAbbestellt: false } : null }),
+    // `booked` proves an active order, `free` an explicit null; `unknown` and
+    // `omitted` leave the field absent.
+    ...(mode === "booked"
+      ? { bestellung: { istAbbestellt: false } }
+      : mode === "free"
+        ? { bestellung: null }
+        : {}),
   };
 }
 
@@ -599,8 +606,9 @@ test("an overlapping absence, a day without offers and unclear states refuse saf
   );
   assert.equal(noOfferFailure.code, "business_conflict");
 
-  // An absent booking field is unclear evidence, never proof of a free day:
-  // preparation fails with an availability code and no proposal.
+  // A variant without the completeness proof (exact price) leaves an absent
+  // booking field as unclear evidence, never proof of a free day: preparation
+  // fails with an availability code and no proposal.
   const unclear = await harness(t, { mealMode: "unknown" });
   const unclearClient = await connectedClient(t, unclear.services);
   const unclearFailure = assertFailure(
@@ -608,6 +616,38 @@ test("an overlapping absence, a day without offers and unclear states refuse saf
   );
   assert.equal(unclearFailure.code, "upstream_unavailable");
   assert.equal(unclear.state.sends.length, 0);
+});
+
+test("an omitted bestellung on a complete variant is unbooked and prepares cleanly", async (t) => {
+  // The proven production shape omits `bestellung` on every unbooked day: on a
+  // complete, orderable variant that absence reads as unbooked, so preparation
+  // yields a proposal without ever dispatching — including the read-to-write
+  // handoff the tools instruct: the canonical child_ref that
+  // kita_list_meal_bookings lists must select exactly this child in
+  // kita_prepare_meal_booking.
+  const { services, state } = await harness(t, {
+    mealMode: "omitted",
+    kinder: { kinder: [MILA, LEO] },
+  });
+  const client = await connectedClient(t, services);
+
+  const listed = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: DAY, to: DAY },
+  });
+  assert.equal(listed.isError, undefined);
+  assert.equal(listed.structuredContent.children[0].label, "Mila");
+  const milaRef = listed.structuredContent.children[0].child_ref;
+  assert.match(milaRef, /^[0-9a-f]{64}$/);
+
+  const prepared = await client.callTool({
+    name: "kita_prepare_meal_booking",
+    arguments: { date: DAY, child_ref: milaRef },
+  });
+  assert.equal(prepared.isError, undefined);
+  assert.equal(prepared.structuredContent.status, "prepared");
+  assert.equal(prepared.structuredContent.preview.childLabel, "Mila");
+  assert.equal(state.sends.length, 0, "preparation is side-effect free");
 });
 
 test("a required PIN ends as parent-app-required and never retries the send", async (t) => {

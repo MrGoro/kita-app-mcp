@@ -213,9 +213,16 @@ const prepareRejects = [
     },
   ],
   [
-    "an unknown booking state",
+    "an omitted booking on an incomplete variant, which is no proof of none",
     (state) => {
       delete variantOf(state).bestellung;
+      delete variantOf(state).preis;
+    },
+  ],
+  [
+    "a sibling meal type with no variant list",
+    (state) => {
+      state.row.tage[0].mahlzeitArten.push({ id: 9102, name: "Kleines Mittagessen" });
     },
   ],
   [
@@ -274,6 +281,14 @@ test("a cancelled prior booking is the supported re-order path and carries its i
   assert.equal(preview.priorBookingId, 9099);
 });
 
+test("an omitted bestellung on a complete variant is the none state and stays on the supported path", async () => {
+  const { client, transport, state } = harness();
+  delete variantOf(state).bestellung;
+  const preview = await client.prepareMealOrder(APPROVED);
+  assert.equal(preview.priorBookingId, null, "the omitted object is an unbooked day, not a prior booking");
+  assert.equal(transport.posts.length, 0, "preparation is read-only");
+});
+
 function harnessWithCancel() {
   const state = orderDataState();
   variantOf(state).bestellung = { id: 9099, datum: "2026-06-05", istAbbestellt: true };
@@ -325,9 +340,16 @@ const competingDayRejects = [
     },
   ],
   [
-    "an unknown booking state on another variant",
+    "an unknown booking state on an incomplete other variant",
     (state) => {
       delete state.row.tage[0].mahlzeitArten[0].varianten[1].bestellung;
+      delete state.row.tage[0].mahlzeitArten[0].varianten[1].preis;
+    },
+  ],
+  [
+    "a sibling meal type with no variant list",
+    (state) => {
+      state.row.tage[0].mahlzeitArten.push({ id: 9102, name: "Kleines Mittagessen" });
     },
   ],
 ];
@@ -396,24 +418,35 @@ test("send posts the exact single-order form and the readback verifies the booki
   assert.equal(form.elternkontoId, String(ELTERNKONTO_ID), "the linked elternkonto, not the Benutzer id");
   assert.notEqual(form.elternkontoId, String(AUTH_ID));
   assert.equal(form.pin, "");
-  assert.ok(!post.body.includes(String(EXTERNAL_ID)), "the external id is selection-only and never sent");
-  assert.deepEqual(JSON.parse(form.bestellungen), [
+  const orders = JSON.parse(form.bestellungen);
+  assert.deepEqual(orders, [
     {
       id: null,
       datum: DATE,
-      bezeichnung: "Nudeln",
-      preis: PRICE,
-      kindId: ROW_KIND_ID,
-      varianteId: VARIANT_ID,
       istAbbestellt: false,
       istGast: false,
+      kindId: CHILD_ID,
+      kindKitaPlusId: EXTERNAL_ID,
       kindVppId: null,
-      abbestellerId: null,
+      verpflegungskontoId: MEAL_ACCOUNT_ID,
+      bezeichnung: "Nudeln",
+      betrag: 3.85,
+      varianteId: VARIANT_ID,
       benutzerId: VPP_BENUTZER_ID,
+      abbestellerId: null,
       vppTechInfos: TECH,
       vppTechInfosSign: SIGN,
     },
   ]);
+  const order = orders[0];
+  assert.equal(order.kindId, CHILD_ID, "the wire kindId is the profile child id");
+  assert.notEqual(order.kindId, ROW_KIND_ID, "the row kindId lives in its own space and is never sent");
+  assert.notEqual(order.kindId, AUTH_ID, "the authenticated Benutzer id is never the wire kindId");
+  assert.equal(order.kindKitaPlusId, EXTERNAL_ID);
+  assert.equal(order.verpflegungskontoId, MEAL_ACCOUNT_ID);
+  assert.equal(order.betrag, Number(PRICE), "the exact amount as a JSON number");
+  assert.equal(typeof order.betrag, "number");
+  assert.ok(!("preis" in order), "the wire never carries the decimal string as preis");
 
   // Readback: after acceptance the day reports the booking through the existing read.
   variantOf(state).bestellung = { id: 9200, datum: DATE, istAbbestellt: false, betrag: PRICE };
@@ -432,6 +465,42 @@ test("a cancelled prior booking is re-ordered with the prior booking id", async 
   assert.equal(result.outcome, "accepted");
   const order = JSON.parse(formOf(transport.posts[0]).bestellungen)[0];
   assert.equal(order.id, 9099);
+});
+
+test("the wire betrag is a numeric JSON amount: zero and trailing zeros keep their value", async () => {
+  const { client, transport, state } = harness();
+  variantOf(state).preis = "0.00";
+  const zeroPreview = await client.prepareMealOrder(APPROVED);
+  await client.sendMealOrder(zeroPreview);
+
+  variantOf(state).preis = "2.50";
+  const exactPreview = await client.prepareMealOrder(APPROVED);
+  await client.sendMealOrder(exactPreview);
+
+  assert.equal(transport.posts.length, 2);
+  const zeroForm = formOf(transport.posts[0]);
+  const exactForm = formOf(transport.posts[1]);
+  const zeroOrder = JSON.parse(zeroForm.bestellungen)[0];
+  const exactOrder = JSON.parse(exactForm.bestellungen)[0];
+
+  assert.equal(zeroOrder.betrag, 0);
+  assert.equal(typeof zeroOrder.betrag, "number");
+  assert.ok(
+    zeroForm.bestellungen.includes('"betrag":0'),
+    "zero goes on the wire as the number 0, never as a substituted fallback amount",
+  );
+  assert.equal(exactOrder.betrag, 2.5, "the numeric emission keeps the monetary amount");
+  assert.equal(exactPreview.price, "2.50", "the preview keeps the exact decimal string");
+  assert.equal(exactForm.bestellungen.includes('"betrag":2.5'), true);
+});
+
+test("a price whose numeric emission would change its monetary value rejects in the prepare preflight", async () => {
+  // The representability check lives in deriveMealOrder, so no proposal can even be
+  // approved for an unrepresentable betrag; nothing is dispatched.
+  const { client, transport, state } = harness();
+  variantOf(state).preis = "1.00000000000000001";
+  await assert.rejects(client.prepareMealOrder(APPROVED), UnexpectedResponseError);
+  assert.equal(transport.posts.length, 0, "nothing was dispatched and no amount was substituted");
 });
 
 test("pinRequired, rejection and unknown outcomes stay distinct with exactly one dispatch", async () => {
@@ -515,7 +584,8 @@ for (const [label, mutate, errorClass] of sendRejections) {
 
 test("the changed-order refusal is the typed MealOrderChangedError, still an InvalidInputError", async () => {
   // Typed callers separate a changed input from a genuine identity failure
-  // by class, never by message text; base-type callers keep working.
+  // by class, never by message text; base-type callers keep working. The ids are all
+  // identical here: only the price label changed, and the refusal must name it.
   const { client, transport, state } = harness();
   const preview = await client.prepareMealOrder(APPROVED);
   variantOf(state).preis = "3.90";
@@ -523,6 +593,35 @@ test("the changed-order refusal is the typed MealOrderChangedError, still an Inv
     assert.ok(error instanceof MealOrderChangedError);
     assert.ok(error instanceof InvalidInputError);
     assert.equal(error.code, "invalid-input");
+    assert.match(error.message, /price/);
+    return true;
+  });
+  assert.equal(transport.posts.length, 0, "nothing was dispatched");
+});
+
+test("a changed variant name with identical ids still refuses at the last comparison", async () => {
+  // The wire `bezeichnung` is rebuilt from the fresh derivation, so a name change with
+  // every id unchanged must reject instead of silently altering the sent order.
+  const { client, transport, state } = harness();
+  const preview = await client.prepareMealOrder(APPROVED);
+  variantOf(state).name = "Spätzle";
+  await assert.rejects(client.sendMealOrder(preview), (error) => {
+    assert.ok(error instanceof MealOrderChangedError);
+    assert.match(error.message, /variantName/);
+    return true;
+  });
+  assert.equal(transport.posts.length, 0, "nothing was dispatched");
+});
+
+test("a changed meal type name with identical ids still refuses", async () => {
+  // The approval covers the labeled meal type too: a renamed type with every id
+  // unchanged must reject instead of silently altering the approved selection.
+  const { client, transport, state } = harness();
+  const preview = await client.prepareMealOrder(APPROVED);
+  state.row.tage[0].mahlzeitArten[0].name = "Warmes Mittagessen";
+  await assert.rejects(client.sendMealOrder(preview), (error) => {
+    assert.ok(error instanceof MealOrderChangedError);
+    assert.match(error.message, /mealTypeName/);
     return true;
   });
   assert.equal(transport.posts.length, 0, "nothing was dispatched");

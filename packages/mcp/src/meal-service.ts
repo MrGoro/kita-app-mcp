@@ -48,8 +48,9 @@
  * returns just that overview without the per-day reports.
  */
 
-import { createHmac, hkdfSync } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { InvalidInputError, KitaPlusConfigError } from "kitaplus-client";
+import { deriveMealReferenceKey, mealReadChildReference } from "./meal-reference-keys.js";
 import type {
   ChildSummary,
   FacilitiesAndChildren,
@@ -265,9 +266,7 @@ interface VerifiedAccount {
 
 const REFERENCE_PATTERN = /^[0-9a-f]{64}$/;
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-const KEY_BYTES = 32;
 const MIN_KEY_BYTES = 32;
-const HKDF_SALT = "kitaplus-meal-service/v1";
 
 export class MealService {
   readonly #client: KitaPlusClient;
@@ -281,7 +280,7 @@ export class MealService {
       throw new KitaPlusConfigError("The meal service requires the installation key for its references.");
     }
     const master = parseInstallationKey(options.installationKey);
-    this.#referenceKey = Buffer.from(hkdfSync("sha256", master, HKDF_SALT, "meal-reference-binding", KEY_BYTES));
+    this.#referenceKey = deriveMealReferenceKey(master);
   }
 
   /**
@@ -642,9 +641,13 @@ export class MealService {
     externalId: number,
     parentAccountId: number,
   ): string {
-    return this.#ref(
-      `meal-refs/v1|child|${accountId}|${child.id}|${externalId}|${parentAccountId}|${child.facilityId ?? "none"}`,
-    );
+    return mealReadChildReference(this.#referenceKey, {
+      accountId,
+      childId: child.id,
+      externalId,
+      parentAccountId,
+      facilityId: child.facilityId,
+    });
   }
 
   #accountRef(accountId: number, mealAccountId: number): string {
