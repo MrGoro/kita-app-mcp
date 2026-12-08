@@ -410,6 +410,31 @@ test("confirms only a seen state and treats an unproven readback as uncertain", 
   assert.equal(unproven.calls.send, 1);
 });
 
+test("treats duplicated readback rows and contradictory sent/seen states as uncertain", async (t) => {
+  // Two identical sent rows in either order, and any mixed sent/seen pair,
+  // never confirm: only exactly one exact proof may settle the outcome.
+  const cases = [
+    { name: "two sent rows", statuses: [3, 3] },
+    { name: "two sent rows in reverse order", statuses: [3, 3] },
+    { name: "two seen rows", statuses: [4, 4] },
+    { name: "sent then seen", statuses: [3, 4] },
+    { name: "seen then sent", statuses: [4, 3] },
+  ];
+  for (const { name, statuses } of cases) {
+    const h = await harness(t, {
+      onSend: (_request, state) => {
+        state.reports = statuses.map((status) => absenceReport({ status }));
+      },
+    });
+    const prepared = await prepareAndApprove(h);
+    const result = await h.service.submitAbsence({ actionRef: prepared.actionRef, accountId: ACCOUNT });
+    assert.equal(result.kind, "uncertain", name);
+    // The single POST stands; the uncertain row blocks without a second send.
+    assert.equal(h.calls.send, 1, name);
+    assert.equal(h.ledger.get(prepared.actionRef)?.status, "uncertain", name);
+  }
+});
+
 test("stays uncertain on a timeout after dispatch and never retries", async (t) => {
   const h = await harness(t, { sendThrows: new TransportTimeoutError() });
   const prepared = await prepareAndApprove(h);

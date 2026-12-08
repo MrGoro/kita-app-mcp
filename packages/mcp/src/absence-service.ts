@@ -894,6 +894,7 @@ export class AbsenceService {
    */
   #confirmFromReadback(result: { reports: AbsenceReport[] }, effect: AbsenceEffect): "sent" | "seen" | null {
     let confirmation: "sent" | "seen" | null = null;
+    let matches = 0;
     for (const report of result.reports) {
       if (report.childId !== effect.childId) continue;
       if (effect.facilityId !== null && report.facilityId !== null && report.facilityId !== effect.facilityId) {
@@ -910,9 +911,14 @@ export class AbsenceService {
         report.endDate === effect.endDate &&
         report.reason === grundOf(effect.reason);
       if (!exact) return null;
-      if (report.status === 3) confirmation = "sent";
-      else if (report.status === 4) confirmation = "seen";
-      else return null; // status absent or unknown: incomplete proof
+      if (report.status !== 3 && report.status !== 4) return null; // status absent or unknown: incomplete proof
+      const state = report.status === 3 ? "sent" : "seen";
+      // Only exactly one exact proof may confirm; duplicates or contradictory
+      // states keep the outcome uncertain instead of last-row-wins.
+      if (matches > 0 && confirmation !== state) return null;
+      matches += 1;
+      if (matches > 1) return null;
+      confirmation = state;
     }
     return confirmation;
   }
