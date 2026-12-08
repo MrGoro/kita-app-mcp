@@ -4,7 +4,7 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createTerminalPrompter, TerminalRequiredError } from "./prompter.js";
+import { createTerminalPrompter, PromptAbortedError, TerminalRequiredError } from "./prompter.js";
 import {
   FileSessionStore,
   KitaPlusClient,
@@ -57,7 +57,7 @@ interface YearMonth {
   month: number;
 }
 
-export { createTerminalPrompter, TerminalRequiredError };
+export { createTerminalPrompter, PromptAbortedError, TerminalRequiredError };
 export type { PrompterIO, TerminalPrompterStreams } from "./prompter.js";
 
 const BERLIN_TIME_ZONE = "Europe/Berlin";
@@ -374,6 +374,7 @@ function isNodeError(error: unknown, code: string): boolean {
 
 function redactedCode(error: unknown): string {
   if (error instanceof TerminalRequiredError) return "terminal-required";
+  if (error instanceof PromptAbortedError) return "prompt-aborted";
   if (error instanceof KitaPlusError) {
     const status =
       "status" in error && typeof (error as { status?: unknown }).status === "number"

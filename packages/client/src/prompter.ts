@@ -5,7 +5,9 @@
  * inspected prompt behaviour: password and one-time-code characters are
  * suppressed through readline's output hook and are never written to the
  * output stream. Without a TTY every prompt fails with `TerminalRequiredError`
- * instead of reading credentials from a pipe.
+ * instead of reading credentials from a pipe. A prompt that loses its terminal
+ * before an answer is read (EOF, Ctrl-D) fails with `PromptAbortedError`
+ * instead of leaving its promise unsettled.
  */
 
 import { createInterface } from "node:readline";
@@ -18,6 +20,14 @@ export interface PrompterIO {
 }
 
 export class TerminalRequiredError extends Error {}
+
+/** The terminal closed (EOF, Ctrl-D) while a prompt was waiting for an answer. */
+export class PromptAbortedError extends Error {
+  constructor() {
+    super("The terminal prompt was closed before an answer was entered.");
+    this.name = "PromptAbortedError";
+  }
+}
 
 export interface TerminalPrompterStreams {
   input?: NodeJS.ReadableStream & { isTTY?: boolean };
@@ -54,15 +64,29 @@ export function createTerminalPrompter(streams: TerminalPrompterStreams = {}): P
 
   return {
     prompt(label: string): Promise<string> {
-      return new Promise((resolve) => {
-        rl.question(label, (answer) => resolve(answer));
+      return new Promise((resolve, reject) => {
+        // readline emits `close` when the input reaches EOF (Ctrl-D on an empty
+        // line) without ever answering a pending question; reject instead of
+        // leaving the promise unsettled.
+        const onClose = (): void => reject(new PromptAbortedError());
+        rl.once("close", onClose);
+        rl.question(label, (answer) => {
+          rl.removeListener("close", onClose);
+          resolve(answer);
+        });
       });
     },
     promptHidden(label: string): Promise<string> {
       output.write(label);
       muted = true;
-      return new Promise((resolve) => {
+      return new Promise((resolve, reject) => {
+        const onClose = (): void => {
+          muted = false;
+          reject(new PromptAbortedError());
+        };
+        rl.once("close", onClose);
         rl.question("", (answer) => {
+          rl.removeListener("close", onClose);
           muted = false;
           output.write("\n");
           resolve(answer);

@@ -455,3 +455,33 @@ test("real CLI hides password and code with terminal stdin and redirected stdout
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("Ctrl-D at a hidden prompt aborts the CLI with a redacted message instead of hanging", { timeout: 20_000 }, async () => {
+  const { server, state } = await syntheticUpstream();
+  const directory = await mkdtemp(join(tmpdir(), "kitaplus-pty-eof-"));
+  try {
+    const probe = fileURLToPath(new URL("../test-support/terminal-eof-probe.py", import.meta.url));
+    const cli = fileURLToPath(new URL("../dist/live-check.js", import.meta.url));
+    const child = spawn("python3", [probe, process.execPath, cli, server.baseUrl, join(directory, "session.json")]);
+    let output = "", errors = "";
+    child.stdout.on("data", chunk => output += chunk);
+    child.stderr.on("data", chunk => errors += chunk);
+    const code = await new Promise(resolve => child.on("close", resolve));
+    assert.equal(code, 0, errors);
+    const result = JSON.parse(output);
+    assert.equal(result.remaining, 0);
+    // Before the fix a real PTY sending Ctrl-D at "Passwort: " left the prompt
+    // promise unsettled: the CLI could exit with 13 ("Detected unsettled
+    // top-level await") or, once readline had closed, exit silently with 0.
+    // The check must fail closed with exit code 1 and a redacted code.
+    assert.equal(result.code, 1, JSON.stringify(result));
+    assert.match(result.stdout, /prompt-aborted/);
+    assert.equal(/unsettled/i.test(`${result.stdout}${result.stderr}`), false);
+    // The abort happens before any login request is sent.
+    assert.equal(state.loginCalls, 0);
+    expectNoSecret(result.stdout + result.stderr + result.terminal, [PASSWORD, CODE]);
+  } finally {
+    await server.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
