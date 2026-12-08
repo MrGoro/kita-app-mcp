@@ -6,6 +6,7 @@ import { PromptAbortedError, TerminalRequiredError } from "kitaplus-client/promp
 import { KitaPlusError } from "kitaplus-client";
 import { CliError } from "./errors.js";
 import {
+  runApprove,
   runAttachmentDownload,
   runEvents,
   runLogin,
@@ -31,6 +32,7 @@ Bedienung:
   kitaplus-mcp messages                     Mitteilungen suchen (--query, --source all|board|inbox, --from, --to, --limit, --cursor, --attachments)
   kitaplus-mcp message --ref REF            Klartext einer Mitteilung aus einem Listentreffer
   kitaplus-mcp attachment download          Anhangoriginal speichern (--message-ref, --attachment-ref, --out PATH)
+  kitaplus-mcp approve --ref REF            Lokalen Freigabeauftrag interaktiv freigeben oder ablehnen (nur mit Terminal)
   kitaplus-mcp serve http                   Produktiven MCP-Dienst (Streamable HTTP) starten
   kitaplus-mcp serve stdio                  Produktiven MCP-Dienst (stdio) starten
   kitaplus-mcp fixture serve|stdio          Synthetischen Fixture-Dienst starten (Transportprüfung ohne Konto)
@@ -100,7 +102,7 @@ function stringOption(values: Record<string, string | boolean | undefined>, name
  */
 function reportError(error: unknown): string {
   if (error instanceof TerminalRequiredError) {
-    return "login braucht ein interaktives Terminal.";
+    return "login und approve brauchen ein interaktives Terminal.";
   }
   if (error instanceof PromptAbortedError) {
     return "Die Eingabe wurde abgebrochen, bevor eine Antwort vollständig war.";
@@ -200,6 +202,12 @@ async function main(): Promise<void> {
       attachmentRef: required(values, "attachment-ref", command),
       out: required(values, "out", command),
     });
+    return;
+  }
+
+  if (command === "approve") {
+    const { values } = parseOptions(command, rest, { ref: { type: "string" } });
+    await runApprove(contextFrom(values), { ref: required(values, "ref", command) });
     return;
   }
 

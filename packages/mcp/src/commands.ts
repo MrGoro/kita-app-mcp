@@ -20,6 +20,7 @@ import {
   SessionStateUncertainError,
 } from "kitaplus-client";
 import { CliError } from "./errors.js";
+import { openApprovalLedger, renderApprovalSummary } from "./approvals.js";
 import {
   createProductionServer,
   projectAttachmentMetadata,
@@ -199,6 +200,40 @@ export async function runAttachmentDownload(
     await handle.close();
   }
   outputJson({ ...projectAttachmentMetadata(result), path: args.out });
+}
+
+/**
+ * `kitaplus-mcp approve` — the only human approval path of F2. It shows the
+ * stable summary of one stored proposal and records the single decision
+ * through the approval ledger. The prompt requires a real terminal; without
+ * a TTY it fails closed and the proposal stays undecided. A proposal that is
+ * already decided is reported without prompting and is never decided again.
+ * Nothing here approves through a reference, a model boolean or a token.
+ */
+export async function runApprove(context: CommandContext, args: { ref: string }): Promise<void> {
+  const io = createTerminalPrompter();
+  try {
+    const ledger = await openApprovalLedger(context.stateDir);
+    try {
+      const current = ledger.get(args.ref);
+      if (!current) {
+        throw new CliError("Zu dieser Auftragsreferenz ist kein Freigabeauftrag gespeichert.");
+      }
+      if (current.status !== "proposed") {
+        // The decision is final: report the persisted status, never decide again.
+        outputJson(current);
+        return;
+      }
+      io.output(renderApprovalSummary(current));
+      const answer = await io.prompt("Diesen Auftrag genau so ausführen? (Ja/Nein): ");
+      const decision = answer.trim() === "Ja" || answer.trim() === "ja" ? "approve" : "deny";
+      outputJson(ledger.decide(current.ref, decision));
+    } finally {
+      ledger.close();
+    }
+  } finally {
+    io.close?.();
+  }
 }
 
 /** `kitaplus-mcp serve http` — the production Streamable HTTP endpoint. */

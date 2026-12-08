@@ -17,6 +17,7 @@ Geplant sind ein quelloffener TypeScript-API-Client, ein darauf aufbauender MCP-
 | [Docker und Veröffentlichung](docker-betrieb.md) | Generisches Image, Sitzungsdaten, Konfiguration, Netzwerk und Release-Abnahme |
 | [MVP und Ausbaustufen](roadmap.md) | Alltagsfragen, Reihenfolge, Abnahme und offene Produktentscheidungen |
 | [Abwesenheiten und Verpflegung](folgefunktionen.md) | Erkenntnisse aus der PWA und Plan für Kindwahl, Bestellstatus und spätere Schreibvorgänge |
+| [Lokale Freigabegrenze](freigabe-f2.md) | F2: lokales Auftragsbuch und interaktive CLI-Freigabe mit engem Vertrauensmodell |
 | [Designentscheidungen](entscheidungen.md) | Begründete Vorschläge, Alternativen und Auslöser für eine Neubewertung |
 | [Implementierungspläne](implementierung/README.md) | Arbeitspakete, Infrastruktur, Prüfung der Originaldateien und unabhängiges Review |
 
