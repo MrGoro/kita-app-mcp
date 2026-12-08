@@ -28,7 +28,12 @@ import {
   projectFindMessages,
   projectMessageDetail,
 } from "./production-server.js";
-import { createProductionServices, absenceToolsEnabled, serveProduction } from "./production-runtime.js";
+import {
+  createProductionServices,
+  absenceToolsEnabled,
+  mealBookingToolsEnabled,
+  serveProduction,
+} from "./production-runtime.js";
 import { sessionPath } from "./state.js";
 import type { CalendarEventTypeFilter } from "./calendar-service.js";
 
@@ -265,15 +270,27 @@ export async function runServeHttp(context: CommandContext, version: string): Pr
 
 /** `kitaplus-mcp serve stdio` — the same tool catalog over stdio. */
 export async function runServeStdio(context: CommandContext, version: string): Promise<void> {
-  // The opt-in flag is read from the process environment, exactly like the
+  // The opt-in flags are read from the process environment, exactly like the
   // HTTP surface; the default catalog stays the six read tools.
-  const services = await createProductionServices({ ...context, absence: absenceToolsEnabled() });
+  const services = await createProductionServices({
+    ...context,
+    absence: absenceToolsEnabled(),
+    mealBooking: mealBookingToolsEnabled(),
+  });
   const server = createProductionServer(version, {
     calendar: services.calendar,
     messages: services.messages,
     meals: services.meals,
     ...(services.absence
-      ? { absence: { service: services.absence, authenticatedAccountId: () => services.absenceAccountId!() } }
+      ? { absence: { service: services.absence, authenticatedAccountId: () => services.authenticatedAccountId!() } }
+      : {}),
+    ...(services.mealBooking
+      ? {
+          mealBooking: {
+            service: services.mealBooking,
+            authenticatedAccountId: () => services.authenticatedAccountId!(),
+          },
+        }
       : {}),
   });
   await server.connect(new StdioServerTransport());

@@ -38,6 +38,12 @@ import type { AbsenceService, PrepareAbsenceResult, SubmitAbsenceResult } from "
 import type { CalendarService, ListCalendarEventsResult } from "./calendar-service.js";
 import { MealServiceError } from "./meal-service.js";
 import type { GetMealBalanceResult, ListMealBookingsResult, MealService } from "./meal-service.js";
+import { MealBookingServiceError } from "./meal-booking-service.js";
+import type {
+  MealBookingService,
+  PrepareMealBookingResult,
+  SubmitMealBookingResult,
+} from "./meal-booking-service.js";
 import type {
   MessageService,
   FindMessagesResult,
@@ -93,6 +99,20 @@ export interface AbsenceToolServices {
   authenticatedAccountId(): Promise<number>;
 }
 
+/**
+ * The opt-in meal-booking tool pair. The isolated `MealBookingService` stays
+ * the single source of business logic on the same shared approval ledger; the
+ * adapter only maps its interface onto tools and supplies the authenticated
+ * parent account id of the submitting path, which the service re-proves before
+ * the one and only send.
+ */
+export interface MealBookingToolServices {
+  /** The isolated meal-booking workflow bound to the F2 approval ledger. */
+  service: MealBookingService;
+  /** The authenticated parent account id of the current session. */
+  authenticatedAccountId(): Promise<number>;
+}
+
 export interface ProductionServerServices {
   /** Calendar read operation behind `kita_list_events`. */
   calendar: CalendarService;
@@ -106,6 +126,14 @@ export interface ProductionServerServices {
    * The default catalog stays the six read tools.
    */
   absence?: AbsenceToolServices;
+  /**
+   * The two meal-booking tools are registered only when this is provided,
+   * which happens only for an explicitly enabled installation
+   * (`KITAPLUS_MEAL_BOOKING_TOOLS`). This opt-in is independent of the
+   * absence one; both enabled workflows share the one ledger of the state
+   * directory.
+   */
+  mealBooking?: MealBookingToolServices;
 }
 
 const dateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Expected YYYY-MM-DD.");
@@ -173,6 +201,23 @@ const prepareAbsenceInput = z
   .strict();
 
 const submitAbsenceInput = z
+  .object({
+    // The action_ref of a previously prepared, locally approved proposal.
+    action_ref: z.string().min(1),
+  })
+  .strict();
+
+const prepareMealBookingInput = z
+  .object({
+    // The single local booking day; today or later in Europe/Berlin.
+    date: dateString,
+    // Opaque references from earlier choice answers of the same flow.
+    child_ref: z.string().min(1).nullish(),
+    variant_ref: z.string().min(1).nullish(),
+  })
+  .strict();
+
+const submitMealBookingInput = z
   .object({
     // The action_ref of a previously prepared, locally approved proposal.
     action_ref: z.string().min(1),
@@ -453,6 +498,61 @@ const submitAbsenceOutput = z.object({
   summary: z.string().nullable(),
 });
 
+const mealBookingVariantChoiceSchema = z.object({
+  variant_ref: z.string(),
+  label: z.string().nullable(),
+  mealTypeName: z.string().nullable(),
+  // Exact price as the decimal string KitaPlus sent. No currency is inferred.
+  price: z.string(),
+});
+
+const prepareMealBookingOutput = z.object({
+  status: z.enum(["child-choice-required", "variant-choice-required", "already-booked", "prepared"]),
+  // Only with `child-choice-required`; the child choices reuse the shared
+  // opaque child reference shape of the meal read tools.
+  children: z.array(mealChildChoiceSchema),
+  // Only with `variant-choice-required`: the order day and the orderable variants.
+  date: dateString.nullable(),
+  variants: z.array(mealBookingVariantChoiceSchema),
+  // Only with `already-booked`: the exact existing active booking.
+  existing: z
+    .object({
+      date: dateString,
+      mealTypeName: z.string().nullable(),
+      variantName: z.string().nullable(),
+      price: z.string().nullable(),
+    })
+    .nullable(),
+  // Only with `prepared`: the ledger reference of the one approvable send.
+  actionRef: z.string().nullable(),
+  // Expiry of the proposal in epoch milliseconds; only with `prepared`.
+  expiresAt: z.number().int().nullable(),
+  // Only with `prepared`: the exact immutable effect awaiting human approval.
+  preview: z
+    .object({
+      childLabel: z.string().nullable(),
+      facilityName: z.string().nullable(),
+      date: dateString,
+      mealTypeName: z.string().nullable(),
+      variantName: z.string().nullable(),
+      // Exact price as the decimal string KitaPlus sent; no currency is inferred.
+      price: z.string(),
+      // True only with a proven cancelled prior booking that is reordered.
+      reordersCancelledPrior: z.boolean(),
+    })
+    .nullable(),
+});
+
+const submitMealBookingOutput = z.object({
+  status: z.enum(["submitted", "already-booked", "rejected", "parent-app-required", "uncertain", "blocked"]),
+  // Only with `blocked`: the documented reason of this refusal.
+  reason: z.enum(["already-claimed"]).nullable(),
+  // Only with `parent-app-required`: the documented handoff, definitely unwritten.
+  requirement: z.enum(["pin"]).nullable(),
+  // Human-readable, free of raw ids and payloads.
+  summary: z.string().nullable(),
+});
+
 // ---------------------------------------------------------------------------
 // Projections: drop raw DTO fields and record ids, keep source, time,
 // coverage, cursor and warnings.
@@ -658,6 +758,69 @@ export function projectSubmitAbsence(result: SubmitAbsenceResult) {
   };
 }
 
+/**
+ * The meal-booking results are projected one-to-one; the service results and
+ * errors never carry raw ids or payloads, so the projections only flatten the
+ * discriminated kinds onto the published shape.
+ */
+export function projectPrepareMealBooking(result: PrepareMealBookingResult) {
+  switch (result.kind) {
+    case "child-choice-required":
+      return {
+        status: result.kind,
+        children: result.children,
+        date: null,
+        variants: [],
+        existing: null,
+        actionRef: null,
+        expiresAt: null,
+        preview: null,
+      };
+    case "variant-choice-required":
+      return {
+        status: result.kind,
+        children: [],
+        date: result.date,
+        variants: result.variants,
+        existing: null,
+        actionRef: null,
+        expiresAt: null,
+        preview: null,
+      };
+    case "already-booked":
+      return {
+        status: result.kind,
+        children: [],
+        date: null,
+        variants: [],
+        existing: result.existing,
+        actionRef: null,
+        expiresAt: null,
+        preview: null,
+      };
+    case "prepared":
+      return {
+        status: result.kind,
+        children: [],
+        date: null,
+        variants: [],
+        existing: null,
+        actionRef: result.actionRef,
+        expiresAt: result.expiresAt,
+        preview: result.preview,
+      };
+  }
+}
+
+export function projectSubmitMealBooking(result: SubmitMealBookingResult) {
+  return {
+    status: result.kind,
+    reason: result.kind === "blocked" ? result.reason : null,
+    requirement: result.kind === "parent-app-required" ? result.requirement : null,
+    summary: "summary" in result ? result.summary : null,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Error mapping: stable codes, safe messages, actionable next steps
 // ---------------------------------------------------------------------------
@@ -758,6 +921,74 @@ export function mapToolError(error: unknown): ToolFailure {
           "invalid_input",
           error.message,
           "The situation changed since the proposal; prepare the report again.",
+        );
+    }
+  }
+  if (error instanceof MealBookingServiceError) {
+    // Meal-booking failures are public-safe by construction: the service
+    // messages never name raw ids, payloads or upstream free text. Unclear
+    // upstream evidence (absence-unclear, offer-unclear) never reads as a
+    // bookable day and stays an availability signal. A blocked child, a day
+    // without offers or an existing absence is a documented business conflict
+    // with a parent-app step, not a missing module.
+    switch (error.reason) {
+      case "malformed":
+      case "invalid-date":
+        return toolFailure("invalid_input", error.message, "Correct the input and call the tool again.");
+      case "variant-unknown":
+        return toolFailure(
+          "invalid_input",
+          error.message,
+          "Call kita_prepare_meal_booking again for the day and choose one of the variants it lists.",
+        );
+      case "not-visible":
+      case "profile-changed":
+        return toolFailure("not_found", error.message, "Refresh the child profile and retry.");
+      case "blocked":
+        // A blocked proposal is never disclosed beyond its safe status: the
+        // only way forward is a fresh preparation plus local human approval.
+        return toolFailure(
+          "not_found",
+          error.message,
+          "Prepare the booking again and have the parent approve the exact proposal locally with kitaplus-mcp approve in the same state directory; an unapproved proposal never sends.",
+        );
+      case "ambiguous-profile":
+        return toolFailure(
+          "upstream_schema_changed",
+          error.message,
+          "Retry once; if the profile keeps repeating the same child, report it.",
+        );
+      case "absence-unclear":
+      case "offer-unclear":
+        return toolFailure(
+          "upstream_unavailable",
+          error.message,
+          "Retry the call later; unclear upstream evidence is never treated as a bookable day.",
+        );
+      case "child-not-bookable":
+      case "no-offer":
+        return toolFailure(
+          "business_conflict",
+          error.message,
+          "Check the meal offers of the child and the day in the KitaPlus parent app.",
+        );
+      case "absence-blocked":
+        return toolFailure(
+          "business_conflict",
+          error.message,
+          "Manage the absence report in the KitaPlus parent app before any meal order for this day.",
+        );
+      case "identity-not-proven":
+        return toolFailure(
+          "reauth_required",
+          error.message,
+          "Ask the parent to log in to KitaPlus again locally, then prepare and submit again.",
+        );
+      case "effect-changed":
+        return toolFailure(
+          "invalid_input",
+          error.message,
+          "The situation changed since the proposal; prepare the booking again.",
         );
     }
   }
@@ -1122,6 +1353,79 @@ export function createProductionServer(version: string, services: ProductionServ
           const accountId = await absence.authenticatedAccountId();
           return successResult(
             projectSubmitAbsence(await absence.service.submitAbsence({ actionRef: action_ref, accountId })),
+          );
+        } catch (error) {
+          return failureResult(mapToolError(error));
+        }
+      },
+    );
+  }
+
+  // The two meal-booking tools are an independent opt-in on the same shared
+  // approval ledger; the default catalog stays the six read tools. Registration
+  // alone never grants write access: a send happens only for a previously
+  // prepared, human-approved proposal in the same private state directory.
+  const mealBooking = services.mealBooking;
+  if (mealBooking) {
+    server.registerTool(
+      "kita_prepare_meal_booking",
+      {
+        title: "Mahlzeit vorbereiten",
+        description:
+          "Bereitet die Bestellung von genau einer Mahlzeit für genau einen Tag (Europe/Berlin, " +
+          "heute oder später) vor und legt dafür einen kurzlebigen Freigabeauftrag an. Ohne " +
+          "child_ref werden bei mehreren buchbaren Kindern die Auswahl mit Bezeichnung, " +
+          "Einrichtung und unsichtbarer Referenz child_ref gelistet; mit child_ref wird genau " +
+          "dieses Kind geprüft. Ohne variant_ref werden bei mehreren bestellbaren Varianten die " +
+          "Auswahl mit Bezeichnung, Mahlzeit und exaktem Preis gelistet. Eine bestehende aktive " +
+          "Buchung des Tages wird als already-booked ausgewiesen und nie überschrieben; eine " +
+          "Abwesenheit, unklare Buchungsstände, unklare Angebotslagen, ein Tag ohne bestellbare " +
+          "Angebote und unbekannte Varianten werden vor der Vorbereitung abgelehnt. Ein " +
+          "prepared-Ergebnis enthält action_ref und preview und darf erst nach persönlicher " +
+          "Freigabe durch die Eltern mit kitaplus-mcp approve im selben Zustandsordner gesendet " +
+          "werden. Rufe dieses Werkzeug auf, wenn eine Mahlzeit bestellt werden soll.",
+        inputSchema: prepareMealBookingInput,
+        outputSchema: prepareMealBookingOutput,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      },
+      ({ date, child_ref, variant_ref }) =>
+        respond(
+          () =>
+            mealBooking.service.prepareMealBooking({
+              date,
+              // Opaque references only; null is not a value the service accepts.
+              ...(child_ref == null ? {} : { childRef: child_ref }),
+              ...(variant_ref == null ? {} : { variantRef: variant_ref }),
+            }),
+          projectPrepareMealBooking,
+        ),
+    );
+
+    server.registerTool(
+      "kita_submit_meal_booking",
+      {
+        title: "Vorbereitete Mahlzeit senden",
+        description:
+          "Sendet genau eine vorbereitete Mahlzeitbestellung anhand der action_ref aus " +
+          "kita_prepare_meal_booking. Der Aufruf beweist zuerst dasselbe authentifizierte " +
+          "Elternkonto, prüft Abwesenheit, Tag und Variante erneut und sendet genau einmal; nur " +
+          "ein die exakte Wirkung belegender Readback bestätigt submitted. Ohne vorherige " +
+          "persönliche Freigabe mit kitaplus-mcp approve im selben Zustandsordner wird nichts " +
+          "gesendet. Timeout, widersprüchliche oder unvollständige Ergebnisse bleiben uncertain " +
+          "und blockieren weitere Versuche; ein zweiter Sendevorgang wird nie versucht. Ein " +
+          "benötigter PIN endet als parent-app-required, ausdrücklich ungeschrieben.",
+        inputSchema: submitMealBookingInput,
+        outputSchema: submitMealBookingOutput,
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      },
+      async ({ action_ref }) => {
+        try {
+          // The service re-proves this account against the sending bearer.
+          const accountId = await mealBooking.authenticatedAccountId();
+          return successResult(
+            projectSubmitMealBooking(
+              await mealBooking.service.submitMealBooking({ actionRef: action_ref, accountId }),
+            ),
           );
         } catch (error) {
           return failureResult(mapToolError(error));

@@ -27,6 +27,7 @@ import {
 import { FileSessionStore, KitaPlusClient } from "kitaplus-client";
 import { AbsenceService } from "./absence-service.js";
 import { openApprovalLedger, type ApprovalLedger } from "./approvals.js";
+import { MealBookingService } from "./meal-booking-service.js";
 import { CalendarService } from "./calendar-service.js";
 import { MealService } from "./meal-service.js";
 import { MessageService } from "./message-service.js";
@@ -46,8 +47,17 @@ import {
  */
 export const MAX_MCP_REQUEST_BYTES = 64 * 1024;
 
-/** Accepted values of the opt-in absence flag; anything else is a startup error. */
-const ABSENCE_FLAG_VALUES = new Set(["1", "true", "on"]);
+/** Accepted values of the opt-in write flags; anything else is a startup error. */
+const OPT_IN_FLAG_VALUES = new Set(["1", "true", "on"]);
+
+function optInFlagEnabled(env: NodeJS.ProcessEnv, name: string): boolean {
+  const value = env[name]?.trim().toLowerCase();
+  if (value === undefined || value === "") return false;
+  if (!OPT_IN_FLAG_VALUES.has(value)) {
+    throw new CliError(`${name} must be 1, true or on (or unset).`);
+  }
+  return true;
+}
 
 /**
  * The opt-in flag for the two absence tools, read from the environment of the
@@ -59,12 +69,20 @@ const ABSENCE_FLAG_VALUES = new Set(["1", "true", "on"]);
  * write access to a read-only invocation.
  */
 export function absenceToolsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  const value = env.KITAPLUS_ABSENCE_TOOLS?.trim().toLowerCase();
-  if (value === undefined || value === "") return false;
-  if (!ABSENCE_FLAG_VALUES.has(value)) {
-    throw new CliError("KITAPLUS_ABSENCE_TOOLS must be 1, true or on (or unset).");
-  }
-  return true;
+  return optInFlagEnabled(env, "KITAPLUS_ABSENCE_TOOLS");
+}
+
+/**
+ * The independent opt-in flag for the two meal-booking tools. Unset or empty
+ * keeps the default six-read catalog; `1`, `true` or `on` enables
+ * `kita_prepare_meal_booking` and `kita_submit_meal_booking`. When both
+ * write flags are set, both workflows share the one approval ledger of the
+ * same state directory. Like the absence flag, this one only registers the
+ * tools: a send still requires a prepared proposal that the private operator
+ * approved with `kitaplus-mcp approve`.
+ */
+export function mealBookingToolsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return optInFlagEnabled(env, "KITAPLUS_MEAL_BOOKING_TOOLS");
 }
 
 export interface ProductionServices {
@@ -73,14 +91,16 @@ export interface ProductionServices {
   messages: MessageService;
   meals: MealService;
   /**
-   * The approval ledger and the absence workflow, present only for an
-   * explicitly enabled installation. The read-only services never open the
-   * ledger storage.
+   * The approval ledger and the enabled write workflows, present only for an
+   * explicitly enabled installation. Both opt-ins share the one ledger of the
+   * state directory, and the read-only services never open the ledger storage.
    */
   ledger?: ApprovalLedger;
   absence?: AbsenceService;
+  /** The isolated meal-booking workflow, present only when its own flag is enabled. */
+  mealBooking?: MealBookingService;
   /** The authenticated parent account id of the current session. */
-  absenceAccountId?: () => Promise<number>;
+  authenticatedAccountId?: () => Promise<number>;
 }
 
 export interface ProductionServicesOptions {
@@ -92,6 +112,8 @@ export interface ProductionServicesOptions {
   now?: () => number;
   /** Build the approval ledger and the absence service; only for an explicitly enabled installation. */
   absence?: boolean;
+  /** Build the meal-booking service on the same shared ledger; an independent opt-in. */
+  mealBooking?: boolean;
 }
 
 /**
@@ -128,16 +150,24 @@ export async function createProductionServices(
       installationKey,
     }),
   };
-  if (options.absence) {
-    // Only the explicitly enabled path opens the ledger storage and builds
-    // the absence service; the read-only services never do.
+  if (options.absence || options.mealBooking) {
+    // Only the explicitly enabled path opens the ledger storage, and every
+    // enabled workflow of this state directory shares the one ledger.
     const ledger = await openApprovalLedger(stateDir, options.now ? { now: options.now } : {});
     services.ledger = ledger;
-    services.absence = new AbsenceService(client, ledger, {
-      installationKey,
-      ...(options.now ? { now: options.now } : {}),
-    });
-    services.absenceAccountId = async () => (await client.getAccountId()).id;
+    if (options.absence) {
+      services.absence = new AbsenceService(client, ledger, {
+        installationKey,
+        ...(options.now ? { now: options.now } : {}),
+      });
+    }
+    if (options.mealBooking) {
+      services.mealBooking = new MealBookingService(client, ledger, {
+        installationKey,
+        ...(options.now ? { now: options.now } : {}),
+      });
+    }
+    services.authenticatedAccountId = async () => (await client.getAccountId()).id;
   }
   return services;
 }
@@ -167,7 +197,14 @@ export async function serveProduction(
   const token = await loadOrCreateBearerToken(stateDir, env);
   const expectedAuthorization = Buffer.from(`Bearer ${token}`);
 
-  const services = await createProductionServices({ ...options, absence: absenceToolsEnabled(env) }, env);
+  const services = await createProductionServices(
+    {
+      ...options,
+      absence: absenceToolsEnabled(env),
+      mealBooking: mealBookingToolsEnabled(env),
+    },
+    env,
+  );
   const extraHosts = env.KITAPLUS_MCP_HOSTS?.split(",").map((host) => host.trim()).filter(Boolean) ?? [];
   const validateHost = hostHeaderValidation(["localhost", "127.0.0.1", "[::1]", ...extraHosts]);
   // The endpoint is server-to-server and does not accept browser origins.
@@ -208,7 +245,15 @@ export async function serveProduction(
         ? {
             absence: {
               service: services.absence,
-              authenticatedAccountId: () => services.absenceAccountId!(),
+              authenticatedAccountId: () => services.authenticatedAccountId!(),
+            },
+          }
+        : {}),
+      ...(services.mealBooking
+        ? {
+            mealBooking: {
+              service: services.mealBooking,
+              authenticatedAccountId: () => services.authenticatedAccountId!(),
             },
           }
         : {}),

@@ -46,7 +46,9 @@ node packages/mcp/dist/cli.js serve stdio    # derselbe Katalog über stdio
 
 Jeder `POST /mcp` braucht den Bearer-Token aus `KITAPLUS_MCP_TOKEN_FILE` oder, ohne diese Variable, aus der Datei `mcp-token` im Zustandsordner (wird beim ersten Start erzeugt, Rechte 0600). Der Dienst bindet standardmäßig nur an Loopback; `KITAPLUS_BIND_HOST`, `KITAPLUS_PORT` und `KITAPLUS_MCP_HOSTS` (kommagetrennte erlaubte `Host`-Werte) steuern das. `/healthz` und `/readyz` antworten ohne Token und ohne Kontodaten.
 
-`KITAPLUS_ABSENCE_TOOLS=1` (auch `true` oder `on`) schaltet bei `serve http` und `serve stdio` zusätzlich die opt-in-Tools `kita_prepare_absence` und `kita_submit_absence` frei; ohne die Variable bleibt der Katalog die sechs Lese-Tools. Die Variable allein gewährt nie Schreibzugriff: gesendet wird nur eine vorher vorbereitete Meldung, die der private Betreiber mit `kitaplus-mcp approve` im selben Zustandsordner freigegeben hat. Details im [Tool-Vertrag](docs/tool-schnittstelle.md).
+`KITAPLUS_ABSENCE_TOOLS=1` (auch `true` oder `on`) schaltet bei `serve http` und `serve stdio` zusätzlich die opt-in-Tools `kita_prepare_absence` und `kita_submit_absence` frei; ohne die Variable bleibt der Katalog die sechs Lese-Tools. Die Variable allein gewährt nie Schreibzugriff: gesendet wird nur eine vorher vorbereitete Meldung, die der private Betreiber mit `kitaplus-mcp approve` im selben Zustandsordner freigegeben hat.
+
+`KITAPLUS_MEAL_BOOKING_TOOLS=1` (auch `true` oder `on`) ist ein unabhängiges Opt-in für die Tools `kita_prepare_meal_booking` und `kita_submit_meal_booking`; sind beide Flags gesetzt, teilen beide Abläufe das eine Freigabe-Register desselben Zustandsordners. Auch hier gewährt die Variable allein nie Schreibzugriff. Details im [Tool-Vertrag](docs/tool-schnittstelle.md).
 
 Beispiel für einen lokalen MCP-Client (HTTP):
 

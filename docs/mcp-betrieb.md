@@ -32,6 +32,10 @@ OpenAI dokumentiert mobile Nutzung für Plugins, die dem jeweiligen Konto zur Ve
 
 `KITAPLUS_ABSENCE_TOOLS=1` (auch `true` oder `on`) registriert bei `serve http` und `serve stdio` zusätzlich `kita_prepare_absence` und `kita_submit_absence`; ohne die Variable bleibt der Katalog die sechs Lese-Tools und der Freigabespeicher wird nicht geöffnet. Die Flag allein gewährt keinen Schreibzugriff: `kita_submit_absence` sendet nur eine vorher vorbereitete Meldung, die der private Betreiber mit `kitaplus-mcp approve` im selben Zustandsordner persönlich freigegeben hat, und sendet genau einmal. Der Vertrag der beiden Tools steht im [Tool-Vertrag](tool-schnittstelle.md).
 
+## Opt-in-Mahlzeiten-Tools
+
+`KITAPLUS_MEAL_BOOKING_TOOLS=1` (auch `true` oder `on`) ist ein unabhängiges Opt-in: es registriert zusätzlich `kita_prepare_meal_booking` und `kita_submit_meal_booking` und öffnet den Freigabespeicher auch ohne das Abwesenheit-Flag. Sind beide Flags gesetzt, teilen beide Abläufe das eine Register desselben Zustandsordners. Wie beim Abwesenheit-Opt-in gewährt die Flag allein keinen Schreibzugriff: `kita_submit_meal_booking` sendet nur eine vorher vorbereitete Bestellung, die der private Betreiber mit `kitaplus-mcp approve` im selben Zustandsordner persönlich freigegeben hat, und sendet genau einmal. Der Vertrag der beiden Tools steht im [Tool-Vertrag](tool-schnittstelle.md).
+
 Der geplante Umfang gilt für normale Chats. Für Deep Research und Company Knowledge dokumentiert OpenAI einen eigenen Kompatibilitätsvertrag mit den Tools `search` und `fetch`. [MCP-Server für ChatGPT erstellen](https://developers.openai.com/api/docs/mcp)
 
 ## Vollständige Anhänge in ChatGPT

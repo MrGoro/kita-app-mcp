@@ -250,12 +250,12 @@ test("the opt-in flag parses strictly and the default services never open the le
   const readOnly = await createProductionServices({ stateDir: dir });
   assert.equal(readOnly.absence, undefined);
   assert.equal(readOnly.ledger, undefined);
-  assert.equal(readOnly.absenceAccountId, undefined);
+  assert.equal(readOnly.authenticatedAccountId, undefined);
   assert.equal((await readdir(dir)).includes("approvals.sqlite"), false);
 
   const enabled = await createProductionServices({ stateDir: dir, absence: true });
   assert.ok(enabled.absence, "an explicitly enabled installation builds the absence service");
-  assert.equal(typeof enabled.absenceAccountId, "function");
+  assert.equal(typeof enabled.authenticatedAccountId, "function");
   enabled.ledger.close();
 });
 

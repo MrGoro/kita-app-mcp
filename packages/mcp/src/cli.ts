@@ -44,10 +44,12 @@ Gemeinsame Optionen:
 Umgebungsvariablen des Dienstes: KITAPLUS_BIND_HOST, KITAPLUS_PORT, KITAPLUS_STATE_DIR,
 KITAPLUS_MCP_HOSTS, KITAPLUS_MCP_TOKEN_FILE, KITAPLUS_INSTALLATION_KEY_FILE,
 KITAPLUS_ABSENCE_TOOLS (1, true oder on; schaltet bei serve http/stdio die opt-in-Tools
-kita_prepare_absence und kita_submit_absence frei. Ohne die Variable bleibt der Katalog
-die sechs Lese-Tools. Die Variable allein gewährt nie Schreibzugriff: gesendet wird nur
-eine vorher vorbereitete Meldung, die der private Betreiber mit kitaplus-mcp approve im
-selben Zustandsordner freigegeben hat.).
+kita_prepare_absence und kita_submit_absence frei), KITAPLUS_MEAL_BOOKING_TOOLS (1, true oder
+on; schaltet die unabhängigen opt-in-Tools kita_prepare_meal_booking und
+kita_submit_meal_booking frei, auf demselben gemeinsamen Freigage-Register). Ohne die
+Variablen bleibt der Katalog die sechs Lese-Tools. Die Variablen allein gewähren nie
+Schreibzugriff: gesendet wird nur eine vorher vorbereitete Meldung oder Bestellung, die der
+private Betreiber mit kitaplus-mcp approve im selben Zustandsordner freigegeben hat.).
 `;
 
 /** Shared option definitions for every local command. */
