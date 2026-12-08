@@ -715,6 +715,11 @@ export class KitaPlusClient {
     if (!body) {
       throw new UnexpectedResponseError(path, response.status, "response body must be a JSON object.");
     }
+    // An explicit `success:false` fails closed even when `data.id` would match:
+    // the upstream denied the identity read, so the bearer is never proven.
+    if (body.success === false) {
+      throw new UpstreamRejectedError(path, response.status);
+    }
     const account = parseAccount(body, { endpoint: path, status: response.status });
     if (account.id !== expectedParentAccountId) {
       throw new InvalidInputError(
@@ -742,8 +747,12 @@ export class KitaPlusClient {
     }
     if (response.status >= 500) throw new UpstreamUnavailableError(path, response.status);
     if (body) {
-      if (body.pinNeeded === true) return "pin-needed";
-      if (body.abbestellungNeeded === true) return "bestellung-cancellation-needed";
+      // A 401/403 after dispatch contradicts a documented handoff: the write
+      // state is uncertain, so the PIN/cancellation flags are not trusted as
+      // proof that nothing was written.
+      const authRejected = response.status === 401 || response.status === 403;
+      if (body.pinNeeded === true && !authRejected) return "pin-needed";
+      if (body.abbestellungNeeded === true && !authRejected) return "bestellung-cancellation-needed";
       if (response.status >= 200 && response.status < 300 && body.success === true) return "accepted";
       // An auth rejection after a just-proven bearer is contradictory for a mutation, so it
       // stays an unknown outcome instead of a documented rejection.

@@ -9,6 +9,7 @@ import {
   TransportError,
   TransportTimeoutError,
   UnexpectedResponseError,
+  UpstreamRejectedError,
   UpstreamUnavailableError,
 } from "kitaplus-client";
 import {
@@ -313,6 +314,30 @@ test("401 after the send began is reported once without refresh or replay", asyn
   await assert.rejects(client.sendAbsenceReport(VALID), UnexpectedResponseError);
   assert.equal(transport.posts.length, 1);
   assert.equal(transport.requests.filter((request) => new URL(request.url).pathname === "/app/refresh_token").length, 0);
+});
+
+test("an identity response that explicitly denies fails closed even when the id matches", async () => {
+  const { client, transport } = clientWith(routes({
+    "/benutzer/get_own": () => jsonResponse({ success: false, data: { id: 7 } }),
+    [ABSENCE_SAVE]: () => jsonResponse({ success: true }),
+  }));
+  await assert.rejects(client.sendAbsenceReport(VALID), UpstreamRejectedError);
+  assert.equal(transport.posts.length, 0);
+});
+
+test("401/403 after dispatch stays uncertain even with a PIN or cancellation flag", async () => {
+  const cases = [
+    [401, { success: false, pinNeeded: true }],
+    [403, { success: false, abbestellungNeeded: true }],
+  ];
+  for (const [status, body] of cases) {
+    const { client, transport } = clientWith(saveRoutes({
+      [ABSENCE_SAVE]: () => jsonResponse(body, status),
+    }));
+    await assert.rejects(client.sendAbsenceReport(VALID), UnexpectedResponseError);
+    assert.equal(transport.posts.length, 1);
+    assert.equal(transport.requests.length, 2); // one identity GET and exactly one POST, no refresh or replay
+  }
 });
 
 test("429, 5xx, network failure and timeout each attempt the POST exactly once", async () => {
