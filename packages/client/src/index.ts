@@ -17,6 +17,7 @@ export {
   KitaPlusError,
   LoginRejectedError,
   MaintenanceError,
+  MealOrderChangedError,
   RateLimitedError,
   ReauthRequiredError,
   ResponseTooLargeError,

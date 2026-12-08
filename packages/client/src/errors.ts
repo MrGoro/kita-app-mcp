@@ -64,6 +64,21 @@ export class InvalidInputError extends KitaPlusError {
   }
 }
 
+/**
+ * The send-time fresh reads disagree with the verified preview: a changed price, account
+ * link, user or day fact. This is a checked input change, never an identity failure: nothing
+ * was dispatched and the caller must build a new preview. It stays an `InvalidInputError` for
+ * callers that only handle the base type, while typed callers can separate it from genuine
+ * authentication failures without matching message text.
+ */
+export class MealOrderChangedError extends InvalidInputError {
+  constructor(changed: readonly string[]) {
+    super(
+      `The meal order changed since the verified preview (${changed.join(", ")}); a new preview is required. Nothing was sent.`,
+    );
+  }
+}
+
 export class TransportError extends KitaPlusError {
   constructor(
     message = "The KitaPlus request failed before a response was received.",

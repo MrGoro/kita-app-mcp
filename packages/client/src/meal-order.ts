@@ -1,4 +1,4 @@
-import { InvalidInputError, UnexpectedResponseError } from "./errors.js";
+import { MealOrderChangedError, UnexpectedResponseError } from "./errors.js";
 import type { ChildSummary, MealOrderData, MealOrderPreviewRequest, MealType, MealVariant } from "./types.js";
 
 const PROFILE_PATH = "/benutzer/get_einrichtungen_kinder";
@@ -392,9 +392,7 @@ export function buildMealOrderSendForm(
     if (freshValue !== previewValue) changed.push(label);
   }
   if (changed.length > 0) {
-    throw new InvalidInputError(
-      `The meal order changed since the verified preview (${changed.join(", ")}); a new preview is required. Nothing was sent.`,
-    );
+    throw new MealOrderChangedError(changed);
   }
 
   const order = {

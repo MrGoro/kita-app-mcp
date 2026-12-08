@@ -3,9 +3,11 @@
 // absence blocks), the one-shot submit with its readback confirmation, the
 // PIN handoff, uncertain blocking outcomes and the account/ownership gates.
 // The shared F3 ledger child key and the cross-operation blocking are
-// exercised with a real ApprovalLedger shared by both services. All data is
-// synthetic; a structural fake client stands in for the reviewed
-// kitaplus-client calls. No MCP tool is registered and no account is contacted.
+// exercised with a real ApprovalLedger shared by both services. Most data is
+// synthetic and a structural fake client stands in for the reviewed
+// kitaplus-client calls; the reproduced price-change race and the changed-
+// order refusal additionally run the real kitaplus-client over the fake wire
+// transport. No MCP tool is registered and no account is contacted.
 
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -21,11 +23,20 @@ import { AbsenceService } from "../dist/absence-service.js";
 import { childLedgerReference, deriveChildReferenceKey } from "../dist/absence-service.js";
 import { openApprovalLedger } from "../dist/approvals.js";
 import {
+  KitaPlusClient,
   MealOrderPreview,
+  MemorySessionStore,
   ReauthRequiredError,
   TransportTimeoutError,
   UnexpectedResponseError,
 } from "kitaplus-client";
+import {
+  FakeTransport,
+  NOW,
+  jsonResponse,
+  makeSession,
+  routes,
+} from "../../client/test-support/upstream.mjs";
 
 const KEY = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 // The three id namespaces stay strictly apart in every test.
@@ -102,7 +113,7 @@ function freeDay(date) {
   return mealDay(date);
 }
 
-function bookedDay(date, variantId = 2) {
+function bookedDay(date, variantId = 2, overrides = {}) {
   return mealDay(
     date,
     [
@@ -110,6 +121,7 @@ function bookedDay(date, variantId = 2) {
         id: variantId,
         bookingState: "booked",
         booking: { isCancelled: false, raw: { id: 900 } },
+        ...overrides,
       }),
     ],
   );
@@ -160,7 +172,11 @@ async function harness(t, spec = {}) {
       calls.meals += 1;
       if (spec.daysFor) return { days: spec.daysFor(request, calls), row: null, source: SRC };
       const booked = spec.bookedAfterSend === true && lastVariantId !== null;
-      return { days: [booked ? bookedDay(request.from, lastVariantId) : freeDay(request.from)], row: null, source: SRC };
+      return {
+        days: [booked ? bookedDay(request.from, lastVariantId, spec.bookedVariant) : freeDay(request.from)],
+        row: null,
+        source: SRC,
+      };
     },
     async prepareMealOrder(request) {
       calls.prepare += 1;
@@ -739,4 +755,230 @@ test("malformed references are refused before any read of the offers", async (t)
   );
   const result = await h.service.prepareMealBooking({ date: DATE });
   assert.equal(result.kind, "prepared");
+});
+
+// ---------------------------------------------------------------------------
+// Real kitaplus-client over the fake wire transport: the reproduced
+// price-change race and the changed-order refusal run against genuinely
+// derived client previews. Loopback only; no account is contacted.
+// ---------------------------------------------------------------------------
+
+const MEAL_ACCOUNT_ID = 9087;
+const ROW_KIND_ID = 777;
+const VPP_BENUTZER_ID = 555;
+
+function wireState() {
+  return {
+    own: {
+      id: ACCOUNT,
+      benutzerToElternkonto: [
+        {
+          id: 555,
+          vppBenutzerId: VPP_BENUTZER_ID,
+          elternkonto: { id: PARENT_ID, verpflegungskontoId: MEAL_ACCOUNT_ID },
+        },
+      ],
+    },
+    kinder: {
+      kinder: [
+        {
+          id: CHILD_ID,
+          vorname: "Mila",
+          idExtern: EXTERNAL_ID,
+          istVppAktiv: true,
+          einrichtungId: FACILITY_ID,
+          elternkonto: {
+            id: PARENT_ID,
+            verpflegungskontoId: MEAL_ACCOUNT_ID,
+            einrichtung: { id: FACILITY_ID, currentStammdaten: { name: "Kita Nord" } },
+          },
+        },
+      ],
+      gruppen: [],
+      projektgruppen: [],
+    },
+    row: {
+      kindId: ROW_KIND_ID,
+      kindKitaPlusId: EXTERNAL_ID,
+      verpflegungskonto: {
+        id: MEAL_ACCOUNT_ID,
+        istAktiv: true,
+        kontostand: "25.00",
+        vppTechInfos: "vpp-tech-info-synthetic",
+        vppTechInfosSign: "vpp-tech-sign-synthetic",
+      },
+      tage: [
+        {
+          datum: `${DATE}T00:00:00`,
+          mahlzeitArten: [
+            {
+              id: 1,
+              name: "Mittagessen",
+              istBestellbar: true,
+              istAbbestellbar: true,
+              varianten: [
+                {
+                  id: 2,
+                  name: "Nudeln",
+                  preis: "3.85",
+                  istBestellbar: true,
+                  istAbbestellbar: true,
+                  bestellung: null,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+function wireVariant(state) {
+  return state.row.tage[0].mahlzeitArten[0].varianten[0];
+}
+
+/**
+ * The real client with route hooks that see every request before it is
+ * served: `own`, `meal` and `absence` receive their 1-based read count and
+ * the mutable fixture state, so a test can flip a fact at an exact point of
+ * the submit timeline.
+ */
+async function wireHarness(t, hooks = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "kitaplus-meal-wire-"));
+  let ledgerMs = NOW_MS;
+  const ledger = await openApprovalLedger(dir, { now: () => (ledgerMs += 1_000) });
+  t.after(async () => {
+    ledger.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const state = wireState();
+  const seen = { own: 0, kinder: 0, meal: 0, absence: 0 };
+  const transport = new FakeTransport(
+    routes({
+      "/benutzer/get_own": () => {
+        seen.own += 1;
+        hooks.own?.(seen.own, state);
+        return jsonResponse({ success: true, data: state.own });
+      },
+      "/benutzer/get_einrichtungen_kinder": () => {
+        seen.kinder += 1;
+        hooks.kinder?.(seen.kinder, state);
+        return jsonResponse(state.kinder);
+      },
+      "/vpp/bestelldaten": () => {
+        seen.meal += 1;
+        hooks.meal?.(seen.meal, state);
+        return jsonResponse({ success: true, data: [state.row] });
+      },
+      "/abwesenheitsmeldung/getAbwesenheitsmeldungen": () => {
+        seen.absence += 1;
+        hooks.absence?.(seen.absence, state);
+        return jsonResponse({ success: true, data: [] });
+      },
+      "/vpp/bestellungen": () => jsonResponse({ success: true }),
+    }),
+  );
+  const client = new KitaPlusClient({
+    sessionStore: new MemorySessionStore(makeSession()),
+    transport,
+    now: () => NOW,
+    retries: { maxRetries: 0 },
+  });
+  const service = new MealBookingService(client, ledger, { installationKey: KEY, now: () => NOW_MS });
+  return { ledger, service, transport, state, seen };
+}
+
+test("an approved price change after the claim is refused by the fresh preview comparison, with zero POSTs", async (t) => {
+  // The post-claim absence projection (#3) already returned clear at the
+  // approved price; the price flips on the profile read of the fresh preview
+  // (kinder #3), so the client's fresh preview comes back at the new 4.00
+  // while the approved effect still carries the approved 3.85.
+  const h = await wireHarness(t, {
+    kinder: (count, state) => {
+      if (count === 3) wireVariant(state).preis = "4.00";
+    },
+  });
+  const prepared = await h.service.prepareMealBooking({ date: DATE });
+  assert.equal(prepared.kind, "prepared");
+  assert.equal(prepared.preview.price, "3.85");
+  h.ledger.decide(prepared.actionRef, "approve");
+  await assert.rejects(
+    () => h.service.submitMealBooking({ actionRef: prepared.actionRef, accountId: ACCOUNT }),
+    (error) => {
+      assert.ok(error instanceof MealBookingServiceError);
+      assert.equal(error.reason, "effect-changed");
+      assert.match(error.message, /prepare the booking again/i);
+      return true;
+    },
+  );
+  assert.equal(h.transport.posts.length, 0, "the changed price never reached the wire");
+  // A closed rejection: the proposal ends rejected, never uncertain.
+  assert.equal(h.ledger.get(prepared.actionRef).status, "rejected");
+});
+
+test("the client's final changed-order refusal maps to effect-changed, not identity-not-proven", async (t) => {
+  // The price flips after the fresh preview is built but before the send's
+  // own fresh read (the fourth order-data read): the client rejects the
+  // changed order before dispatch and the answer must be prepare again,
+  // never log in again.
+  const h = await wireHarness(t, {
+    meal: (count, state) => {
+      if (count === 4) wireVariant(state).preis = "4.00";
+    },
+  });
+  const prepared = await h.service.prepareMealBooking({ date: DATE });
+  assert.equal(prepared.preview.price, "3.85");
+  h.ledger.decide(prepared.actionRef, "approve");
+  await assert.rejects(
+    () => h.service.submitMealBooking({ actionRef: prepared.actionRef, accountId: ACCOUNT }),
+    (error) => {
+      assert.ok(error instanceof MealBookingServiceError);
+      assert.notEqual(error.reason, "identity-not-proven");
+      assert.equal(error.reason, "effect-changed");
+      assert.match(error.message, /prepare the booking again/i);
+      return true;
+    },
+  );
+  assert.equal(h.transport.posts.length, 0, "the changed order was never dispatched");
+  assert.equal(h.ledger.get(prepared.actionRef).status, "rejected");
+});
+
+test("a genuine identity failure during the sending-bearer proof stays identity-not-proven", async (t) => {
+  // The sixth `/benutzer/get_own` read is the one-shot sender's identity
+  // proof: prepare (2 reads), the submit gate (1), the fresh preview (1) and
+  // the send's derivation read (1) precede it. A foreign account there is a
+  // real authentication failure and keeps its own typed refusal.
+  const h = await wireHarness(t, {
+    own: (count, state) => {
+      if (count === 6) state.own.id = ACCOUNT + 1;
+    },
+  });
+  const prepared = await h.service.prepareMealBooking({ date: DATE });
+  h.ledger.decide(prepared.actionRef, "approve");
+  await assert.rejects(
+    () => h.service.submitMealBooking({ actionRef: prepared.actionRef, accountId: ACCOUNT }),
+    (error) => {
+      assert.ok(error instanceof MealBookingServiceError);
+      assert.equal(error.reason, "identity-not-proven");
+      return true;
+    },
+  );
+  assert.equal(h.transport.posts.length, 0, "an unproven bearer never dispatches");
+  assert.equal(h.ledger.get(prepared.actionRef).status, "rejected");
+});
+
+test("a readback with a different price or variant never confirms the send", async (t) => {
+  // The send is accepted, but the unique readback row must carry the exact
+  // approved variant and price; any difference stays an uncertainty and is
+  // never claimed as a success.
+  for (const bookedVariant of [{ price: "4.00" }, { id: 99 }]) {
+    const h = await harness(t, { bookedAfterSend: true, bookedVariant });
+    const result = await preparedMeal(h);
+    h.ledger.decide(result.actionRef, "approve");
+    const submit = await h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT });
+    assert.equal(submit.kind, "uncertain", JSON.stringify(bookedVariant));
+    assert.equal(h.ledger.get(result.actionRef).status, "uncertain");
+    assert.equal(h.calls.send, 1, "no second attempt while the outcome is uncertain");
+  }
 });

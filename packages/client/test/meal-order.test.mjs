@@ -4,6 +4,7 @@ import {
   InvalidInputError,
   KitaPlusClient,
   KitaPlusConfigError,
+  MealOrderChangedError,
   MealOrderPreview,
   MemorySessionStore,
   UnexpectedResponseError,
@@ -511,6 +512,21 @@ for (const [label, mutate, errorClass] of sendRejections) {
     assert.equal(transport.posts.length, 0, "nothing was dispatched");
   });
 }
+
+test("the changed-order refusal is the typed MealOrderChangedError, still an InvalidInputError", async () => {
+  // Typed callers separate a changed input from a genuine identity failure
+  // by class, never by message text; base-type callers keep working.
+  const { client, transport, state } = harness();
+  const preview = await client.prepareMealOrder(APPROVED);
+  variantOf(state).preis = "3.90";
+  await assert.rejects(client.sendMealOrder(preview), (error) => {
+    assert.ok(error instanceof MealOrderChangedError);
+    assert.ok(error instanceof InvalidInputError);
+    assert.equal(error.code, "invalid-input");
+    return true;
+  });
+  assert.equal(transport.posts.length, 0, "nothing was dispatched");
+});
 
 test("send requires the preview instance from prepareMealOrder", async () => {
   const { client, transport } = harness();

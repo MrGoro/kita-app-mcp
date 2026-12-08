@@ -26,7 +26,7 @@
  */
 
 import { createHash, createHmac, hkdfSync } from "node:crypto";
-import { InvalidInputError, KitaPlusConfigError, ReauthRequiredError } from "kitaplus-client";
+import { InvalidInputError, KitaPlusConfigError, MealOrderChangedError, ReauthRequiredError } from "kitaplus-client";
 import type {
   AbsenceReport,
   ChildSummary,
@@ -829,10 +829,12 @@ export class MealBookingService {
    * The single dispatch and its confirmation. The client rebuilds every
    * preview fact from fresh reads before the form goes out exactly once,
    * proving the session belongs to the proposal's authenticated account.
-   * Every failure of the pre-send preparation is definite (nothing was sent);
+   * Every failure of the pre-send preparation is definite (nothing was sent),
+   * including a fresh preview that no longer matches the approved effect;
    * every failure after the dispatch began stays uncertain and blocking,
    * because a second attempt could duplicate the write; only a readback that
-   * proves the exact child, day, variant and an active order confirms it.
+   * proves the exact child, day, variant, exact price and an active order
+   * confirms it.
    */
   async #dispatchOnce(
     proposal: ApprovalProposal,
@@ -857,10 +859,43 @@ export class MealBookingService {
       throw error;
     }
 
+    // The client's fresh preview must still agree with the immutable approved
+    // effect in every compared fact: the authenticated account, the exact
+    // child and external id, the linked parent account, the day, the variant
+    // and the exact price. A preview rebuilt after an upstream change (for
+    // example a price change between the pre-claim recheck and this read)
+    // would otherwise send the new fact; here it is definitely unwritten, so
+    // the proposal ends as a closed refusal and never as an uncertainty.
+    if (
+      preview.authenticatedAccountId !== authenticatedAccountId ||
+      preview.childId !== effect.childId ||
+      preview.childExternalId !== selected.externalId ||
+      preview.parentAccountId !== effect.parentAccountId ||
+      preview.date !== effect.date ||
+      preview.variantId !== effect.variantId ||
+      preview.price !== effect.price
+    ) {
+      this.#ledger.finalize(proposal.ref, "rejected");
+      throw new MealBookingServiceError(
+        "effect-changed",
+        "The fresh order preview no longer matches the approved booking; prepare the booking again. Nothing was sent.",
+      );
+    }
+
     let result: MealOrderSendResult;
     try {
       result = await this.#client.sendMealOrder(preview);
     } catch (error) {
+      if (error instanceof MealOrderChangedError) {
+        // The client's final changed-order check rejected the send after its
+        // own fresh preview rebuild: definitely unwritten, a changed effect,
+        // never an identity failure.
+        this.#ledger.finalize(proposal.ref, "rejected");
+        throw new MealBookingServiceError(
+          "effect-changed",
+          "The order changed since the verified preview; prepare the booking again. Nothing was sent.",
+        );
+      }
       if (error instanceof InvalidInputError || error instanceof ReauthRequiredError) {
         // Thrown by the identity proof before the form was dispatched.
         this.#ledger.finalize(proposal.ref, "rejected");
@@ -965,8 +1000,9 @@ export class MealBookingService {
   /**
    * Proves the accepted send from a fresh order-data read: exactly one day
    * row for the day and exactly one variant of the effect carrying a booked,
-   * provably active order. Anything missing, incomplete or contradictory is
-   * not a confirmation and keeps the outcome uncertain.
+   * provably active order with the exact approved price. Anything missing,
+   * incomplete, contradictory or priced differently is not a confirmation
+   * and keeps the outcome uncertain; a mismatch is never claimed as success.
    */
   #confirmFromReadback(order: MealOrderData, effect: MealBookingEffect): boolean {
     const rows = order.days.filter((day) => day.date === effect.date);
@@ -978,6 +1014,7 @@ export class MealBookingService {
       if (mealType.variants === null) return false;
       for (const variant of mealType.variants) {
         if (variant.id !== effect.variantId) continue;
+        if (variant.price !== effect.price) return false;
         if (variant.bookingState !== "booked") return false;
         if (variant.booking?.isCancelled !== false) return false;
         matches += 1;
