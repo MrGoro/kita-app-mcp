@@ -1,4 +1,5 @@
 export { KitaPlusClient } from "./client.js";
+export { MealOrderPreview } from "./meal-order.js";
 export { FetchTransport } from "./transport.js";
 export type { HttpRequest, HttpResponse, HttpTransport } from "./transport.js";
 export {
@@ -68,7 +69,10 @@ export {
   type MealBookingState,
   type MealDay,
   type MealOrderData,
+  type MealOrderPreviewRequest,
   type MealOrderRequest,
+  type MealOrderSendOutcome,
+  type MealOrderSendResult,
   type MealType,
   type MealVariant,
   type NamedGroup,

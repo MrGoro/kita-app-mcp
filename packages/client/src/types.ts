@@ -331,6 +331,38 @@ export interface MealOrderData {
   source: SourceInfo;
 }
 
+/**
+ * The approved facts of one new meal booking. The client re-derives and re-verifies every
+ * technical field from current upstream reads when the preview is built and again when the
+ * order is sent; nothing else about the order is accepted from the caller.
+ */
+export interface MealOrderPreviewRequest {
+  childId: number;
+  /** The child's KitaPlus external id (`idExtern`); selects the exact order-data row. */
+  childExternalId: number;
+  /** The child's linked `elternkonto` id, never the authenticated Benutzer account id. */
+  parentAccountId: number;
+  /** The order day as strict `YYYY-MM-DD`. */
+  date: string;
+  /** The explicitly approved variant id within that day's offers. */
+  variantId: number;
+}
+
+/**
+ * The documented outcomes of the single meal-order dispatch. `pin-needed` is a typed handoff:
+ * nothing was saved until the user confirms a PIN. An unknown or ambiguous response is not a
+ * result at all; it raises `UnexpectedResponseError` and the caller must re-check with
+ * `getMealOrderData` (the `readback` of the result) instead of resending.
+ */
+export type MealOrderSendOutcome = "accepted" | "rejected" | "pin-needed";
+
+export interface MealOrderSendResult {
+  outcome: MealOrderSendOutcome;
+  source: SourceInfo;
+  /** The exact `getMealOrderData` parameters that verify the day after the send. */
+  readback: MealOrderRequest;
+}
+
 export interface MealAccount {
   id: number;
   isActive: boolean | null;

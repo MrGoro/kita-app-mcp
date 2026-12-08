@@ -32,6 +32,7 @@ import {
   parseMealAccounts,
   parseMealOrderData,
 } from "./parse.js";
+import { buildMealOrderSendForm, deriveMealOrder, MealOrderPreview } from "./meal-order.js";
 import { MemorySessionStore } from "./session.js";
 import type {
   AccountIdentity,
@@ -55,7 +56,10 @@ import type {
   LoginResult,
   MealAccountsResult,
   MealOrderData,
+  MealOrderPreviewRequest,
   MealOrderRequest,
+  MealOrderSendOutcome,
+  MealOrderSendResult,
   PageOptions,
   PageInfo,
   PageResult,
@@ -411,6 +415,157 @@ export class KitaPlusClient {
     const path = "/vpp/verpflegungskonten";
     const { body, source } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
     return { accounts: parseMealAccounts(body, { endpoint: path, status: 200 }), source };
+  }
+
+  /**
+   * Builds the immutable verified preview of one new meal booking for exactly one child. All
+   * technical fields are derived from three current reads — the profile (`idExtern` and the
+   * child's `elternkonto.verpflegungskontoId` link), the order-data row matched by exact
+   * `kindKitaPlusId`, and the `/benutzer/get_own` account entry whose nested
+   * `benutzerToElternkonto` link carries the same verified meal-account id with a positive
+   * `vppBenutzerId` — and the preview rejects when the exact child/account link, offer,
+   * variant, day, orderability or price is missing, ambiguous or not explicitly permitted.
+   * A cancelled prior booking is the only supported re-order path and carries its booking id;
+   * an active booking or an unknown booking state is not permission. The opaque signed fields
+   * are never part of the preview; they are rebuilt from the latest read at send time.
+   */
+  async prepareMealOrder(request: MealOrderPreviewRequest): Promise<MealOrderPreview> {
+    const normalized = this.#validatedMealOrderPreviewRequest(request);
+    const profile = await this.getFacilitiesAndChildren();
+    const mealOrder = await this.getMealOrderData({
+      childId: normalized.childId,
+      childExternalId: normalized.childExternalId,
+      parentAccountId: normalized.parentAccountId,
+      from: normalized.date,
+      to: normalized.date,
+    });
+    const path = "/benutzer/get_own";
+    const { body } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
+    const account = parseAccount(body, { endpoint: path, status: 200 });
+    return deriveMealOrder({
+      request: normalized,
+      children: profile.children,
+      mealOrder,
+      account,
+    }).preview;
+  }
+
+  /**
+   * Sends exactly one new meal booking from a verified preview, as the PWA form does: a form
+   * POST to `/vpp/bestellungen` with `kindId`, the linked `elternkontoId` (the child's
+   * `elternkonto` id — never the authenticated `/benutzer/get_own` `data.id`), `pin` and
+   * `bestellungen` as a JSON array holding the single order. The wire keeps the PWA mapping
+   * for a new non-guest order: `istAbbestellt=false`, `istGast=false`, `kindVppId=null`,
+   * `abbestellerId=null`, the prior booking id or null as `id`, and the verified
+   * `vppBenutzerId` as `benutzerId`, with the private `vppTechInfos`/`vppTechInfosSign`
+   * copied only from the verified linked order-data `verpflegungskonto`.
+   *
+   * Everything the child, account, offer, day, eligibility or price rejects here happens
+   * before dispatch, so nothing was sent. The form goes out exactly once through the private
+   * one-shot sender, which proves the session belongs to the preview's authenticated account
+   * with the sending bearer first. A `pinRequired` response is the typed `pin-needed`
+   * handoff; from then on there is no refresh, retry or replay, and an unknown outcome
+   * raises `UnexpectedResponseError` — verify with the result's `readback` parameters
+   * instead of resending.
+   */
+  async sendMealOrder(preview: MealOrderPreview): Promise<MealOrderSendResult> {
+    if (!(preview instanceof MealOrderPreview)) {
+      throw new KitaPlusConfigError(
+        "sendMealOrder requires the preview instance returned by prepareMealOrder.",
+      );
+    }
+    const request: MealOrderPreviewRequest = {
+      childId: preview.childId,
+      childExternalId: preview.childExternalId,
+      parentAccountId: preview.parentAccountId,
+      date: preview.date,
+      variantId: preview.variantId,
+    };
+    const profile = await this.getFacilitiesAndChildren();
+    const mealOrder = await this.getMealOrderData({
+      childId: preview.childId,
+      childExternalId: preview.childExternalId,
+      parentAccountId: preview.parentAccountId,
+      from: preview.date,
+      to: preview.date,
+    });
+    const ownPath = "/benutzer/get_own";
+    const { body } = await this.#authorizedJson(ownPath, {}, this.#maxJsonResponseBytes);
+    const account = parseAccount(body, { endpoint: ownPath, status: 200 });
+    const fresh = deriveMealOrder({ request, children: profile.children, mealOrder, account });
+    const form = buildMealOrderSendForm(preview, fresh);
+
+    const path = "/vpp/bestellungen";
+    const response = await this.#sendOneShotForm(path, form, preview.authenticatedAccountId);
+    const outcome = this.#classifyMealOrderSendResponse(path, response);
+    return {
+      outcome,
+      source: { endpoint: path, method: "POST", query: {} },
+      readback: {
+        childId: preview.childId,
+        childExternalId: preview.childExternalId,
+        parentAccountId: preview.parentAccountId,
+        from: preview.date,
+        to: preview.date,
+      },
+    };
+  }
+
+  #validatedMealOrderPreviewRequest(request: MealOrderPreviewRequest): MealOrderPreviewRequest {
+    if (!Number.isInteger(request.childId) || request.childId <= 0) {
+      throw new KitaPlusConfigError("childId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.childExternalId) || request.childExternalId <= 0) {
+      throw new KitaPlusConfigError("childExternalId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.parentAccountId) || request.parentAccountId <= 0) {
+      throw new KitaPlusConfigError("parentAccountId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.variantId) || request.variantId <= 0) {
+      throw new KitaPlusConfigError("variantId must be a positive integer.");
+    }
+    return { ...request, date: strictDateOnly(request.date, "date") };
+  }
+
+  /**
+   * Classification of the one-shot order response. `pinRequired` is the documented PIN
+   * handoff, explicit acceptance and documented rejection stay distinct, and everything
+   * unrecognized is an unknown outcome: the booking may or may not have been recorded, so
+   * the caller must re-check with `getMealOrderData` instead of resending.
+   */
+  #classifyMealOrderSendResponse(path: string, response: HttpResponse): MealOrderSendOutcome {
+    const json = tryParseJson(response.body);
+    const body = isRecord(json) ? json : undefined;
+    if (body?.isWartungAktiv === true) throw new MaintenanceError();
+    if (response.status === 429) {
+      throw new RateLimitedError(
+        path,
+        response.status,
+        parseRetryAfter(response.headers["retry-after"], this.#now()),
+      );
+    }
+    if (response.status >= 500) throw new UpstreamUnavailableError(path, response.status);
+    if (body) {
+      // A 401/403 after dispatch contradicts a documented handoff: the write
+      // state is uncertain, so the PIN flag is not trusted as proof that
+      // nothing was written.
+      const authRejected = response.status === 401 || response.status === 403;
+      if (body.pinRequired === true && !authRejected) return "pin-needed";
+      if (response.status >= 200 && response.status < 300 && body.success === true) return "accepted";
+      if (
+        body.success === false &&
+        response.status >= 400 &&
+        response.status < 500 &&
+        !authRejected
+      ) {
+        return "rejected";
+      }
+    }
+    throw new UnexpectedResponseError(
+      path,
+      response.status,
+      "the response does not carry a documented send outcome; the booking may or may not have been recorded.",
+    );
   }
 
   /**
