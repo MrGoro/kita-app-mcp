@@ -4,6 +4,7 @@ import {
   AttachmentInvalidError,
   AttachmentTooLargeError,
   AttachmentUnavailableError,
+  InvalidInputError,
   KitaPlusConfigError,
   safeDiagnostic,
   LoginRejectedError,
@@ -23,6 +24,7 @@ import type { HttpResponse, HttpTransport } from "./transport.js";
 import {
   isExistingCalendarDate,
   parseAccount,
+  parseAbsenceReports,
   parseBoardList,
   parseCalendarList,
   parseFacilitiesAndChildren,
@@ -33,6 +35,10 @@ import {
 import { MemorySessionStore } from "./session.js";
 import type {
   AccountIdentity,
+  AbsenceListResult,
+  AbsenceReportRequest,
+  AbsenceSendOutcome,
+  AbsenceSendResult,
   AttachmentSource,
   BoardPost,
   CalendarEntry,
@@ -408,6 +414,70 @@ export class KitaPlusClient {
   }
 
   /**
+   * Absence reports visible to the logged-in account. The endpoint reads a non-paginated store,
+   * so the call takes no paging parameters and one response is the complete list; an empty
+   * `data` is a valid empty result. Absent identity references, dates and status stay null.
+   */
+  async listAbsenceReports(): Promise<AbsenceListResult> {
+    const path = "/abwesenheitsmeldung/getAbwesenheitsmeldungen";
+    const { body, source } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
+    return { reports: parseAbsenceReports(body, { endpoint: path, status: 200 }), source };
+  }
+
+  /**
+   * Submit one new full-day absence for exactly one child, as the PWA form does: an Ext form
+   * with `startDatum`/`endDatum` as `DD.MM.YYYY`, `grund`, optional `sonstiges`, `grundText`
+   * for reason `other` and `wirdNachmelden=0` for illness. `kindId` is a JSON array with the
+   * single child id; `pin`, `abbestellungRequired` and `bestellungen` are always empty, because
+   * this client never submits a PIN and never cancels a meal order. A PIN or a cancellation
+   * requirement comes back as a distinct handoff outcome, never as an automatic retry.
+   *
+   * The form is dispatched exactly once through the private one-shot sender, which proves the
+   * session belongs to `parentAccountId` with the same bearer first. After sending began the
+   * request is never refreshed, retried or replayed; an unknown outcome raises an error and the
+   * caller must re-check with `listAbsenceReports` instead of resending.
+   */
+  async sendAbsenceReport(request: AbsenceReportRequest): Promise<AbsenceSendResult> {
+    if (!Number.isInteger(request.childId) || request.childId <= 0) {
+      throw new KitaPlusConfigError("childId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.parentAccountId) || request.parentAccountId <= 0) {
+      throw new KitaPlusConfigError("parentAccountId must be a positive integer.");
+    }
+    if (request.reason !== "illness" && request.reason !== "vacation" && request.reason !== "other") {
+      throw new KitaPlusConfigError("reason must be 'illness', 'vacation' or 'other'.");
+    }
+    const startDate = strictDateOnly(request.startDate, "startDate");
+    const endDate = strictDateOnly(request.endDate, "endDate");
+    if (startDate > endDate) {
+      throw new KitaPlusConfigError("startDate must not be after endDate.");
+    }
+    const comment = typeof request.comment === "string" ? request.comment.trim() : "";
+    const reasonText = typeof request.reasonText === "string" ? request.reasonText.trim() : "";
+    if (request.reason === "other" && !reasonText) {
+      throw new KitaPlusConfigError("A non-empty reasonText is required for reason 'other'.");
+    }
+
+    const grund = request.reason === "illness" ? 1 : request.reason === "vacation" ? 2 : 3;
+    const form = new URLSearchParams();
+    form.set("startDatum", toGermanDate(startDate));
+    form.set("endDatum", toGermanDate(endDate));
+    form.set("grund", String(grund));
+    if (comment) form.set("sonstiges", comment);
+    if (request.reason === "other") form.set("grundText", reasonText);
+    if (request.reason === "illness") form.set("wirdNachmelden", "0");
+    form.set("kindId", JSON.stringify([request.childId]));
+    form.set("pin", "");
+    form.set("abbestellungRequired", "");
+    form.set("bestellungen", "");
+
+    const path = "/abwesenheitsmeldung/saveAbwesenheit";
+    const response = await this.#sendOneShotForm(path, form, request.parentAccountId);
+    const outcome = this.#classifyOneShotFormResponse(path, response);
+    return { outcome, source: { endpoint: path, method: "POST", query: {} } };
+  }
+
+  /**
    * Download an original attachment byte-for-byte. The returned bytes appear only after the
    * Base64, MIME type, filename and size have all been accepted; failures never expose partial bytes.
    */
@@ -566,6 +636,132 @@ export class KitaPlusClient {
       }
       return { body, source: { endpoint: path, method: "GET", query: { ...query } } };
     }
+  }
+
+  /**
+   * Private one-shot mutation sender, kept for the later meal booking client as well. It gets a
+   * fresh access token (refreshing first when the margin requires it), proves through
+   * `/benutzer/get_own` with that same bearer that the session belongs to the expected account,
+   * then transmits the form exactly once with that exact token. `#authorizedJson` must never be
+   * used for sending: once the form dispatch began, no refresh, retry or replay is allowed,
+   * because a second attempt could duplicate the write.
+   */
+  async #sendOneShotForm(
+    path: string,
+    form: URLSearchParams,
+    expectedParentAccountId: number,
+  ): Promise<HttpResponse> {
+    const token = await this.#acquireAccessToken();
+    await this.#proveAccountIdentity(token, expectedParentAccountId);
+
+    let response: HttpResponse;
+    try {
+      response = await this.#transport.request({
+        method: "POST",
+        url: this.#url(path, {}),
+        headers: {
+          ...this.#authorizedHeaders(token),
+          "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+        },
+        body: form.toString(),
+        timeoutMs: this.#requestTimeoutMs,
+        maxResponseBytes: this.#maxJsonResponseBytes,
+      });
+    } catch (error) {
+      if (error instanceof TransportError || error instanceof ResponseTooLargeError) throw error;
+      throw new TransportError(undefined, safeDiagnostic(error));
+    }
+    return response;
+  }
+
+  /**
+   * Bounded identity check with the exact bearer that will send the mutation. It runs a single
+   * request without retries and fails closed before anything is transmitted; a mismatching
+   * account means no write happened at all.
+   */
+  async #proveAccountIdentity(token: string, expectedParentAccountId: number): Promise<void> {
+    const path = "/benutzer/get_own";
+    let response: HttpResponse;
+    try {
+      response = await this.#transport.request({
+        method: "GET",
+        url: this.#url(path, {}),
+        headers: this.#authorizedHeaders(token),
+        timeoutMs: this.#requestTimeoutMs,
+        maxResponseBytes: this.#maxJsonResponseBytes,
+      });
+    } catch (error) {
+      if (error instanceof TransportError || error instanceof ResponseTooLargeError) throw error;
+      throw new TransportError(undefined, safeDiagnostic(error));
+    }
+
+    const json = tryParseJson(response.body);
+    const body = isRecord(json) ? json : undefined;
+    if (body?.isWartungAktiv === true) throw new MaintenanceError();
+    if (response.status === 401 || response.status === 403) {
+      throw new ReauthRequiredError("access-denied");
+    }
+    if (response.status === 429) {
+      throw new RateLimitedError(
+        path,
+        response.status,
+        parseRetryAfter(response.headers["retry-after"], this.#now()),
+      );
+    }
+    if (response.status >= 500) throw new UpstreamUnavailableError(path, response.status);
+    if (response.status < 200 || response.status >= 300) {
+      throw new UpstreamRejectedError(path, response.status);
+    }
+    if (!body) {
+      throw new UnexpectedResponseError(path, response.status, "response body must be a JSON object.");
+    }
+    const account = parseAccount(body, { endpoint: path, status: response.status });
+    if (account.id !== expectedParentAccountId) {
+      throw new InvalidInputError(
+        "The KitaPlus session belongs to a different parent account than parentAccountId. Nothing was sent.",
+      );
+    }
+  }
+
+  /**
+   * Classification of a response that arrived after the one-shot send began. The documented
+   * handoff signals `pinNeeded` and `abbestellungNeeded` and explicit acceptance or rejection
+   * stay distinct; everything unrecognized is an unknown outcome and never a guess. Raw upstream
+   * error data is not exposed.
+   */
+  #classifyOneShotFormResponse(path: string, response: HttpResponse): AbsenceSendOutcome {
+    const json = tryParseJson(response.body);
+    const body = isRecord(json) ? json : undefined;
+    if (body?.isWartungAktiv === true) throw new MaintenanceError();
+    if (response.status === 429) {
+      throw new RateLimitedError(
+        path,
+        response.status,
+        parseRetryAfter(response.headers["retry-after"], this.#now()),
+      );
+    }
+    if (response.status >= 500) throw new UpstreamUnavailableError(path, response.status);
+    if (body) {
+      if (body.pinNeeded === true) return "pin-needed";
+      if (body.abbestellungNeeded === true) return "bestellung-cancellation-needed";
+      if (response.status >= 200 && response.status < 300 && body.success === true) return "accepted";
+      // An auth rejection after a just-proven bearer is contradictory for a mutation, so it
+      // stays an unknown outcome instead of a documented rejection.
+      if (
+        body.success === false &&
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 401 &&
+        response.status !== 403
+      ) {
+        return "rejected";
+      }
+    }
+    throw new UnexpectedResponseError(
+      path,
+      response.status,
+      "the response does not carry a documented send outcome.",
+    );
   }
 
   async #acquireAccessToken(): Promise<string> {
@@ -1050,6 +1246,12 @@ function strictDateOnly(value: string, label: string): string {
     throw new KitaPlusConfigError(`${label} must be an existing calendar date in YYYY-MM-DD form.`);
   }
   return value;
+}
+
+/** A strict `YYYY-MM-DD` date as the zero-padded German `DD.MM.YYYY` the Ext form expects. */
+function toGermanDate(value: string): string {
+  const [year, month, day] = value.split("-");
+  return `${day}.${month}.${year}`;
 }
 
 function tryParseJson(body: Uint8Array): unknown {
