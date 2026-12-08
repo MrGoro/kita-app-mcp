@@ -1,49 +1,52 @@
 import json, os, pty, select, subprocess, sys, time
 
-# Drives the real CLI on a real PTY: stdin is the terminal, stdout/stderr are
-# pipes. Usage: approve-probe.py <node> <cli.js> <state-dir> <ref> <answer>
+# Drives the real CLI on a real PTY: the terminal is both stdin and stdout,
+# stderr stays a pipe. Usage: approve-probe.py <node> <cli.js> <state-dir> <ref> <answer>
 # Sends <answer> once the Ja/Nein prompt appears and reports what the terminal
-# and the pipes carried.
+# and the stderr pipe carried.
 
 master, slave = pty.openpty()
 child = subprocess.Popen(
     [sys.argv[1], sys.argv[2], "approve", "--ref", sys.argv[4], "--state-dir", sys.argv[3]],
     stdin=slave,
-    stdout=subprocess.PIPE,
+    stdout=slave,
     stderr=subprocess.PIPE,
 )
 os.close(slave)
 answer = sys.argv[5].encode()
 sent = False
-output = b""
 terminal = b""
 end = time.monotonic() + 20
 while time.monotonic() < end and child.poll() is None:
-    ready, _, _ = select.select([master, child.stdout], [], [], 0.1)
-    for stream in ready:
-        fd = stream if isinstance(stream, int) else stream.fileno()
+    ready, _, _ = select.select([master], [], [], 0.1)
+    if master in ready:
         try:
-            data = os.read(fd, 65536)
+            terminal += os.read(master, 65536)
         except OSError:
-            data = b""
-        if stream == master or fd == master:
-            terminal += data
-        else:
-            output += data
-    if not sent and b"Ja/Nein" in output:
+            pass
+    if not sent and b"Ja/Nein" in terminal:
         os.write(master, answer)
         sent = True
 if child.poll() is None:
     child.kill()
-stdout, stderr = child.communicate()
+child.wait()
+# Drain whatever the terminal still carries after the child exited.
+while True:
+    try:
+        data = os.read(master, 65536)
+    except OSError:
+        break
+    if not data:
+        break
+    terminal += data
+stderr = child.stderr.read().decode(errors="replace")
 os.close(master)
 print(
     json.dumps(
         {
             "code": child.returncode,
-            "stdout": (output + stdout).decode(errors="replace"),
             "terminal": terminal.decode(errors="replace"),
-            "stderr": stderr.decode(errors="replace"),
+            "stderr": stderr,
             "sent": sent,
         }
     )

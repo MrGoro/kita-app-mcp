@@ -16,16 +16,19 @@
  * A proposal is bound immutably to the parent account, the child, the
  * operation kind, the exact normalized effect and an expiry. The candidate
  * identity for coordination is (account, child, operation, inclusive
- * from/to). A claim is allowed only once, only for an approved, unexpired,
- * account-matching proposal whose effect basis still matches, and only when
- * no other submitting or unresolved proposal overlaps the same account and
- * child by date — an absence and a meal booking for the same child and day
- * therefore never both claim. Concurrent processes are serialized by one
- * synchronous `BEGIN IMMEDIATE` transaction; SQLite releases the lock if a
- * process dies, and a claimed row can never be claimed again, so a crash
- * while claimed cannot produce a second write. Repeated claims on a
- * submitting row return a conservative in-progress result without claiming.
- * The ledger never retries anything.
+ * from/to). A claim checks exact account ownership before handling any
+ * status, then is allowed only once, only for an approved, unexpired
+ * proposal whose effect basis still matches, and only when no other
+ * submitting or unresolved proposal overlaps the same account and child by
+ * date — an absence and a meal booking for the same child and day therefore
+ * never both claim. Concurrent processes are serialized by one synchronous
+ * `BEGIN IMMEDIATE` transaction; SQLite releases the lock if a process dies,
+ * and a claimed row can never be claimed again, so a crash while claimed
+ * cannot produce a second write. Repeated claims on a submitting row return a
+ * conservative in-progress result without claiming; an uncertain row answers
+ * that its outcome is unknown and stays blocking until it was verified
+ * independently. The ledger offers no reset or resend shortcut and never
+ * retries anything.
  *
  * The future operation path re-reads current read-only information freshly
  * after claiming and before dispatch; the stored basis hash lets a claim
@@ -74,7 +77,8 @@ export type ApprovalErrorReason =
   | "overlapping"
   | "already-decided"
   | "not-claimed"
-  | "already-finalized";
+  | "already-finalized"
+  | "uncertain";
 
 /** Ledger rejection. The message is static, safe and free of stored content. */
 export class ApprovalError extends CliError {
@@ -261,14 +265,6 @@ export class ApprovalLedger {
     return row ? rowToProposal(row) : null;
   }
 
-  /** Safe read: every proposal, oldest first. */
-  list(): ApprovalProposal[] {
-    const rows = this.#db
-      .prepare("SELECT * FROM approval_proposals ORDER BY created_at, ref")
-      .all();
-    return rows.map(rowToProposal);
-  }
-
   /**
    * Records the single human decision made in the interactive CLI. Only a
    * `proposed`, unexpired proposal can be decided; a decision is final and
@@ -295,7 +291,10 @@ export class ApprovalLedger {
   }
 
   /**
-   * The one and only claim before a single submit. Runs in one synchronous
+   * The one and only claim before a single submit. Exact account ownership is
+   * checked first, before handling any status, so a foreign account never
+   * learns the status or the contents of a proposal — not even on a repeat
+   * over a submitting row. The claim itself runs in one synchronous
    * `BEGIN IMMEDIATE` transaction, so concurrent processes serialize and a
    * crash releases the lock without ever allowing a second claim. Overlapping
    * submitting or uncertain proposals for the same account and child block
@@ -303,20 +302,21 @@ export class ApprovalLedger {
    * booking for the same child and day therefore never both submit. An
    * approved row is claimable exactly once and becomes `submitting` here, so
    * two approved overlapping proposals cannot both submit either. A row that
-   * is still `submitting` answers in-progress instead of claiming again.
+   * is still `submitting` answers in-progress instead of claiming again; an
+   * `uncertain` row answers that its outcome is unknown and stays blocking.
    */
   claim(ref: string, request: ClaimRequest): ClaimResult {
     const accountId = normalizeAccountId(request.accountId);
     const effectBasisHash = normalizeHash(request.effectBasisHash);
     const claimed = this.#transaction(() => {
       const proposal = rowToProposal(this.#requireRow(ref));
+      if (proposal.accountId !== accountId) {
+        throw new ApprovalError("wrong-account", "Der Freigabeauftrag gehört zu einem anderen Konto.");
+      }
       if (proposal.status === "submitting") {
         // Already claimed, possibly by a process that has since died: answer
         // conservatively and never issue another claim.
         return false;
-      }
-      if (proposal.accountId !== accountId) {
-        throw new ApprovalError("wrong-account", "Der Freigabeauftrag gehört zu einem anderen Konto.");
       }
       if (proposal.status !== "approved") {
         if (proposal.status === "proposed") {
@@ -324,6 +324,12 @@ export class ApprovalLedger {
         }
         if (proposal.status === "denied") {
           throw new ApprovalError("denied", "Der Freigabeauftrag wurde abgelehnt.");
+        }
+        if (proposal.status === "uncertain") {
+          throw new ApprovalError(
+            "uncertain",
+            "Der Ausgang dieses Auftrags ist unklar; er bleibt bis zur unabhängigen Klärung blockiert.",
+          );
         }
         throw new ApprovalError("already-finalized", "Über diesen Auftrag liegt ein Abschluss vor.");
       }
@@ -366,9 +372,11 @@ export class ApprovalLedger {
    * Finalizes a claimed proposal with the submit result. Only `submitting`
    * rows can be finalized. An `uncertain` row stays persisted and blocking;
    * it may later be clarified to `confirmed` or `rejected` once the outcome
-   * was verified against fresh read-only information. A resolved row is
-   * never claimed or finalized again, and the ledger never retries anything
-   * on its own.
+   * was verified against fresh read-only information. Re-finalizing an
+   * unclarified row answers that the outcome is unknown and keeps the row
+   * blocking instead of reporting a conclusion. A resolved row is never
+   * claimed or finalized again, and the ledger never retries anything on its
+   * own.
    */
   finalize(ref: string, outcome: ApprovalOutcome): ApprovalProposal {
     if (outcome !== "confirmed" && outcome !== "rejected" && outcome !== "uncertain") {
@@ -384,7 +392,13 @@ export class ApprovalLedger {
           .run(outcome, this.#now(), ref);
         return;
       }
-      if (proposal.status === "confirmed" || proposal.status === "rejected" || proposal.status === "uncertain") {
+      if (proposal.status === "uncertain") {
+        throw new ApprovalError(
+          "uncertain",
+          "Der Ausgang dieses Auftrags ist unklar; er bleibt bis zur unabhängigen Klärung blockiert.",
+        );
+      }
+      if (proposal.status === "confirmed" || proposal.status === "rejected") {
         throw new ApprovalError("already-finalized", "Über diesen Auftrag liegt ein Abschluss vor.");
       }
       throw new ApprovalError("not-claimed", "Der Freigabeauftrag ist nicht zum Senden reserviert.");
@@ -478,26 +492,43 @@ export async function openApprovalLedger(
 /**
  * The deterministic, stable summary shown before a human decides. It names
  * the actual child, the inclusive dates, the cost and the side effects the
- * operation supplied, plus the exact effect contents. Every stored field was
- * sanitized at prepare time and the effect renders through `JSON.stringify`,
- * which escapes control characters, so no untrusted terminal control
- * sequence can ever reach the display.
+ * operation supplied, plus the exact effect contents. Every stored or
+ * upstream-controlled string is rendered through a visible-escape renderer:
+ * raw C0/C1 controls and Unicode format characters — including bidi
+ * overrides, and inside JSON effect strings and keys — appear as literal
+ * `\uXXXX` text instead of steering the terminal, while ordinary characters
+ * (including non-ASCII letters) pass through unchanged.
  */
 export function renderApprovalSummary(proposal: ApprovalProposal): string {
   return [
     `KitaPlus-Freigabe ${proposal.ref}`,
-    `Konto: ${proposal.accountId}`,
-    `Kind: ${proposal.childName} (${proposal.childRef})`,
+    `Konto: ${safeText(proposal.accountId)}`,
+    `Kind: ${safeText(proposal.childName)} (${safeText(proposal.childRef)})`,
     `Vorgang: ${proposal.operation}`,
     `Zeitraum: ${proposal.fromDay} bis ${proposal.toDay} (inklusive)`,
-    `Kosten: ${proposal.cost ?? "nicht angegeben"}`,
+    `Kosten: ${safeText(proposal.cost ?? "nicht angegeben")}`,
     ...(proposal.sideEffects.length === 0
       ? ["Nebenwirkungen: keine angegeben"]
-      : ["Nebenwirkungen:", ...proposal.sideEffects.map((effect) => `  - ${effect}`)]),
-    `Wirkung: ${canonicalJson(proposal.effect)}`,
+      : ["Nebenwirkungen:", ...proposal.sideEffects.map((effect) => `  - ${safeText(effect)}`)]),
+    `Wirkung: ${safeText(canonicalJson(proposal.effect))}`,
     `Gültig bis: ${new Date(proposal.expiresAt).toISOString()}`,
     `Status: ${proposal.status}`,
   ].join("\n");
+}
+
+/**
+ * Visible-escape rendering for the confirmation display: C0/C1 controls, DEL
+ * and Unicode format characters — including the bidi controls — become a
+ * literal `\uXXXX` sequence instead of reaching the terminal raw. The escape
+ * is also the JSON escape, so an escaped effect still reads as the exact
+ * approved effect. Ordinary characters, including non-ASCII letters, pass
+ * through untouched.
+ */
+function safeText(text: string): string {
+  return text.replace(
+    /\p{Cc}|\p{Cf}/gu,
+    (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 }
 
 function newRef(): string {
@@ -572,7 +603,7 @@ function normalizeEffect(value: unknown): Record<string, unknown> {
   }
   const effect = value as Record<string, unknown>;
   const json = canonicalJson(effect);
-  if (json === undefined || json.length > MAX_EFFECT_JSON_CHARS) {
+  if (json.length > MAX_EFFECT_JSON_CHARS) {
     throw new ApprovalError("invalid", "Die Wirkung ist ungültig.");
   }
   return effect;
@@ -589,7 +620,9 @@ function normalizeSideEffects(value: unknown): string[] {
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize);
   if (typeof value === "object" && value !== null) {
-    const result: Record<string, unknown> = {};
+    // A null-prototype target so an own "__proto__" key stays a valid own
+    // property instead of being silently dropped or re-parenting the record.
+    const result: Record<string, unknown> = Object.create(null);
     for (const key of Object.keys(value).sort()) {
       result[key] = canonicalize((value as Record<string, unknown>)[key]);
     }

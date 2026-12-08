@@ -97,7 +97,6 @@ test("prepare binds account, child, operation, exact effect and expiry", async (
     assert.ok(prepared.expiresAt > prepared.createdAt);
     assert.equal(ledger.get(prepared.ref)?.status, "proposed");
     assert.equal(ledger.get("no-such-ref"), null);
-    assert.equal(ledger.list().length, 1);
 
     // The database stays private to the application user.
     const dirInfo = await stat(dir);
@@ -125,7 +124,7 @@ test("malformed proposals are rejected before anything is stored", async (t) => 
         `expected an invalid rejection for ${JSON.stringify(input)}`,
       );
     }
-    assert.equal(ledger.list().length, 0);
+    assert.equal(ledger.get("no-such-ref"), null);
   });
 });
 
@@ -156,32 +155,44 @@ test("the real CLI approves one exact proposal through a terminal, once", { time
     const result = JSON.parse(probe.stdout);
     assert.equal(result.code, 0, result.stderr);
     assert.ok(result.sent, "the probe reached the Ja/Nein prompt");
-    const decided = JSON.parse(result.stdout.slice(result.stdout.indexOf('{\n  "ref"')));
+    // stdout runs through the terminal, so line endings are CRLF there.
+    const terminal = result.terminal.replace(/\r\n/g, "\n");
+    const decided = JSON.parse(terminal.slice(terminal.indexOf('{\n  "ref"')));
+    assert.deepEqual(
+      Object.keys(decided).sort(),
+      ["ref", "status"],
+      "after a decision only the ref and the status are reported",
+    );
     assert.equal(decided.status, "approved");
-    assert.ok(typeof decided.decidedAt === "number");
 
     // The stable summary shows the actual child, dates, cost and side effects.
     // The control characters in the supplied name were stripped at prepare
     // time, so the display carries the sanitized name and no escape sequence.
     // Readline's own cursor codes may follow; they come from the trusted
     // prompter, never from stored proposal content.
-    const escIndex = result.stdout.indexOf("\u001b");
-    const summarySection = escIndex === -1 ? result.stdout : result.stdout.slice(0, escIndex);
+    const escIndex = terminal.indexOf("\u001b");
+    const summarySection = escIndex === -1 ? terminal : terminal.slice(0, escIndex);
     assert.doesNotMatch(summarySection, /\u001b/);
     assert.match(summarySection, /Kind: Mi\[31mla \(child-mila\)/);
     assert.match(summarySection, /Zeitraum: 2026-12-10 bis 2026-12-10 \(inklusive\)/);
     assert.match(summarySection, /Kosten: 3,50 €/);
     assert.match(summarySection, /Essensbestellung am 10\.12\. wird storniert/);
-    // No untrusted control character reaches the terminal echo or stderr.
-    assert.doesNotMatch(result.terminal + result.stderr, /Mi\[31m|\\u001b/);
+    // The proposed effect stays displayed complete for the human decision.
+    assert.match(summarySection, /"kind":"absence"/);
+    // Raw ANSI or bidi controls never reach the display; the injected
+    // sequence appears only as inert text, never as a control byte.
+    assert.doesNotMatch(summarySection, /[\u0080-\u009F\u202A-\u202E]/);
 
-    // The decision is final: a second run reports the persisted status without
-    // prompting and without deciding again.
-    const again = await runProcess(process.execPath, [CLI, "approve", "--ref", prepared.ref, "--state-dir", dir]);
-    assert.equal(again.code, 0, again.stderr);
-    const reported = JSON.parse(again.stdout);
-    assert.equal(reported.status, "approved");
-    assert.equal(reported.decidedAt, decided.decidedAt);
+    // The decision is final: a replay through a terminal reports ref and
+    // status without prompting and without deciding again.
+    const again = await runProcess("python3", [PROBE, process.execPath, CLI, dir, prepared.ref, "Nein\n"]);
+    const replay = JSON.parse(again.stdout);
+    assert.equal(replay.code, 0, replay.stderr);
+    assert.ok(!replay.sent, "a decided proposal never prompts again");
+    const replayTerm = replay.terminal.replace(/\r\n/g, "\n");
+    const reported = JSON.parse(replayTerm.slice(replayTerm.indexOf('{\n  "ref"')));
+    assert.deepEqual(reported, { ref: prepared.ref, status: "approved" });
+    assert.equal(ledger.get(prepared.ref)?.status, "approved");
   });
 });
 
@@ -192,22 +203,43 @@ test("the real CLI records a human denial through a terminal", { timeout: 30_000
     assert.equal(probe.code, 0, probe.stderr);
     const result = JSON.parse(probe.stdout);
     assert.equal(result.code, 0, result.stderr);
-    const decided = JSON.parse(result.stdout.slice(result.stdout.indexOf('{\n  "ref"')));
-    assert.equal(decided.status, "denied");
-    assert.ok(typeof decided.decidedAt === "number");
+    const terminal = result.terminal.replace(/\r\n/g, "\n");
+    const decided = JSON.parse(terminal.slice(terminal.indexOf('{\n  "ref"')));
+    assert.deepEqual(decided, { ref: prepared.ref, status: "denied" });
+    assert.equal(ledger.get(prepared.ref)?.status, "denied");
   });
 });
 
-test("approve without a terminal fails closed and leaves the proposal undecided", async (t) => {
+test("only an explicit Ja or Nein decides; any other answer leaves the proposal pending", { timeout: 30_000 }, async (t) => {
+  await withLedger(t, async ({ dir, ledger }) => {
+    const prepared = ledger.prepare(proposalInput());
+    const probe = await runProcess("python3", [PROBE, process.execPath, CLI, dir, prepared.ref, "Vielleicht\n"]);
+    assert.equal(probe.code, 0, probe.stderr);
+    const result = JSON.parse(probe.stdout);
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /Ja oder Nein/);
+    // The candidate stays pending: no decision, no claim.
+    assert.equal(ledger.get(prepared.ref)?.status, "proposed");
+    assert.equal(ledger.get(prepared.ref)?.decidedAt, null);
+    assert.equal(ledger.get(prepared.ref)?.claimedAt, null);
+  });
+});
+
+test("approve without a terminal fails closed before the ledger is opened", async (t) => {
   await withLedger(t, async ({ dir, ledger }) => {
     const prepared = ledger.prepare(proposalInput());
     const child = spawn(process.execPath, [CLI, "approve", "--ref", prepared.ref, "--state-dir", dir]);
     child.stdin.end();
+    let stdout = "";
     let stderr = "";
+    child.stdout.on("data", (chunk) => { stdout += chunk; });
     child.stderr.on("data", (chunk) => { stderr += chunk; });
     const code = await new Promise((resolve) => child.on("close", resolve));
     assert.equal(code, 1);
     assert.match(stderr, /interaktives Terminal/);
+    // The summary is never read from the ledger nor printed without a
+    // visible terminal, and the proposal stays undecided.
+    assert.equal(stdout, "");
     assert.equal(ledger.get(prepared.ref)?.status, "proposed");
     assert.equal(ledger.get(prepared.ref)?.decidedAt, null);
   });
@@ -278,10 +310,12 @@ test("a claimed proposal answers in-progress on repeats and cannot be finalized 
     const repeat = ledger.claim(proposal.ref, { accountId: ACCOUNT, effectBasisHash: BASIS });
     assert.equal(repeat.outcome, "in-progress", "a second claim never issues another claim");
     assert.equal(repeat.proposal.claimedAt, first.proposal.claimedAt);
-    // A claimed row answers every repeat conservatively as in-progress, also
-    // from a wrong account: no second claim and no decision is ever issued.
-    const foreignRepeat = ledger.claim(proposal.ref, { accountId: "1", effectBasisHash: BASIS });
-    assert.equal(foreignRepeat.outcome, "in-progress");
+    // Ownership is checked before any status handling: a foreign account
+    // never learns the status or contents of a claimed row, even on a repeat.
+    expectRejection(
+      () => claim(ledger, proposal.ref, { accountId: "1" }),
+      "wrong-account",
+    );
     ledger.finalize(proposal.ref, "confirmed");
     expectRejection(() => ledger.finalize(proposal.ref, "rejected"), "already-finalized");
     assert.equal(ledger.get(proposal.ref)?.status, "confirmed");
@@ -321,9 +355,11 @@ test("a restart after a claim sees the claim and can never submit twice", { time
     assert.equal(repeat.outcome, "in-progress");
     restarted.finalize(proposal.ref, "uncertain");
     assert.equal(restarted.get(proposal.ref)?.status, "uncertain");
+    // The crashed submission stays blocking: the row answers that its outcome
+    // is unknown and can never be claimed or blindly re-finalized.
     expectRejection(
       () => restarted.claim(proposal.ref, { accountId: ACCOUNT, effectBasisHash: BASIS }),
-      "already-finalized",
+      "uncertain",
     );
   });
 });
@@ -349,10 +385,13 @@ test("an absence and an overlapping meal booking for one child never both claim"
     assert.equal(ledger.get(meal.ref)?.claimedAt, null);
 
     // The uncertain first outcome keeps blocking the overlapping proposal and
-    // can only be clarified with evidence, never blindly retried.
+    // can only be clarified with evidence, never blindly retried. The
+    // unclarified row itself answers that its outcome is unknown and stays
+    // blocking instead of reporting a concluded action.
     ledger.finalize(absence.ref, "uncertain");
     expectRejection(() => claim(ledger, meal.ref), "overlapping");
-    expectRejection(() => ledger.finalize(absence.ref, "uncertain"), "already-finalized");
+    expectRejection(() => claim(ledger, absence.ref), "uncertain");
+    expectRejection(() => ledger.finalize(absence.ref, "uncertain"), "uncertain");
     // A clarified first outcome frees the overlap.
     ledger.finalize(absence.ref, "rejected");
     const freed = claim(ledger, meal.ref, { accountId: ACCOUNT });
@@ -428,5 +467,48 @@ test("renderApprovalSummary is deterministic and control-character free", async 
     const summary = renderApprovalSummary(proposal);
     assert.equal(summary, renderApprovalSummary(ledger.get(proposal.ref) ?? proposal));
     assert.doesNotMatch(summary, /[\u0000-\u0009\u000B-\u001F\u007F-\u009F]/);
+  });
+});
+
+test("the summary escapes C1 and bidi controls in effect and display fields", async (t) => {
+  await withLedger(t, async ({ ledger }) => {
+    // C1 CSI (U+009B) and bidi override (U+202E) inside effect keys/values,
+    // plus a bidi override inside the displayed child name.
+    const effect = JSON.parse('{"kat\\u009b": "an\\u202ed"}');
+    const prepared = ledger.prepare(proposalInput({ childName: "Mi\u202ela", effect }));
+    const summary = renderApprovalSummary(ledger.get(prepared.ref) ?? prepared);
+    // No raw C0/C1 control or Unicode format/bidi character reaches the
+    // summary (the line-separator newlines aside); unsafe characters appear
+    // as visible escapes instead.
+    assert.doesNotMatch(summary.replaceAll("\n", ""), /[\p{Cc}\p{Cf}]/u);
+    assert.match(summary, /"kat\\u009b"/);
+    assert.match(summary, /"an\\u202ed"/);
+    assert.match(summary, /Kind: Mi\\u202ela/);
+    // Ordinary Unicode names and letters are not removed.
+    assert.match(summary, /Gültig bis: /);
+  });
+});
+
+test("a valid own __proto__ effect key persists unchanged", async (t) => {
+  await withLedger(t, async ({ ledger }) => {
+    const effect = JSON.parse('{"__proto__": {"x": 1}, "kind": "krank"}');
+    const prepared = ledger.prepare(proposalInput({ effect }));
+    const stored = ledger.get(prepared.ref);
+    assert.ok(stored);
+    // The persisted effect keeps every own key, so the stored effect is
+    // exactly the approved effect and no prototype is re-parented.
+    assert.deepEqual(Object.keys(stored.effect).sort(), ["__proto__", "kind"]);
+    assert.equal(Object.prototype.hasOwnProperty.call(stored.effect, "__proto__"), true);
+    assert.equal(Object.getPrototypeOf(stored.effect), Object.prototype);
+    assert.deepEqual(stored.effect["__proto__"], { x: 1 });
+    assert.equal(
+      stored.effectHash,
+      createHash("sha256")
+        .update('{"__proto__":{"x":1},"kind":"krank"}', "utf8")
+        .digest("hex"),
+      "the effect hash covers the canonical effect including the own __proto__ key",
+    );
+    // The summary renders the key as inert text without raw controls.
+    assert.match(renderApprovalSummary(stored), /"__proto__"/);
   });
 });

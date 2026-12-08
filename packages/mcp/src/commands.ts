@@ -12,7 +12,7 @@
 
 import { open } from "node:fs/promises";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { createTerminalPrompter } from "kitaplus-client/prompter";
+import { createTerminalPrompter, TerminalRequiredError } from "kitaplus-client/prompter";
 import {
   FileSessionStore,
   KitaPlusClient,
@@ -203,14 +203,19 @@ export async function runAttachmentDownload(
 }
 
 /**
- * `kitaplus-mcp approve` — the only human approval path of F2. It shows the
- * stable summary of one stored proposal and records the single decision
- * through the approval ledger. The prompt requires a real terminal; without
- * a TTY it fails closed and the proposal stays undecided. A proposal that is
- * already decided is reported without prompting and is never decided again.
- * Nothing here approves through a reference, a model boolean or a token.
+ * `kitaplus-mcp approve` — the only human approval path of F2. It fails closed
+ * before the ledger is opened unless interactive stdin and a visible terminal
+ * output are present, then shows the complete stable summary of one stored
+ * proposal. Only an explicit `Ja` or `Nein` decides; any other answer leaves
+ * the proposal pending. After a decision — or a replay of an already decided
+ * proposal — only the ref and the status are reported, never the raw effect
+ * or internal identifiers. Nothing here approves through a reference, a
+ * model boolean or a token, and nothing confirms automatically.
  */
 export async function runApprove(context: CommandContext, args: { ref: string }): Promise<void> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new TerminalRequiredError();
+  }
   const io = createTerminalPrompter();
   try {
     const ledger = await openApprovalLedger(context.stateDir);
@@ -220,14 +225,23 @@ export async function runApprove(context: CommandContext, args: { ref: string })
         throw new CliError("Zu dieser Auftragsreferenz ist kein Freigabeauftrag gespeichert.");
       }
       if (current.status !== "proposed") {
-        // The decision is final: report the persisted status, never decide again.
-        outputJson(current);
+        // The decision is final: report ref and status, never decide again.
+        outputJson({ ref: current.ref, status: current.status });
         return;
       }
       io.output(renderApprovalSummary(current));
-      const answer = await io.prompt("Diesen Auftrag genau so ausführen? (Ja/Nein): ");
-      const decision = answer.trim() === "Ja" || answer.trim() === "ja" ? "approve" : "deny";
-      outputJson(ledger.decide(current.ref, decision));
+      const answer = (await io.prompt("Diesen Auftrag genau so ausführen? (Ja/Nein): ")).trim();
+      const decision =
+        answer === "Ja" || answer === "ja" ? "approve" :
+        answer === "Nein" || answer === "nein" ? "deny" :
+        null;
+      if (decision === null) {
+        // Only an explicit Ja or Nein decides; anything else leaves the
+        // proposal pending.
+        throw new CliError("Als Antwort ist nur Ja oder Nein gültig; der Auftrag bleibt offen.");
+      }
+      const decided = ledger.decide(current.ref, decision);
+      outputJson({ ref: decided.ref, status: decided.status });
     } finally {
       ledger.close();
     }
