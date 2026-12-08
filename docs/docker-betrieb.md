@@ -49,7 +49,7 @@ KITAPLUS_IMAGE='ghcr.io/owner/repository@sha256:<digest>' docker compose up --no
 
 ## Veröffentlichung (CI und GHCR)
 
-Der [CI-Workflow](../.github/workflows/ci.yml) prüft jeden Push und Pull Request (`npm ci`, `npm run typecheck`, `npm test`), baut das `linux/amd64`-Image und führt den Container-Smoketest (`bash scripts/smoke-container.sh`) gegen das gebaute Image aus. Auf `main` übernimmt der Publish-Job genau das geprüfte Artefakt:
+Der [CI-Workflow](../.github/workflows/ci.yml) prüft jeden Push und Pull Request (`npm ci`, `npm run typecheck`, `npm test`), baut das `linux/amd64`-Image und führt den Container-Smoketest (`bash scripts/smoke-container.sh`) gegen das gebaute Image aus. Der Smoketest prüft dabei beide Oberflächen: den expliziten Fixture-Dienst (synthetische Endpunkte, bytegleiche Dateien) und den Produktions-Standard-Einstiegspunkt (`serve http` mit Bearer-Auth, genau den sechs Lese-Tools, Owner-only-Zustandsordner des Benutzers `node` und Zustandsdauer über einen Containerwechsel hinweg) – jeweils mit wegwerfbarem synthetischem Zustand. Auf `main` übernimmt der Publish-Job genau das geprüfte Artefakt:
 
 - Tagging als `ghcr.io/<repo>:sha-<vollständiger Commit-SHA>`; bei einem Lauf auf `main` zusätzlich `:main` – ein Nachlauf älterer Commits verschiebt `main` nie zurück.
 - Verifikation vor der Meldung: Digest-Abruf, Vergleich von OS/Architektur und Image-ID mit dem geprüften Build; die Digest-Referenz steht in der Zusammenfassung des Publish-Jobs und ist die Referenz für festes Deployment und Rückrollen.
