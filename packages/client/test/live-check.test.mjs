@@ -450,6 +450,26 @@ test("real CLI hides password and code with terminal stdin and redirected stdout
     assert.equal(result.remaining, 0);
     assert.equal(state.loginCalls, 2);
     expectNoSecret(result.stdout + result.stderr + result.terminal, [PASSWORD, CODE]);
+    // Both hidden prompts must stay visible on screen: a readline line redraw
+    // (ESC[0J erases from column 1) issued after a label wipes it, which once
+    // made the password and one-time-code prompts invisible. The bytes after a
+    // label up to the next newline must never contain such an erase.
+    const tailAfterLabel = (text, label) => {
+      const index = text.lastIndexOf(label);
+      assert.notEqual(index, -1, `${label} must appear in the output`);
+      const newline = text.indexOf("\n", index);
+      return text.slice(index + label.length, newline === -1 ? text.length : newline);
+    };
+    assert.equal(
+      tailAfterLabel(result.stdout, "Passwort: ").includes("\u001b[0J"),
+      false,
+      "the password label must not be erased by a line redraw",
+    );
+    assert.equal(
+      tailAfterLabel(result.stdout, "Einmalcode: ").includes("\u001b[0J"),
+      false,
+      "the one-time-code label must not be erased by a line redraw",
+    );
   } finally {
     await server.close();
     await rm(directory, { recursive: true, force: true });

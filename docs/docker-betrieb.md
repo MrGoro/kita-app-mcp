@@ -23,7 +23,12 @@ Der [Workflow](../.github/workflows/ci.yml) baut das `linux/amd64`-Image auf Git
 
 Der Registry-Pfad leitet sich aus dem jeweiligen GitHub-Repository ab. `main` führt zum aktuellen geprüften Entwicklungsstand. `sha-<vollständiger Commit-SHA>` ordnet das Image einem Quellstand zu. Für Betrieb und Rückrollen eignet sich die vollständige Digest-Referenz aus der Zusammenfassung des Publish-Jobs. [Start mit Compose](../README.md#image-aus-ghcr-starten)
 
-Für den öffentlichen MVP-Release sind passende Versionstags für die npm-Pakete und das OCI-Image vorgesehen.
+## Geplanter Release auf GHCR und npm
+
+- Ein GitHub-Release mit einem SemVer-Tag wie `v0.1.0` veröffentlicht das AMD64-Image und beide npm-Pakete mit derselben Version. Der Release-Workflow muss den geprüften Commit dem Git-Tag eindeutig zuordnen.
+- Auf GHCR verweist der Versionstag `v0.1.0` auf den bereits von CI geprüften Image-Digest dieses Commits. `latest` folgt dem jeweils jüngsten stabilen Release. Für laufende Entwicklungstests bleibt `main` der Tag für das von CI geprüfte Entwicklungsimage.
+- Auf npm wird zuerst der API-Client veröffentlicht und anschließend der MCP-Server mit seiner Abhängigkeit von genau dieser Client-Version. Vor dem ersten Publish werden die endgültigen Paketnamen festgelegt und die beiden Workspaces zur Veröffentlichung freigegeben. Ein stabiler Release aktualisiert auch den npm-Dist-Tag `latest`.
+- Die Startanleitung umfasst die interaktive Anmeldung und den anschließenden MCP-Start per stdio oder HTTP. Mit den aktuellen Paketnamen wäre der Einstieg zum Beispiel `npx kitaplus-mcp@0.1.0 login`, gefolgt von `npx kitaplus-mcp@0.1.0 serve stdio`.
 
 Die Anleitung arbeitet mit einem leeren lokalen Checkout und dokumentiert Anmeldung, Volume, Portbindung, Update und erneute Anmeldung. Das Beispiel für einen privaten Tunnel ist ein optionaler Bestandteil. Öffentliche Dateien, Container-Layer und Release-Artefakte enthalten ausschließlich synthetische Beispiele, neutrale Servicenamen und Platzhalter. Private Hostnamen, Verzeichnisse, Konten, Live-Logs und eigene Deployments werden außerhalb des Repositorys geführt.
 
@@ -32,5 +37,5 @@ Die Anleitung arbeitet mit einem leeren lokalen Checkout und dokumentiert Anmeld
 - Das Image lässt sich aus einem frischen Checkout für `linux/amd64` bauen und starten. Architektur, Prozessbenutzer, Healthchecks und Dienstbeendigung sind geprüft.
 - Die Standard-Compose-Konfiguration veröffentlicht keinen Host-Port. Der dokumentierte lokale Zugriff bindet an Loopback. Der private Tunnel ist separat schaltbar. Autorisierte und nicht autorisierte MCP-Aufrufe werden unterschieden.
 - Ein Containerwechsel behält den Sitzungsstand im privaten Volume. Ein fehlender oder abgelaufener Zustand erzeugt einen verständlichen Status und eine nachholbare interaktive Anmeldung.
-- In Tests mit künstlichen Daten liefern npm-/CLI-Start und Container denselben MCP-Toolvertrag. Ein Originalanhang stimmt nach der Übergabe bytegenau mit der Testquelle überein.
+- Beide npm-Tarballs lassen sich in einem frischen Verzeichnis außerhalb des Workspaces installieren. Das installierte MCP-CLI startet über stdio und HTTP. Mit künstlichen Daten liefern npm-/CLI-Start und Container denselben MCP-Toolvertrag. Ein Originalanhang stimmt nach der Übergabe bytegenau mit der Testquelle überein.
 - Der zu veröffentlichende Dateibaum, die npm-Tarballs und der Image-Inhalt werden auf echte Sitzungsdaten, Zugangsdaten, Anhangsinhalte und private Infrastrukturbezüge geprüft.

@@ -5,7 +5,8 @@
  * inspected prompt behaviour: password and one-time-code characters are
  * suppressed through readline's output hook and are never written to the
  * output stream. Without a TTY every prompt fails with `TerminalRequiredError`
- * instead of reading credentials from a pipe.
+ * instead of reading credentials from a pipe. A prompt that loses its terminal
+ * before an answer is read fails with `PromptAbortedError` instead of hanging.
  */
 
 import { createInterface } from "node:readline";
@@ -18,6 +19,14 @@ export interface PrompterIO {
 }
 
 export class TerminalRequiredError extends Error {}
+
+/** The terminal closed (EOF, Ctrl-D) while a prompt was waiting for an answer. */
+export class PromptAbortedError extends Error {
+  constructor() {
+    super("The terminal prompt was closed before an answer was entered.");
+    this.name = "PromptAbortedError";
+  }
+}
 
 export interface TerminalPrompterStreams {
   input?: NodeJS.ReadableStream & { isTTY?: boolean };
@@ -54,19 +63,43 @@ export function createTerminalPrompter(streams: TerminalPrompterStreams = {}): P
 
   return {
     prompt(label: string): Promise<string> {
-      return new Promise((resolve) => {
-        rl.question(label, (answer) => resolve(answer));
+      return new Promise((resolve, reject) => {
+        const onClose = (): void => reject(new PromptAbortedError());
+        rl.once("close", onClose);
+        rl.question(label, (answer) => {
+          rl.removeListener("close", onClose);
+          resolve(answer);
+        });
       });
     },
+    /**
+     * The label goes through readline (`setPrompt` + `prompt`) while the output
+     * hook is briefly unmuted, so readline's internal line state knows about it.
+     * A raw `output.write(label)` would be erased by readline's next line
+     * redraw (ESC[1G ESC[0J clears from column 1), which made the password and
+     * one-time-code prompts invisible. The answer itself is read through a
+     * one-shot `line` listener while the hook stays muted; `rl.question("")`
+     * would trigger another clearing redraw on top of the visible label.
+     */
     promptHidden(label: string): Promise<string> {
-      output.write(label);
-      muted = true;
-      return new Promise((resolve) => {
-        rl.question("", (answer) => {
+      return new Promise((resolve, reject) => {
+        const onLine = (answer: string): void => {
+          rl.removeListener("close", onClose);
           muted = false;
           output.write("\n");
           resolve(answer);
-        });
+        };
+        const onClose = (): void => {
+          rl.removeListener("line", onLine);
+          muted = false;
+          reject(new PromptAbortedError());
+        };
+        muted = false;
+        rl.setPrompt(label);
+        rl.prompt();
+        muted = true;
+        rl.once("line", onLine);
+        rl.once("close", onClose);
       });
     },
     output(line: string): void {

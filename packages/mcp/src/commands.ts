@@ -18,6 +18,7 @@ import {
   KitaPlusClient,
   ReauthRequiredError,
   SessionStateUncertainError,
+  type TwoFactorMethod,
 } from "kitaplus-client";
 import { CliError } from "./errors.js";
 import {
@@ -102,7 +103,7 @@ export async function runLogin(context: CommandContext): Promise<void> {
     const password = await io.promptHidden("Passwort: ");
     let result = await client.login({ username, password, rememberMe: true });
     if (result.status === "two-factor-required") {
-      io.output(`Zweiter Faktor erforderlich (${result.challenge.method}).`);
+      io.output(twoFactorHint(result.challenge.method));
       const authCode = await io.promptHidden("Einmalcode: ");
       result = await client.completeTwoFactor({ username, password, authCode, rememberMe: true });
     }
@@ -113,6 +114,17 @@ export async function runLogin(context: CommandContext): Promise<void> {
   } finally {
     io.close?.();
   }
+}
+
+/** Human-readable hint for the second-factor method KitaPlus requires. */
+function twoFactorHint(method: TwoFactorMethod): string {
+  if (method === "totp") {
+    return "Zweiter Faktor erforderlich: Bitte den 6-stelligen Code aus deiner Authenticator-App eingeben.";
+  }
+  if (method === "email-code") {
+    return "Zweiter Faktor erforderlich: KitaPlus hat einen Einmalcode per E-Mail geschickt.";
+  }
+  return "Zweiter Faktor erforderlich: Bitte den Einmalcode eingeben.";
 }
 
 /** Safe session status without tokens; never prompts and never logs credentials. */
