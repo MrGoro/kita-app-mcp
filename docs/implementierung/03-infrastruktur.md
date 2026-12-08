@@ -7,7 +7,7 @@ Die Infrastruktur besteht aus Repository und Build, einem isolierten ChatGPT-Tes
 1. Das GitHub-Repository enthält seit [P0](02-erste-version.md#p0--repository-und-prüfkommandos) den Quellstand.
 2. Der [CI-Workflow](../../.github/workflows/ci.yml) installiert mit Lockfile, prüft Typen und führt die synthetischen Tests auf `ubuntu-24.04` aus. Der [Container-Smoketest](../../scripts/smoke-container.sh) prüft für den Build zusätzlich Architektur, Benutzer, Healthcheck, Bearer-Zugriff und bytegenauen Anhangstransport.
 3. Nach erfolgreichen Tests auf `main` erhält der Publish-Job dasselbe geprüfte Image aus dem Build-Job. Er veröffentlicht es auf GHCR und prüft den Pull anhand des Registry-Digests. Der Build-Job und Pull Requests laufen mit Leserechten. Der private Betrieb verwendet die geprüfte Digest-Referenz.
-4. Nach der MVP-Abnahme folgt der versionierte Release mit npm-Tarballs und einem passenden amd64-Image.
+4. Nach der MVP-Abnahme folgen die Veröffentlichung beider Pakete auf npm und die Release-Tags für das geprüfte AMD64-Image auf GHCR. [Release-Plan](../docker-betrieb.md#geplanter-release-auf-ghcr-und-npm)
 
 **Abnahme.** Der CI-Lauf prüft einen frischen Checkout ohne Betriebssecrets. Bei einem Push auf `main` enthält die Zusammenfassung des Publish-Jobs die auf GHCR geprüfte Image-Referenz. [GitHub-Anleitung zum Image-Publishing](https://docs.github.com/en/actions/tutorials/publish-packages/publish-docker-images)
 

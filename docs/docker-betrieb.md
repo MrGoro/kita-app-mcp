@@ -78,4 +78,15 @@ Für einen öffentlichen Release sind passende Versionstags für die npm-Pakete 
 
 Öffentliche Dateien, Container-Layer und Release-Artefakte enthalten ausschließlich synthetische Beispiele, neutrale Servicenamen und Platzhalter; private Hostnamen, Verzeichnisse, Konten und Live-Logs werden außerhalb des Repositorys geführt.
 
+## Geplanter Release auf GHCR und npm
+
+Der Release ist geplant, aber noch nicht durchgeführt; die folgenden Punkte sind Planung, kein Ist-Zustand.
+
+- Ein GitHub-Release mit einem SemVer-Tag wie `v0.1.0` veröffentlicht das AMD64-Image und beide npm-Pakete mit derselben Version. Der Release-Workflow muss den geprüften Commit dem Git-Tag eindeutig zuordnen.
+- Auf GHCR verweist der Versionstag `v0.1.0` auf den bereits von CI geprüften Image-Digest dieses Commits. `latest` folgt dem jeweils jüngsten stabilen Release. Für laufende Entwicklungstests bleibt `main` der Tag für das von CI geprüfte Entwicklungsimage.
+- Auf npm wird zuerst der API-Client veröffentlicht und anschließend der MCP-Server mit seiner Abhängigkeit von genau dieser Client-Version. Vor dem ersten Publish werden die endgültigen Paketnamen festgelegt und die beiden Workspaces zur Veröffentlichung freigegeben. Ein stabiler Release aktualisiert auch den npm-Dist-Tag `latest`.
+- Die Startanleitung umfasst die interaktive Anmeldung und den anschließenden MCP-Start per stdio oder HTTP. Mit den aktuellen Paketnamen wäre der Einstieg zum Beispiel `npx kitaplus-mcp@0.1.0 login`, gefolgt von `npx kitaplus-mcp@0.1.0 serve stdio`.
+
+Die Anleitung arbeitet mit einem leeren lokalen Checkout und dokumentiert Anmeldung, Volume, Portbindung, Update und erneute Anmeldung. Das Beispiel für einen privaten Tunnel ist ein optionaler Bestandteil.
+
 [Offizielles Node.js-Image](https://hub.docker.com/_/node) · [Docker Build Best Practices](https://docs.docker.com/build/building/best-practices/) · [Compose-Secrets](https://docs.docker.com/compose/how-tos/use-secrets/)

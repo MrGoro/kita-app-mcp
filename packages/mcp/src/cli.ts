@@ -3,7 +3,7 @@ import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { PromptAbortedError, TerminalRequiredError } from "kitaplus-client/prompter";
-import { KitaPlusError } from "kitaplus-client";
+import { KitaPlusError, TransportError } from "kitaplus-client";
 import { CliError } from "./errors.js";
 import {
   runApprove,
@@ -115,7 +115,12 @@ function reportError(error: unknown): string {
     return "Die Eingabe wurde abgebrochen, bevor eine Antwort vollständig war.";
   }
   // Own validation/configuration errors and the typed client errors carry
-  // static, safe messages; anything unexpected stays opaque.
+  // static, safe messages; anything unexpected stays opaque. A transport
+  // error may carry a checked OS diagnostic (e.g. ECONNRESET); that code is
+  // safe to append because it never contains upstream text.
+  if (error instanceof TransportError && error.diagnostic !== undefined) {
+    return `${error.message} (${error.diagnostic})`;
+  }
   if (error instanceof CliError || error instanceof KitaPlusError) {
     return error.message;
   }
