@@ -194,6 +194,12 @@ const prepareRejects = [
     },
   ],
   [
+    "explicitly null vppTechInfos on the linked account",
+    (state) => {
+      state.row.verpflegungskonto.vppTechInfos = null;
+    },
+  ],
+  [
     "a variant without an explicit orderable flag",
     (state) => {
       delete variantOf(state).istBestellbar;
@@ -286,6 +292,80 @@ function harnessWithCancel() {
   });
   return { client, state, transport };
 }
+
+// ---------------------------------------------------------------------------
+// Duplicate day rows and competing bookings on the target day
+// ---------------------------------------------------------------------------
+
+test("prepare rejects a duplicated target day row", async () => {
+  const { client, transport, state } = harness();
+  state.row.tage.push(JSON.parse(JSON.stringify(state.row.tage[0])));
+  await assert.rejects(client.prepareMealOrder(APPROVED), UnexpectedResponseError);
+  assert.equal(transport.posts.length, 0);
+});
+
+// The race regressions: the preview was approved while the day looked free, then a
+// different variant on that day gained a booking the fresh send-time read must reject.
+const competingDayRejects = [
+  [
+    "an active booking on another variant",
+    (state) => {
+      state.row.tage[0].mahlzeitArten[0].varianten[1].bestellung = {
+        id: 9300,
+        datum: DATE,
+        istAbbestellt: false,
+      };
+    },
+  ],
+  [
+    "an unverifiably cancelled booking on another variant",
+    (state) => {
+      state.row.tage[0].mahlzeitArten[0].varianten[1].bestellung = { id: 9301, datum: DATE };
+    },
+  ],
+  [
+    "an unknown booking state on another variant",
+    (state) => {
+      delete state.row.tage[0].mahlzeitArten[0].varianten[1].bestellung;
+    },
+  ],
+];
+
+for (const [label, mutate] of competingDayRejects) {
+  test(`send rejects ${label} on the target day before dispatch`, async () => {
+    const { client, transport, state } = harness();
+    const preview = await client.prepareMealOrder(APPROVED);
+    mutate(state);
+    await assert.rejects(client.sendMealOrder(preview), UnexpectedResponseError);
+    assert.equal(transport.posts.length, 0, "the raced day was never sent");
+  });
+}
+
+test("a known-cancelled booking on another variant stays on the supported path", async () => {
+  const state = orderDataState();
+  state.row.tage[0].mahlzeitArten[0].varianten[1].bestellung = {
+    id: 9302,
+    datum: "2026-06-04",
+    istAbbestellt: true,
+  };
+  const transport = new FakeTransport(
+    routes({
+      "/benutzer/get_own": () => jsonResponse({ success: true, data: state.own }),
+      "/benutzer/get_einrichtungen_kinder": () => jsonResponse(state.kinder),
+      "/vpp/bestelldaten": () => jsonResponse({ success: true, data: [state.row] }),
+      "/vpp/bestellungen": (request) => state.save(request),
+    }),
+  );
+  const client = new KitaPlusClient({
+    sessionStore: new MemorySessionStore(makeSession()),
+    transport,
+    now: () => NOW,
+    retries: { maxRetries: 0 },
+  });
+  const preview = await client.prepareMealOrder(APPROVED);
+  assert.equal(preview.variantId, VARIANT_ID);
+  assert.equal(transport.posts.length, 0, "preparation stays read-only");
+});
 
 // ---------------------------------------------------------------------------
 // Send and readback

@@ -464,9 +464,13 @@ export class KitaPlusClient {
    * before dispatch, so nothing was sent. The form goes out exactly once through the private
    * one-shot sender, which proves the session belongs to the preview's authenticated account
    * with the sending bearer first. A `pinRequired` response is the typed `pin-needed`
-   * handoff; from then on there is no refresh, retry or replay, and an unknown outcome
-   * raises `UnexpectedResponseError` — verify with the result's `readback` parameters
-   * instead of resending.
+   * handoff; from then on there is no refresh, retry or replay. An unknown outcome raises
+   * `UnexpectedResponseError`, which carries no result: derive the `getMealOrderData`
+   * readback coordinates from the preview (`childId`, `childExternalId`, `parentAccountId`,
+   * with the preview day as `from` and `to`) and verify the day instead of resending.
+   * Each invocation attempts the dispatch exactly once; durable concurrency and idempotency
+   * across clients or processes are owned by the application's approval ledger. An in-memory
+   * consumed-instance guard cannot protect across those boundaries and is out of scope here.
    */
   async sendMealOrder(preview: MealOrderPreview): Promise<MealOrderSendResult> {
     if (!(preview instanceof MealOrderPreview)) {

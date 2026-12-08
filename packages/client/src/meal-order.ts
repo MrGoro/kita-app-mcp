@@ -110,6 +110,9 @@ function unsupported(endpoint: string, reason: string): UnexpectedResponseError 
  * `/benutzer/get_own` account entry is not permission to order. A cancelled prior booking is
  * the only supported re-order path and carries its booking id; an active booking means the
  * caller needs the separate cancellation flow, which this client never fakes as a new write.
+ * The requested date must appear as exactly one day row, and no other variant on that day may
+ * carry an active, ambiguous or unknown booking state: that closes the race where another
+ * variant was booked after the caller inspected the day but before the send's fresh read.
  */
 export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDerivation {
   const { request } = input;
@@ -164,14 +167,32 @@ export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDeriv
       "the order-data row's verpflegungskonto does not agree with the child's verified account link.",
     );
   }
-  if (accountRow.vppTechInfos === undefined || accountRow.vppTechInfosSign === undefined) {
+  // The linked account's signed pair is the actual VPP authorization proof. It is adequate
+  // because the documented PWA fixture and wire layer show the order carrying exactly these
+  // two fields, read from the exactly-matched order-data row, and `vppTechInfosSign` binds
+  // the proof to the matched account data and is verified upstream at send time. Absent or
+  // explicitly null proof fails closed. No further per-child VPP key is required: the PWA
+  // evidence never shows one (the documented send even carries `kindVppId: null`).
+  if (
+    accountRow.vppTechInfos === undefined ||
+    accountRow.vppTechInfos === null ||
+    accountRow.vppTechInfosSign === undefined ||
+    accountRow.vppTechInfosSign === null
+  ) {
     throw unsupported(
       MEAL_PATH,
       "the order-data row's verpflegungskonto carries no vppTechInfos/vppTechInfosSign; the order is unsupported.",
     );
   }
 
-  const day = input.mealOrder.days.find((candidate) => candidate.date === request.date);
+  const dayMatches = input.mealOrder.days.filter((candidate) => candidate.date === request.date);
+  if (dayMatches.length > 1) {
+    throw unsupported(
+      MEAL_PATH,
+      "the order-data read reports the requested date more than once; the day is ambiguous.",
+    );
+  }
+  const day = dayMatches[0];
   if (!day || day.mealTypes === null) {
     throw unsupported(MEAL_PATH, "the order-data read carries no verified meal types for the requested date.");
   }
@@ -211,6 +232,30 @@ export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDeriv
     priorBookingId = positiveInteger(booking.raw.id);
     if (priorBookingId === null) {
       throw unsupported(MEAL_PATH, "the cancelled prior booking carries no positive id.");
+    }
+  }
+
+  // A different variant on the same day holding an active, ambiguous or unknown booking
+  // means the day changed (or can never be verified) since the caller inspected it. Only
+  // the known-cancelled state stays on the validated supported path; anything else fails closed.
+  for (const mealType of day.mealTypes) {
+    if (mealType.variants === null) continue;
+    for (const variant of mealType.variants) {
+      if (variant.id === request.variantId) continue;
+      if (variant.bookingState === "booked") {
+        const booking = variant.booking;
+        if (!booking || booking.isCancelled !== true) {
+          throw unsupported(
+            MEAL_PATH,
+            "another variant on the target day carries an active or unverifiably cancelled booking; the day is no longer the inspected one.",
+          );
+        }
+      } else if (variant.bookingState === "unknown") {
+        throw unsupported(
+          MEAL_PATH,
+          "another variant on the target day carries an unknown booking state; the day cannot be verified.",
+        );
+      }
     }
   }
 

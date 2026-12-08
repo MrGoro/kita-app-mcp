@@ -351,8 +351,13 @@ export interface MealOrderPreviewRequest {
 /**
  * The documented outcomes of the single meal-order dispatch. `pin-needed` is a typed handoff:
  * nothing was saved until the user confirms a PIN. An unknown or ambiguous response is not a
- * result at all; it raises `UnexpectedResponseError` and the caller must re-check with
- * `getMealOrderData` (the `readback` of the result) instead of resending.
+ * result at all: it raises `UnexpectedResponseError`, which carries no result, so the caller
+ * must derive the `getMealOrderData` readback coordinates from the preview (`childId`,
+ * `childExternalId`, `parentAccountId`, with the preview day as `from` and `to`) and re-check
+ * the day instead of resending. Every invocation attempts the dispatch exactly once; durable
+ * concurrency and idempotency across clients or processes are owned by the application's
+ * approval ledger — an in-memory consumed-instance guard cannot protect across those
+ * boundaries and is out of scope.
  */
 export type MealOrderSendOutcome = "accepted" | "rejected" | "pin-needed";
 
