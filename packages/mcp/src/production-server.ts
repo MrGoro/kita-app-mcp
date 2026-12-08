@@ -179,6 +179,9 @@ const listMealBookingsInput = z
     from: dateString,
     to: dateString,
     child_ref: z.string().min(1).nullish(),
+    // "detail" keeps the per-day reports plus the summary; "summary" returns
+    // only the compact overview with `days` set to null.
+    view: z.enum(["detail", "summary"]).nullish(),
   })
   .strict();
 
@@ -413,12 +416,34 @@ const mealChildChoiceSchema = z.object({
   facilityName: z.string().nullable(),
 });
 
+const mealOverviewBucketSchema = z.object({
+  count: z.number().int().nonnegative(),
+  // Sorted YYYY-MM-DD dates of the bucket.
+  dates: z.array(dateString),
+});
+
+const mealOverviewSummarySchema = z.object({
+  // UTC date of `as_of`, the reference between past and upcoming days.
+  today: dateString,
+  // The five status buckets partition the window; `incomplete` is the
+  // cross-cutting subset of days with unknown or duplicate evidence.
+  booked: mealOverviewBucketSchema,
+  cancelled: mealOverviewBucketSchema,
+  openOrderable: mealOverviewBucketSchema,
+  openOther: mealOverviewBucketSchema,
+  noOffer: mealOverviewBucketSchema,
+  unverified: mealOverviewBucketSchema,
+  incomplete: mealOverviewBucketSchema,
+  notes: z.array(z.string()),
+});
+
 const listMealBookingsOutput = z.object({
   child: z.object({ label: z.string().nullable(), facilityName: z.string().nullable() }).nullable(),
   children: z.array(mealChildChoiceSchema),
   from: dateString,
   to: dateString,
-  // One report per window day; null while a child selection is required.
+  // One report per window day; null while a child selection is required or
+  // for `view=summary`, which returns only the compact overview.
   days: z
     .array(
       z.object({
@@ -429,6 +454,9 @@ const listMealBookingsOutput = z.object({
       }),
     )
     .nullable(),
+  // Compact counted date buckets for the same window and child; null while a
+  // child selection is required.
+  summary: mealOverviewSummarySchema.nullable(),
   coverage: z.object({
     requested: z.object({ from: dateString, to: dateString, maxDays: z.number().int() }),
     daysRequested: z.number().int().nonnegative(),
@@ -695,6 +723,7 @@ export function projectMealBookings(result: ListMealBookingsResult) {
     from: result.from,
     to: result.to,
     days: result.days,
+    summary: result.summary,
     coverage: result.coverage,
     as_of: result.as_of,
     warnings: result.warnings,
@@ -1245,21 +1274,29 @@ export function createProductionServer(version: string, services: ProductionServ
       title: "Verpflegung und Bestellstatus abfragen",
       description:
         "Listet den Verpflegungs- und Bestellstatus je Tag für genau ein Kind, für höchstens " +
-        "31 einschließbare Tage. Ohne child_ref werden bei mehreren Kindern die Auswahl mit " +
-        "Bezeichnung, Einrichtung und unsichtbarer Referenz child_ref gelistet; mit child_ref " +
-        "wird genau dieses Kind geprüft. Ein fehlender Tag, eine doppelte Meldung oder ein " +
-        "unbekannter Buchungsstand ist nie der Beweis, dass nichts gebucht ist; doppelte oder " +
-        "unbekannte Tage behaupten niemals einen Negativstatus. Sichtbare aktive Buchungen " +
-        "bleiben mit Bezeichnung erhalten; der Betrag stammt nur aus der Buchung selbst. Rufe " +
-        "dieses Werkzeug bei Fragen nach Mahlzeiten, Buchungen und Storno status auf. Für " +
-        "Guthaben nutze kita_get_meal_balance.",
+        "31 einschließbare Tage; längere Zeiträume werden mit einem klaren Fehler abgelehnt und " +
+        "müssen in mehrere Aufrufe geteilt werden. Ohne child_ref werden bei mehreren Kindern die " +
+        "Auswahl mit Bezeichnung, Einrichtung und unsichtbarer Referenz child_ref gelistet; mit " +
+        "child_ref wird genau dieses Kind geprüft. Ein fehlender Tag, eine doppelte Meldung oder " +
+        "ein unbekannter Buchungsstand ist nie der Beweis, dass nichts gebucht ist; doppelte oder " +
+        "unbekannte Tage behaupten niemals einen Negativstatus. Sichtbare aktive Buchungen bleiben " +
+        "mit Bezeichnung erhalten; der Betrag stammt nur aus der Buchung selbst. Jedes Ergebnis " +
+        "enthält zusätzlich die kompakte Übersicht summary mit gezählten Datums-Gruppen: gebucht, " +
+        "storniert, buchbare ungebuchte Tage (openOrderable, nur bei belegtem istBestellbar " +
+        "handlungsfähig), andere ungebuchte Angebotstage mit unbelegter Bestellbarkeit (openOther), " +
+        "kein Angebot, unverifiziert und unvollständig. view=summary liefert nur diese Übersicht " +
+        "ohne Tagesdetails, view=detail (Standard) zusätzlich je Tag. Rufe dieses Werkzeug bei " +
+        "Fragen nach Mahlzeiten, Buchungen und Storno-Status auf; so beantwortet ein einzelner " +
+        "Aufruf Fragen wie „Muss ich bis ... noch Essen buchen?“ mit den genau dafür nötigen " +
+        "Daten. Genannt sind Buchungs- und Angebotsfakten, nie ob das Kind an einem Tag Betreuung " +
+        "oder Essen braucht. Für Guthaben nutze kita_get_meal_balance.",
       inputSchema: listMealBookingsInput,
       outputSchema: listMealBookingsOutput,
       annotations: READ_ANNOTATIONS,
     },
-    ({ from, to, child_ref }) =>
+    ({ from, to, child_ref, view }) =>
       respond(
-        () => services.meals.listMealBookings({ from, to, childRef: child_ref ?? null }),
+        () => services.meals.listMealBookings({ from, to, childRef: child_ref ?? null, view: view ?? null }),
         projectMealBookings,
       ),
   );

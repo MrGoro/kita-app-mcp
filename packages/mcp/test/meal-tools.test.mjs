@@ -396,6 +396,228 @@ test("kita_list_meal_bookings limits the window to 31 inclusive days", async (t)
   assert.equal(assertFailure(huge).code, "invalid_input");
 });
 
+// ---------------------------------------------------------------------------
+// Compact summary overview
+// ---------------------------------------------------------------------------
+
+/** One synthetic day row with the given meal types, dated `datum`. */
+function dayRow(datum, mahlzeitArten) {
+  return { datum, ...(mahlzeitArten === undefined ? {} : { mahlzeitArten }) };
+}
+
+function openVariant(name, extra = {}) {
+  return { name, bestellung: null, ...extra };
+}
+
+test("kita_list_meal_bookings adds an additive summary without changing the default detail response", async (t) => {
+  // The messy coverage of the honest-status test, condensed: one active, one
+  // cancelled, one unbooked, one no-offer, one missing, one unknown-coverage
+  // and one duplicate day.
+  const days = [
+    dayRow("2026-06-11", [
+      { name: "Mittagessen", varianten: [openVariant("Nudeln", { bestellung: { istAbbestellt: false } })] },
+    ]),
+    dayRow("2026-06-12", [
+      { name: "Mittagessen", varianten: [openVariant("Nudeln", { bestellung: { istAbbestellt: true } })] },
+    ]),
+    dayRow("2026-06-13", [{ name: "Mittagessen", varianten: [openVariant("Suppe")] }]),
+    dayRow("2026-06-14", []),
+    dayRow("2026-06-16"),
+    dayRow("2026-06-17", [{ name: "Mittagessen", varianten: [openVariant("Nudeln")] }]),
+  ];
+  const { services } = mealHarness({
+    kinder: profile(ANNA),
+    mealData: [bookingRow(5001, 6001, [...days, days[5]])],
+  });
+  const client = await connectedClient(t, services);
+
+  const result = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-17" },
+  });
+  assert.equal(result.isError, undefined);
+  const { days: reports, summary, coverage } = result.structuredContent;
+
+  // The default view is unchanged and additive: full per-day reports stay.
+  assert.equal(reports.length, 7);
+  assert.ok(summary, "the default response carries the summary too");
+  assert.equal(summary.today, "2027-01-15");
+  assert.deepEqual(summary.booked, { count: 1, dates: ["2026-06-11"] });
+  assert.deepEqual(summary.cancelled, { count: 1, dates: ["2026-06-12"] });
+  // No istBestellbar flag anywhere: bookability stays unproven and the day
+  // never lands in an actionable bucket, nor in noOffer. The duplicated 06-17
+  // is unverified, not open.
+  assert.deepEqual(summary.openOrderable, { count: 0, dates: [] });
+  assert.deepEqual(summary.openOther, { count: 1, dates: ["2026-06-13"] });
+  assert.deepEqual(summary.noOffer, { count: 1, dates: ["2026-06-14"] });
+  // The missing 06-15, the unknown-coverage 06-16 and the duplicated 06-17
+  // stay unverified.
+  assert.deepEqual(summary.unverified, { count: 3, dates: ["2026-06-15", "2026-06-16", "2026-06-17"] });
+  // The unverified days are the incomplete days: a missing day and an
+  // unknown-coverage day are both incomplete evidence.
+  assert.deepEqual(summary.incomplete, { count: 3, dates: ["2026-06-15", "2026-06-16", "2026-06-17"] });
+  // The status buckets partition the window exactly once per day.
+  const statusDays = ["booked", "cancelled", "openOrderable", "openOther", "noOffer", "unverified"]
+    .flatMap((key) => summary[key].dates);
+  assert.equal(statusDays.length, coverage.daysRequested);
+  assert.equal(new Set(statusDays).size, statusDays.length);
+  // The summary names booking facts only, never a care or food need.
+  assert.ok(summary.notes.some((note) => /care or food/.test(note)));
+  // No raw upstream field enters the compact overview either.
+  const keys = collectKeys(summary);
+  for (const forbidden of ["raw", "bestellung", "istBestellbar", "id"]) {
+    assert.ok(!keys.has(forbidden), `summary must not expose "${forbidden}"`);
+  }
+});
+
+test("kita_list_meal_bookings view=summary returns only the compact overview", async (t) => {
+  const { services } = mealHarness({
+    kinder: profile(ANNA),
+    mealData: [bookingRow(5001, 6001, [dayRow("2026-06-11", [{ name: "Mittagessen", varianten: [openVariant("Nudeln")] }])])],
+  });
+  const client = await connectedClient(t, services);
+
+  const result = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-12", view: "summary" },
+  });
+  assert.equal(result.isError, undefined);
+  const { days, summary, coverage } = result.structuredContent;
+  assert.equal(days, null, "the summary view carries no per-day reports");
+  assert.deepEqual(summary.openOther, { count: 1, dates: ["2026-06-11"] });
+  assert.deepEqual(summary.unverified, { count: 1, dates: ["2026-06-12"] });
+  assert.deepEqual(coverage.requested, { from: "2026-06-11", to: "2026-06-12", maxDays: 31 });
+
+  // The child-selection answer stays selection-only: no days, no summary.
+  const { services: twoServices } = mealHarness();
+  const twoClient = await connectedClient(t, twoServices);
+  const choice = await twoClient.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-12", view: "summary" },
+  });
+  assert.equal(choice.isError, undefined);
+  assert.equal(choice.structuredContent.days, null);
+  assert.equal(choice.structuredContent.summary, null);
+
+  // An unknown view is refused by the input schema, never silently defaulted.
+  const badView = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-12", view: "compact" },
+  });
+  assert.equal(badView.isError, true);
+  assert.match(badView.content[0].text, /view/);
+});
+
+test("kita_list_meal_bookings separates proven bookability from unknown and not orderable", async (t) => {
+  const days = [
+    // Variant explicitly orderable and unbooked: the actionable day.
+    dayRow("2026-06-11", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: true })] }]),
+    // Explicitly not orderable: a verified offer, but not bookable.
+    dayRow("2026-06-12", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: false })] }]),
+    // Unknown variant flag with an orderable meal type: proven bookability.
+    dayRow("2026-06-13", [
+      { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Suppe")] },
+    ]),
+    // The explicit variant flag beats the meal type: not bookable.
+    dayRow("2026-06-14", [
+      { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Nudeln", { istBestellbar: false })] },
+    ]),
+    // Booked wins over an orderable sibling: the day is booked, never open.
+    dayRow("2026-06-15", [
+      {
+        name: "Mittagessen",
+        varianten: [
+          openVariant("Nudeln", { bestellung: { istAbbestellt: false } }),
+          openVariant("Brot", { istBestellbar: true }),
+        ],
+      },
+    ]),
+    // No offers at all stays its own bucket, not an unbooked one.
+    dayRow("2026-06-16", []),
+  ];
+  const { services } = mealHarness({
+    kinder: profile(ANNA),
+    mealData: [bookingRow(5001, 6001, days)],
+  });
+  const client = await connectedClient(t, services);
+
+  const result = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-16", view: "summary" },
+  });
+  assert.equal(result.isError, undefined);
+  const { summary } = result.structuredContent;
+  assert.deepEqual(summary.openOrderable, { count: 2, dates: ["2026-06-11", "2026-06-13"] });
+  assert.deepEqual(summary.openOther, { count: 2, dates: ["2026-06-12", "2026-06-14"] });
+  assert.deepEqual(summary.booked, { count: 1, dates: ["2026-06-15"] });
+  assert.deepEqual(summary.noOffer, { count: 1, dates: ["2026-06-16"] });
+  assert.deepEqual(summary.incomplete, { count: 0, dates: [] });
+  assert.ok(summary.notes.some((note) => /openOther/.test(note) && /KitaPlus app/.test(note)));
+});
+
+test("one call answers 'do I still need to book food until the given date?' for one child", async (t) => {
+  // The natural-language case: a remaining range with booked, bookable-open,
+  // not-bookable-open, no-offer, cancelled, missing and duplicated days.
+  const days = [
+    dayRow("2027-01-15", [
+      { name: "Mittagessen", varianten: [openVariant("Nudeln", { bestellung: { istAbbestellt: false, betrag: "2.40" } })] },
+    ]),
+    dayRow("2027-01-16", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: true })] }]),
+    dayRow("2027-01-17", [{ name: "Mittagessen", varianten: [openVariant("Suppe", { istBestellbar: true })] }]),
+    dayRow("2027-01-18", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: false })] }]),
+    dayRow("2027-01-19", []),
+    dayRow("2027-01-20", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { bestellung: { istAbbestellt: true } })] }]),
+    // 2027-01-21 missing; 2027-01-22 duplicated; the range simply ends.
+    dayRow("2027-01-22", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: true })] }]),
+  ];
+  const { services, transport } = mealHarness({
+    kinder: profile(ANNA, BEN),
+    mealData: [bookingRow(5001, 6001, [...days, days[6]])],
+  });
+  const client = await connectedClient(t, services);
+
+  // First the one-child selection, exactly as a real conversation would.
+  const choice = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2027-01-15", to: "2027-01-24" },
+  });
+  const annaRef = choice.structuredContent.children.find((entry) => entry.label === "Anna").child_ref;
+
+  // One single window call answers the question; no per-day orchestration.
+  const result = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2027-01-15", to: "2027-01-24", child_ref: annaRef, view: "summary" },
+  });
+  assert.equal(result.isError, undefined);
+  const { days: reports, summary, coverage } = result.structuredContent;
+  assert.equal(reports, null);
+  assert.equal(
+    transport.requests.filter((request) => new URL(request.url).pathname === "/vpp/bestelldaten").length,
+    1,
+    "the whole remaining range is fetched by one upstream call",
+  );
+
+  // Exactly the dates that need a booking action, proven orderable and unbooked.
+  // The duplicated 01-22 is unverified evidence, never an actionable date.
+  assert.deepEqual(summary.openOrderable, {
+    count: 2,
+    dates: ["2027-01-16", "2027-01-17"],
+  });
+  // Already booked, cancelled and verified without offer stay distinguishable.
+  assert.deepEqual(summary.booked, { count: 1, dates: ["2027-01-15"] });
+  assert.deepEqual(summary.cancelled, { count: 1, dates: ["2027-01-20"] });
+  assert.deepEqual(summary.noOffer, { count: 1, dates: ["2027-01-19"] });
+  assert.deepEqual(summary.openOther, { count: 1, dates: ["2027-01-18"] });
+  // The missing (01-21, 01-23, 01-24) and duplicated (01-22) days demand
+  // investigation, never "no action needed".
+  assert.deepEqual(summary.unverified, { count: 4, dates: ["2027-01-21", "2027-01-22", "2027-01-23", "2027-01-24"] });
+  assert.deepEqual(summary.incomplete, { count: 4, dates: ["2027-01-21", "2027-01-22", "2027-01-23", "2027-01-24"] });
+  assert.equal(coverage.status, "partial");
+  // One selected child only, and the care/food need stays with the parent.
+  assert.deepEqual(result.structuredContent.child, { label: "Anna", facilityName: "Kita Nord" });
+  assert.ok(summary.notes.some((note) => /care or food/.test(note)));
+});
+
 test("kita_list_meal_bookings keeps inclusive year, leap and month boundaries", async (t) => {
   const { services } = mealHarness({ kinder: profile(ANNA) });
   const client = await connectedClient(t, services);

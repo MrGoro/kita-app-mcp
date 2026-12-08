@@ -34,6 +34,16 @@
  * exactly one resolved account; currency stays null because the current
  * contract carries no verified currency field. Bank fields are never
  * projected.
+ *
+ * Every listing also carries a compact `summary` overview of the same window
+ * for exactly the selected child: counted date buckets for booked, cancelled,
+ * unbooked, no-offer and unverified days plus the incomplete days. A day is
+ * only named actionable (`openOrderable`) when the verified `istBestellbar`
+ * flags prove an orderable unbooked offer; otherwise its bookability stays
+ * unknown or explicitly not orderable and is never merged into the no-offer
+ * bucket. The summary reports booking facts only, never whether the child
+ * needs care or food on a day, and `view: "summary"` returns just that
+ * overview without the per-day reports.
  */
 
 import { createHmac, hkdfSync } from "node:crypto";
@@ -102,6 +112,12 @@ export interface ListMealBookingsRequest {
   to: string;
   /** Opaque child reference from a previous listing. */
   childRef?: string | null;
+  /**
+   * `"detail"` (the default) returns the per-day reports plus the compact
+   * `summary`; `"summary"` returns only the compact `summary` with `days` set
+   * to null. Both views cover the same validated window and the same evidence.
+   */
+  view?: "detail" | "summary" | null;
 }
 
 export interface MealBookingLabel {
@@ -131,6 +147,49 @@ export interface MealWarning {
   action: string | null;
 }
 
+/** Counted dates of one summary bucket; every window day lands in exactly one status bucket. */
+export interface MealOverviewBucket {
+  count: number;
+  /** Sorted `YYYY-MM-DD` dates, so long windows stay readable at a glance. */
+  dates: string[];
+}
+
+/**
+ * The compact end-user overview of one listing window for exactly the
+ * selected child. The five status buckets partition the window; `incomplete`
+ * is a cross-cutting subset that flags days whose evidence is not complete,
+ * including days with a visible active booking. The buckets only ever state
+ * booking and offer facts; whether the child needs care or food on a day is
+ * outside the tool and is named as such in `notes`.
+ */
+export interface MealOverviewSummary {
+  /** The UTC date of `as_of`; the reference between past and upcoming days. */
+  today: string;
+  /** Days with at least one visible active booking, even on incomplete days. */
+  booked: MealOverviewBucket;
+  /** Days whose only booking evidence is a verified cancellation. */
+  cancelled: MealOverviewBucket;
+  /**
+   * Verified unbooked days with a verified orderable offer (`istBestellbar`
+   * on the variant, or on the meal type while the variant flag is unknown):
+   * the actionable dates, with bookability exactly as KitaPlus reported it.
+   */
+  openOrderable: MealOverviewBucket;
+  /**
+   * Verified unbooked days with a verified offer whose bookability is not
+   * proven orderable — unknown or explicitly not orderable. Not actionable
+   * without checking the KitaPlus app, and never merged into `noOffer`.
+   */
+  openOther: MealOverviewBucket;
+  /** Days with a verified empty offer list. */
+  noOffer: MealOverviewBucket;
+  /** Days with missing, duplicated or unknown evidence: investigate, never "no action needed". */
+  unverified: MealOverviewBucket;
+  /** Days affected by unknown or duplicate evidence; may include booked days. */
+  incomplete: MealOverviewBucket;
+  notes: string[];
+}
+
 export interface ListMealBookingsResult {
   /** The selected child, or null when a selection is required. */
   child: { label: string | null; facilityName: string | null } | null;
@@ -138,8 +197,10 @@ export interface ListMealBookingsResult {
   children: Array<{ child_ref: string; label: string | null; facilityName: string | null }>;
   from: string;
   to: string;
-  /** Per-day reports for the window, or null when no child was selected yet. */
+  /** Per-day reports for the window; null while a child selection is required or for `view: "summary"`. */
   days: MealDayReport[] | null;
+  /** The compact overview of the same window; null while a child selection is required. */
+  summary: MealOverviewSummary | null;
   coverage: {
     requested: { from: string; to: string; maxDays: number };
     daysRequested: number;
@@ -225,8 +286,14 @@ export class MealService {
    * with several eligible children and no reference the tool lists the
    * choices instead of guessing. Every window day is reported exactly once;
    * a day without usable evidence stays `unverified`, never `no_booking`.
+   * The result additionally carries the compact `summary` overview of the
+   * same window; `view: "summary"` returns only that overview.
    */
   async listMealBookings(request: ListMealBookingsRequest): Promise<ListMealBookingsResult> {
+    if (request.view !== undefined && request.view !== null && request.view !== "detail" && request.view !== "summary") {
+      throw new InvalidInputError("view must be \"detail\" or \"summary\".");
+    }
+    const summaryOnly = request.view === "summary";
     const { from, to, fromMs, toMs } = strictWindow(request.from, request.to);
     const windowDates = enumerateDays(fromMs, toMs);
 
@@ -257,6 +324,7 @@ export class MealService {
         from,
         to,
         days: null,
+        summary: null,
         coverage: {
           requested: { from, to, maxDays: MAX_MEAL_WINDOW_DAYS },
           daysRequested: windowDates.length,
@@ -287,21 +355,23 @@ export class MealService {
     // tuple must still be verified before the answer is released.
     await this.#revalidateSelectedChild(accountId, selected.ref);
 
-    const { reports, warnings, daysReported } = this.#reportDays(order.days, windowDates);
+    const { reports, warnings, daysReported, orderableDates } = this.#reportDays(order.days, windowDates);
     const complete = warnings.length === 0;
+    const asOf = new Date(this.#now());
     return {
       child: { label: selected.label, facilityName: selected.facilityName },
       children: choices,
       from,
       to,
-      days: reports,
+      days: summaryOnly ? null : reports,
+      summary: this.#overviewSummary(reports, orderableDates, asOf.toISOString().slice(0, 10)),
       coverage: {
         requested: { from, to, maxDays: MAX_MEAL_WINDOW_DAYS },
         daysRequested: windowDates.length,
         daysReported,
         status: complete ? "complete" : "partial",
       },
-      as_of: new Date(this.#now()).toISOString(),
+      as_of: asOf.toISOString(),
       warnings,
       next_cursor: null,
     };
@@ -676,6 +746,8 @@ export class MealService {
     reports: MealDayReport[];
     warnings: MealWarning[];
     daysReported: number;
+    /** Days with a verified orderable unbooked offer, from the `istBestellbar` flags only. */
+    orderableDates: Set<string>;
   } {
     const rowsByDate = new Map<string, MealDay[]>();
     let undated = 0;
@@ -691,6 +763,7 @@ export class MealService {
 
     const warnings: MealWarning[] = [];
     const reports: MealDayReport[] = [];
+    const orderableDates = new Set<string>();
     let daysReported = 0;
     let missingDays = 0;
     let duplicateDays = 0;
@@ -713,6 +786,7 @@ export class MealService {
       let cancelled = 0;
       let unknown = false;
       let variantCount = 0;
+      let orderableOpen = false;
       for (const row of rows) {
         if (row.mealTypes === null) {
           // An absent offer field is unknown coverage, never proof of no offers.
@@ -748,6 +822,14 @@ export class MealService {
             } else if (variant.bookingState === "unknown") {
               // An absent booking field is not proof of no booking.
               unknown = true;
+            } else if (
+              variant.isOrderable === true ||
+              (variant.isOrderable === null && mealType.isOrderable === true)
+            ) {
+              // Bookability of an unbooked offer comes only from the verified
+              // `istBestellbar` flags: the variant first, the meal type only
+              // while the variant flag is unknown. Nothing else is inferred.
+              orderableOpen = true;
             }
           }
         }
@@ -765,6 +847,7 @@ export class MealService {
       // Visible active bookings survive mixed evidence; the day says so.
       const incomplete = unknown || duplicate;
       if (incomplete) unknownDays += 1;
+      if (orderableOpen) orderableDates.add(date);
       reports.push({ date, status, bookings, incomplete });
     }
 
@@ -797,7 +880,56 @@ export class MealService {
       });
     }
 
-    return { reports, warnings, daysReported };
+    return { reports, warnings, daysReported, orderableDates };
+  }
+
+  /**
+   * The compact overview of one listing window. The five status buckets are a
+   * partition of the window (every day lands in exactly one, so their counts
+   * sum to the requested days); `incomplete` is the cross-cutting subset of
+   * days with unknown or duplicate evidence and may contain booked days. An
+   * unbooked day is only actionable when the verified `istBestellbar` flags
+   * prove an orderable offer; bookability that stays unknown or explicitly
+   * not orderable lands in `openOther`, never in `noOffer` or `booked`.
+   */
+  #overviewSummary(reports: MealDayReport[], orderableDates: Set<string>, today: string): MealOverviewSummary {
+    const booked: MealOverviewBucket = { count: 0, dates: [] };
+    const cancelled: MealOverviewBucket = { count: 0, dates: [] };
+    const openOrderable: MealOverviewBucket = { count: 0, dates: [] };
+    const openOther: MealOverviewBucket = { count: 0, dates: [] };
+    const noOffer: MealOverviewBucket = { count: 0, dates: [] };
+    const unverified: MealOverviewBucket = { count: 0, dates: [] };
+    const incomplete: MealOverviewBucket = { count: 0, dates: [] };
+    const put = (bucket: MealOverviewBucket, date: string): void => {
+      bucket.count += 1;
+      bucket.dates.push(date);
+    };
+    for (const day of reports) {
+      // `reports` follows the sorted window, so every bucket stays sorted.
+      if (day.status === "active") put(booked, day.date);
+      else if (day.status === "cancelled") put(cancelled, day.date);
+      else if (day.status === "no_booking") put(orderableDates.has(day.date) ? openOrderable : openOther, day.date);
+      else if (day.status === "no_offer") put(noOffer, day.date);
+      else put(unverified, day.date);
+      if (day.incomplete) put(incomplete, day.date);
+    }
+    return {
+      today,
+      booked,
+      cancelled,
+      openOrderable,
+      openOther,
+      noOffer,
+      unverified,
+      incomplete,
+      notes: [
+        "Booking and offer facts for exactly one child only: the tool cannot determine whether the child needs care or food on a day.",
+        "openOrderable lists unbooked days whose unbooked offer KitaPlus reports as orderable (istBestellbar); bookability and deadlines can change, so confirm in the KitaPlus app before booking.",
+        "openOther days have a verified offer but unproven bookability (unknown or explicitly not orderable); they are not actionable without checking the KitaPlus app.",
+        "unverified and incomplete days carry missing or duplicate evidence and are never proof that no action is needed.",
+        "Dates before today are past and cannot be acted on; future menus can still change.",
+      ],
+    };
   }
 }
 
