@@ -126,7 +126,10 @@ export type SubmitAbsenceResult =
   | { kind: "submitted"; confirmation: "sent" | "seen"; summary: string }
   /** The fresh recheck before sending proved the effect already exists; nothing was sent. */
   | { kind: "already-reported"; summary: string }
-  /** KitaPlus explicitly rejected the send; nothing is pending. */
+  /**
+   * The send was refused before any POST (KitaPlus rejected it, or a newer
+   * confirmed overlap made the stale proposal unwritable); nothing is pending.
+   */
   | { kind: "rejected"; summary: string }
   /**
    * The facility requires a PIN or a meal-order cancellation. Documented as
@@ -316,29 +319,26 @@ export class AbsenceService {
   /**
    * Sends exactly one prepared, human-approved absence after the ledger's
    * atomic one-shot claim. The same authenticated account as the proposal is
-   * required; a foreign account never learns the proposal status or effect.
-   * After the claim the absence coverage, the meal impact and the child scope
-   * are rechecked, the normalized effect is revalidated, and the client's
-   * one-shot sender proves the account with the same bearer before the single
-   * POST. The outcome is only confirmed by a readback that proves the exact
-   * child, range, reason and a sent/seen state. Timeout, contradictory or
-   * incomplete answers stay uncertain and blocking; no second attempt is ever
-   * made while an uncertain operation could have applied.
+   * required; an unknown, foreign-operation or foreign-account reference all
+   * answer with one identical refusal that reveals neither existence, state
+   * nor operation kind. After the claim a newer confirmed overlapping
+   * operation for the same account and child rejects this stale proposal, the
+   * authoritative child scope, absence coverage and meal impact are read
+   * again, and only then does the client's one-shot sender prove the
+   * authenticated account with the same bearer before the single POST. Every
+   * refusal before the POST is a definite refusal, never an uncertain
+   * outcome. The outcome is only confirmed by a readback that proves the
+   * exact child, range, reason and a sent/seen state. Timeout, contradictory
+   * or incomplete answers stay uncertain and blocking; no second attempt is
+   * ever made while an uncertain operation could have applied.
    */
   async submitAbsence(request: SubmitAbsenceRequest): Promise<SubmitAbsenceResult> {
     if (!Number.isInteger(request.accountId) || request.accountId <= 0) {
       throw new AbsenceServiceError("malformed", "accountId must be a positive integer.");
     }
-    const proposal = this.#ledger.get(request.actionRef);
-    if (!proposal) {
-      throw this.#blocked("Zu dieser Auftragsreferenz ist kein Freigabeauftrag gespeichert.");
-    }
-    if (proposal.operation !== OPERATION) {
-      throw this.#blocked("Der Freigabeauftrag ist kein Abwesenheitsauftrag.");
-    }
 
     // The authenticated account and the claimed account must be the same one;
-    // the check happens before any status or effect of the proposal is used.
+    // this gate runs before anything about the proposal is used or disclosed.
     const account = await this.#client.getAccountId();
     if (account.id !== request.accountId) {
       throw new AbsenceServiceError(
@@ -346,9 +346,15 @@ export class AbsenceService {
         "The authenticated account does not match the submitting account; nothing was sent.",
       );
     }
-    if (proposal.accountId !== String(request.accountId)) {
-      // Mirrors the ledger: a foreign account is told nothing about the row.
-      throw this.#blocked("Der Freigabeauftrag gehört zu einem anderen Konto.");
+
+    // One identical refusal for an unknown reference, a reference of another
+    // operation and a reference of another account: the answer never separates
+    // existence, state or operation kind of a row.
+    const proposal = this.#ledger.get(request.actionRef);
+    if (!proposal || proposal.operation !== OPERATION || proposal.accountId !== String(request.accountId)) {
+      throw this.#blocked(
+        "Zu dieser Auftragsreferenz ist kein freigegebener Abwesenheitsauftrag dieses Kontos gespeichert.",
+      );
     }
 
     // Fresh recheck of absence coverage, meal impact and child scope after the
@@ -429,26 +435,133 @@ export class AbsenceService {
       };
     }
 
-    return this.#dispatchOnce(claimed.proposal, effect, selected);
+    // A newer confirmed overlapping operation for the same account and child
+    // makes this stale proposal definitely unwritable even while a stale read
+    // still hides the confirmed report; older confirmed rows never block.
+    if (this.#ledger.hasNewerConfirmedOverlap(claimed.proposal)) {
+      this.#ledger.finalize(claimed.proposal.ref, "rejected");
+      return {
+        kind: "rejected",
+        summary:
+          "A newer overlapping report for this child is already confirmed; this proposal is stale and nothing was sent.",
+      };
+    }
+
+    // The claim is held and the single POST has not begun. The authoritative
+    // child scope, absence coverage and meal impact are read again: a conflict
+    // found here is definitely unwritten, so the proposal is finalized as
+    // rejected and the call ends with a definite refusal. `uncertain` stays
+    // reserved for outcomes that cannot safely be known after the POST began.
+    let rechecked;
+    try {
+      rechecked = await this.#recheckAfterClaim(account.id, claimed.proposal);
+    } catch (error) {
+      this.#ledger.finalize(claimed.proposal.ref, "rejected");
+      throw error;
+    }
+    if (rechecked.kind === "covered") {
+      this.#ledger.finalize(claimed.proposal.ref, "rejected");
+      return {
+        kind: "already-reported",
+        summary:
+          summaryText(
+            rechecked.selected,
+            claimed.proposal.fromDay,
+            claimed.proposal.toDay,
+            proposalEffect(claimed.proposal).reason,
+          ) + " is already reported; nothing was sent.",
+      };
+    }
+
+    return this.#dispatchOnce(claimed.proposal, effect, selected, account.id);
   }
 
   /**
-   * The single dispatch and its confirmation. Every failure after the POST has
-   * begun stays uncertain and blocking, because a second attempt could
-   * duplicate the write; only a readback that proves the exact effect
-   * confirms it.
+   * The authoritative recheck after the claim and before the single POST. It
+   * re-runs the child scope, the absence coverage and the meal impact and
+   * revalidates the stored effect against the freshly verified child. Every
+   * refusal here happens before any write and is a definite refusal, never an
+   * uncertain outcome.
+   */
+  async #recheckAfterClaim(
+    accountId: number,
+    proposal: ApprovalProposal,
+  ): Promise<{ kind: "clear" } | { kind: "covered"; selected: VerifiedChild }> {
+    const children = this.#verifiedChildren(accountId, await this.#client.getFacilitiesAndChildren());
+    const selected = children.find((entry) => entry.ref === proposal.childRef);
+    if (!selected) {
+      throw new AbsenceServiceError(
+        "profile-changed",
+        "The selected child is no longer visible or reportable in this parent profile.",
+      );
+    }
+    const coverage = this.#coverage(
+      await this.#client.listAbsenceReports(),
+      selected,
+      proposal.fromDay,
+      proposal.toDay,
+    );
+    if (coverage.kind === "partial") {
+      throw new AbsenceServiceError(
+        "overlap-parent-app",
+        "The window now overlaps an existing absence report; manage the days in the parent app.",
+      );
+    }
+    if (coverage.kind === "unclear") {
+      throw new AbsenceServiceError(
+        "coverage-unclear",
+        "The absence situation changed since the claim; prepare the report again.",
+      );
+    }
+    if (coverage.kind === "covered") {
+      return { kind: "covered", selected };
+    }
+    const meal = await this.#mealImpact(accountId, selected, proposal.fromDay, proposal.toDay);
+    if (meal.state === "active") {
+      throw new AbsenceServiceError(
+        "meal-cancellation-needed",
+        "An active meal booking appeared in the window; manage the cancellation in the parent app.",
+      );
+    }
+    if (meal.state === "unknown") {
+      throw new AbsenceServiceError(
+        "meal-impact-unclear",
+        "The meal impact is no longer provable; prepare the report again.",
+      );
+    }
+    const effect = proposalEffect(proposal);
+    if (
+      effect.childId !== selected.child.id ||
+      effect.parentAccountId !== selected.parentAccountId
+    ) {
+      throw new AbsenceServiceError(
+        "effect-changed",
+        "The stored effect no longer matches the current situation; prepare the report again.",
+      );
+    }
+    return { kind: "clear" };
+  }
+
+  /**
+   * The single dispatch and its confirmation. The identity proof carries the
+   * authenticated user account id from the `get_own` namespace — never the
+   * child's linked `elternkonto` id, which only associates the child and
+   * orders. Every failure after the POST has begun stays uncertain and
+   * blocking, because a second attempt could duplicate the write; only a
+   * readback that proves the exact effect confirms it.
    */
   async #dispatchOnce(
     proposal: ApprovalProposal,
     effect: AbsenceEffect,
     selected: VerifiedChild,
+    authenticatedAccountId: number,
   ): Promise<SubmitAbsenceResult> {
     const summary = summaryText(selected, effect.startDate, effect.endDate, effect.reason);
     let outcome;
     try {
       outcome = (await this.#client.sendAbsenceReport({
         childId: effect.childId,
-        parentAccountId: effect.parentAccountId,
+        expectedAccountId: authenticatedAccountId,
         reason: effect.reason,
         startDate: effect.startDate,
         endDate: effect.endDate,

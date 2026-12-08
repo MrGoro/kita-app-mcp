@@ -65,6 +65,7 @@ export const PRODUCTION_TOOL_ERROR_CODES = [
   "upstream_unavailable",
   "rate_limited",
   "module_unavailable",
+  "business_conflict",
   "upstream_schema_changed",
   "attachment_unavailable",
   "attachment_limit_exceeded",
@@ -705,9 +706,10 @@ export function mapToolError(error: unknown): ToolFailure {
     // Absence failures are public-safe by construction: the service messages
     // never name raw ids, payloads or the free reason texts. Unclear upstream
     // evidence (coverage-unclear, meal-impact-unclear, effect-changed) never
-    // reads as a cleared window; only a proven missing provider module
-    // (meal-cancellation-needed as a capability gap) maps to
-    // module_unavailable, and unclear evidence stays an availability signal.
+    // reads as a cleared window and stays an availability signal. A proven
+    // active meal booking is a business conflict with a documented parent-app
+    // step, not a missing module; only a proven missing provider module stays
+    // module_unavailable (the meal service's capability finding).
     switch (error.reason) {
       case "malformed":
       case "invalid-window":
@@ -738,8 +740,10 @@ export function mapToolError(error: unknown): ToolFailure {
           "Retry the call later; unclear upstream evidence is never treated as a cleared window.",
         );
       case "meal-cancellation-needed":
+        // Proven business conflict: the booking exists and only the parent
+        // app can cancel it. This is never a missing module.
         return toolFailure(
-          "module_unavailable",
+          "business_conflict",
           error.message,
           "Manage the meal-order cancellation in the KitaPlus parent app; this service never cancels meals.",
         );

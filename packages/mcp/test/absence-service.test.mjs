@@ -110,7 +110,7 @@ function freeDays(from, to) {
 
 async function harness(t, spec = {}) {
   const dir = await mkdtemp(join(tmpdir(), "kitaplus-absence-"));
-  const ledger = await openApprovalLedger(dir);
+  const ledger = await openApprovalLedger(dir, spec.clock ? { now: spec.clock } : {});
   t.after(async () => {
     ledger.close();
     await rm(dir, { recursive: true, force: true });
@@ -129,7 +129,10 @@ async function harness(t, spec = {}) {
     },
     async listAbsenceReports() {
       calls.reports += 1;
-      return { reports: state.reports, source: SRC };
+      // A deterministic read hook lets a test flip the upstream picture at an
+      // exact read number (for example a stale GET window).
+      const reports = typeof spec.reportsAt === "function" ? spec.reportsAt(calls.reports) : state.reports;
+      return { reports, source: SRC };
     },
     async getMealOrderData(request) {
       calls.meals += 1;
@@ -363,9 +366,11 @@ test("submits exactly once and confirms sent from a proving readback", async (t)
   assert.equal(result.kind, "submitted");
   assert.equal(result.confirmation, "sent");
   assert.equal(h.calls.send, 1);
+  // The send proves the authenticated get_own account, never the child's
+  // linked elternkonto id (PARENT_ID).
   assert.deepEqual(h.calls.sends[0], {
     childId: CHILD_ID,
-    parentAccountId: PARENT_ID,
+    expectedAccountId: ACCOUNT,
     reason: "illness",
     startDate: FROM,
     endDate: TO,
@@ -481,6 +486,147 @@ test("requires the same authenticated account and discloses nothing for a foreig
       return true;
     },
   );
+});
+
+// ---------------------------------------------------------------------------
+// Ownership privacy, the post-claim race and stale overlapping proposals
+// ---------------------------------------------------------------------------
+
+async function refusalMessage(run) {
+  try {
+    await run();
+  } catch (error) {
+    assert.equal(reasonOf(error), "blocked");
+    return error.message;
+  }
+  assert.fail("expected a blocked refusal");
+}
+
+test("unknown, foreign-operation and foreign-account refs share one refusal", async (t) => {
+  const h = await harness(t);
+  const prepared = await prepareAndApprove(h);
+
+  // A row of another operation kind in the same ledger, same account.
+  const mealRow = h.ledger.prepare({
+    accountId: ACCOUNT,
+    childRef: "a".repeat(64),
+    childName: "Mila",
+    operation: "meal-booking",
+    fromDay: FROM,
+    toDay: TO,
+    effect: { kind: "meal-booking" },
+    effectBasisHash: "b".repeat(64),
+  });
+
+  const unknownMessage = await refusalMessage(() =>
+    h.service.submitAbsence({ actionRef: "f".repeat(64), accountId: ACCOUNT }),
+  );
+  const foreignOperationMessage = await refusalMessage(() =>
+    h.service.submitAbsence({ actionRef: mealRow.ref, accountId: ACCOUNT }),
+  );
+  // A foreign authenticated account submits the owner's prepared row.
+  const foreignService = new AbsenceService(
+    {
+      async getAccountId() {
+        return { id: ACCOUNT + 1, raw: {}, source: SRC };
+      },
+    },
+    h.ledger,
+    { installationKey: KEY, now: () => NOW_MS },
+  );
+  const foreignAccountMessage = await refusalMessage(() =>
+    foreignService.submitAbsence({ actionRef: prepared.actionRef, accountId: ACCOUNT + 1 }),
+  );
+
+  // One identical answer: no existence, state or operation distinction.
+  assert.equal(foreignOperationMessage, unknownMessage);
+  assert.equal(foreignAccountMessage, unknownMessage);
+  assert.ok(!unknownMessage.includes(mealRow.ref));
+  assert.ok(!unknownMessage.includes("meal"));
+  // The readback confirms exactly the one stored row per ref, untouched.
+  assert.equal(h.ledger.get(prepared.actionRef)?.status, "approved");
+  assert.equal(h.ledger.get(mealRow.ref)?.status, "proposed");
+  assert.equal(h.calls.send, 0);
+});
+
+test("a conflict that appears after the claim is a definite refusal with zero writes", async (t) => {
+  // Reads: 1 prepare, 2 pre-claim recheck, 3 post-claim recheck. A partial
+  // overlap appears exactly at the post-claim read: nothing may be written and
+  // the refusal is definite, never uncertain.
+  const partial = await harness(t, {
+    reportsAt: (n) => (n <= 2 ? [] : [absenceReport({ startDate: "2026-12-01", endDate: FROM })]),
+  });
+  const prepared = await prepareAndApprove(partial);
+  await assert.rejects(
+    () => partial.service.submitAbsence({ actionRef: prepared.actionRef, accountId: ACCOUNT }),
+    (error) => reasonOf(error) === "overlap-parent-app",
+  );
+  assert.equal(partial.calls.send, 0);
+  assert.equal(partial.ledger.get(prepared.actionRef)?.status, "rejected");
+  // The exact repeat stays stable: the persistent overlap still refuses at
+  // the pre-claim recheck and nothing is ever sent.
+  await assert.rejects(
+    () => partial.service.submitAbsence({ actionRef: prepared.actionRef, accountId: ACCOUNT }),
+    (error) => reasonOf(error) === "coverage-unclear",
+  );
+  assert.equal(partial.calls.send, 0);
+  assert.equal(partial.ledger.get(prepared.actionRef)?.status, "rejected");
+
+  // The same race with a full coverage: a definite already-reported answer.
+  const covered = await harness(t, { reportsAt: (n) => (n <= 2 ? [] : [absenceReport()]) });
+  const prepared2 = await prepareAndApprove(covered);
+  const result = await covered.service.submitAbsence({ actionRef: prepared2.actionRef, accountId: ACCOUNT });
+  assert.equal(result.kind, "already-reported");
+  assert.equal(covered.calls.send, 0);
+  assert.equal(covered.ledger.get(prepared2.actionRef)?.status, "rejected");
+});
+
+test("a stale overlapping proposal is refused once a newer overlap confirmed", async (t) => {
+  // B is prepared while overlapping A, then A confirms; B claims afterwards
+  // while a stale GET still hides the confirmed report. The ledger knows: the
+  // newer confirmed overlap refuses B definitely, without a second POST.
+  let clock = 1_000;
+  const h = await harness(t, {
+    clock: () => clock,
+    // Read 5 is the readback that proves A; every other read stays stale empty.
+    reportsAt: (n) => (n === 5 ? [absenceReport()] : []),
+  });
+  const a = await prepareAndApprove(h); // read 1
+  const b = await prepareAndApprove(h); // read 2, overlapping, prepared before A confirms
+  clock = 2_000;
+  const submitted = await h.service.submitAbsence({ actionRef: a.actionRef, accountId: ACCOUNT });
+  assert.equal(submitted.kind, "submitted"); // reads 3 (pre), 4 (post), 5 (readback)
+  assert.equal(h.calls.send, 1);
+
+  const stale = await h.service.submitAbsence({ actionRef: b.actionRef, accountId: ACCOUNT });
+  assert.equal(stale.kind, "rejected");
+  assert.equal(h.calls.send, 1); // no second POST for the stale proposal
+  assert.equal(h.ledger.get(b.actionRef)?.status, "rejected");
+  // The exact repeat stays stable: the resolved row refuses again, unchanged.
+  await assert.rejects(
+    () => h.service.submitAbsence({ actionRef: b.actionRef, accountId: ACCOUNT }),
+    (error) => reasonOf(error) === "blocked",
+  );
+  assert.equal(h.calls.send, 1);
+
+  // Older confirmed rows never block permanently: an earlier confirmation
+  // lets a later proposal still send exactly once.
+  let olderClock = 1_000;
+  const older = await harness(t, {
+    clock: () => olderClock,
+    // Reads 4 and 8 are the two proving readbacks; all others stay empty.
+    reportsAt: (n) => (n === 4 || n === 8 ? [absenceReport()] : []),
+  });
+  const first = await prepareAndApprove(older); // read 1
+  olderClock = 2_000;
+  const firstResult = await older.service.submitAbsence({ actionRef: first.actionRef, accountId: ACCOUNT });
+  assert.equal(firstResult.kind, "submitted"); // reads 2, 3, 4
+  olderClock = 3_000;
+  const second = await prepareAndApprove(older); // read 5
+  const secondResult = await older.service.submitAbsence({ actionRef: second.actionRef, accountId: ACCOUNT });
+  assert.equal(secondResult.kind, "submitted"); // reads 6, 7, 8
+  assert.equal(older.calls.send, 2);
+  assert.equal(older.ledger.get(second.actionRef)?.status, "confirmed");
 });
 
 test("blocks unapproved, denied and already-claimed proposals without sending", async (t) => {

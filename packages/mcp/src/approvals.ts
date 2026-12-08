@@ -406,6 +406,33 @@ export class ApprovalLedger {
     return this.#requireProposal(ref);
   }
 
+  /**
+   * Answers whether another proposal for the same account and child overlaps
+   * this proposal's window and was confirmed after this proposal was
+   * prepared. A newer confirmed overlap makes a stale overlapping proposal
+   * definitely unwritable even while a stale read still hides the confirmed
+   * report; confirmed rows older than the proposal never block it.
+   */
+  hasNewerConfirmedOverlap(proposal: ApprovalProposal): boolean {
+    const row = this.#db
+      .prepare(
+        `SELECT 1 FROM approval_proposals
+          WHERE ref <> ? AND account_id = ? AND child_ref = ?
+            AND status = 'confirmed' AND finalized_at IS NOT NULL AND finalized_at > ?
+            AND from_day <= ? AND to_day >= ?
+          LIMIT 1`,
+      )
+      .get(
+        proposal.ref,
+        proposal.accountId,
+        proposal.childRef,
+        proposal.createdAt,
+        proposal.toDay,
+        proposal.fromDay,
+      );
+    return row !== undefined;
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;

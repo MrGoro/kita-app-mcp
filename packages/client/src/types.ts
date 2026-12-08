@@ -378,10 +378,11 @@ export interface AbsenceReportRequest {
   /** Exactly one child; the positive KitaPlus child id sent as `kindId`. */
   childId: number;
   /**
-   * The expected parent account id. It is verified through `/benutzer/get_own` with the same
-   * bearer before anything is sent, so a session for another account cannot submit.
+   * The expected authenticated user account id: the `data.id` namespace of `/benutzer/get_own`,
+   * never a child's linked `elternkonto` id. It is verified through `/benutzer/get_own` with the
+   * same bearer before anything is sent, so a session for another account cannot submit.
    */
-  parentAccountId: number;
+  expectedAccountId: number;
   reason: AbsenceReason;
   /** Start day as `YYYY-MM-DD`; sent as `DD.MM.YYYY`. */
   startDate: string;

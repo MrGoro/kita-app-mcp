@@ -433,7 +433,8 @@ export class KitaPlusClient {
    * requirement comes back as a distinct handoff outcome, never as an automatic retry.
    *
    * The form is dispatched exactly once through the private one-shot sender, which proves the
-   * session belongs to `parentAccountId` with the same bearer first. After sending began the
+   * session belongs to `expectedAccountId` (the `/benutzer/get_own` `data.id` namespace) with the
+   * same bearer first. After sending began the
    * request is never refreshed, retried or replayed; an unknown outcome raises an error and the
    * caller must re-check with `listAbsenceReports` instead of resending.
    */
@@ -441,8 +442,8 @@ export class KitaPlusClient {
     if (!Number.isInteger(request.childId) || request.childId <= 0) {
       throw new KitaPlusConfigError("childId must be a positive integer.");
     }
-    if (!Number.isInteger(request.parentAccountId) || request.parentAccountId <= 0) {
-      throw new KitaPlusConfigError("parentAccountId must be a positive integer.");
+    if (!Number.isInteger(request.expectedAccountId) || request.expectedAccountId <= 0) {
+      throw new KitaPlusConfigError("expectedAccountId must be a positive integer.");
     }
     if (request.reason !== "illness" && request.reason !== "vacation" && request.reason !== "other") {
       throw new KitaPlusConfigError("reason must be 'illness', 'vacation' or 'other'.");
@@ -472,7 +473,7 @@ export class KitaPlusClient {
     form.set("bestellungen", "");
 
     const path = "/abwesenheitsmeldung/saveAbwesenheit";
-    const response = await this.#sendOneShotForm(path, form, request.parentAccountId);
+    const response = await this.#sendOneShotForm(path, form, request.expectedAccountId);
     const outcome = this.#classifyOneShotFormResponse(path, response);
     return { outcome, source: { endpoint: path, method: "POST", query: {} } };
   }
@@ -641,18 +642,18 @@ export class KitaPlusClient {
   /**
    * Private one-shot mutation sender, kept for the later meal booking client as well. It gets a
    * fresh access token (refreshing first when the margin requires it), proves through
-   * `/benutzer/get_own` with that same bearer that the session belongs to the expected account,
-   * then transmits the form exactly once with that exact token. `#authorizedJson` must never be
+   * `/benutzer/get_own` with that same bearer that the session belongs to the expected
+   * authenticated user account id, then transmits the form exactly once with that exact token. `#authorizedJson` must never be
    * used for sending: once the form dispatch began, no refresh, retry or replay is allowed,
    * because a second attempt could duplicate the write.
    */
   async #sendOneShotForm(
     path: string,
     form: URLSearchParams,
-    expectedParentAccountId: number,
+    expectedAccountId: number,
   ): Promise<HttpResponse> {
     const token = await this.#acquireAccessToken();
-    await this.#proveAccountIdentity(token, expectedParentAccountId);
+    await this.#proveAccountIdentity(token, expectedAccountId);
 
     let response: HttpResponse;
     try {
@@ -679,7 +680,7 @@ export class KitaPlusClient {
    * request without retries and fails closed before anything is transmitted; a mismatching
    * account means no write happened at all.
    */
-  async #proveAccountIdentity(token: string, expectedParentAccountId: number): Promise<void> {
+  async #proveAccountIdentity(token: string, expectedAccountId: number): Promise<void> {
     const path = "/benutzer/get_own";
     let response: HttpResponse;
     try {
@@ -721,9 +722,9 @@ export class KitaPlusClient {
       throw new UpstreamRejectedError(path, response.status);
     }
     const account = parseAccount(body, { endpoint: path, status: response.status });
-    if (account.id !== expectedParentAccountId) {
+    if (account.id !== expectedAccountId) {
       throw new InvalidInputError(
-        "The KitaPlus session belongs to a different parent account than parentAccountId. Nothing was sent.",
+        "The KitaPlus session belongs to a different account than expectedAccountId. Nothing was sent.",
       );
     }
   }

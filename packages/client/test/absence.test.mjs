@@ -72,7 +72,7 @@ function saveRoutes(extra = {}) {
   });
 }
 
-const VALID = { childId: 9072, parentAccountId: 7, reason: "illness", startDate: "2026-02-01", endDate: "2026-02-03" };
+const VALID = { childId: 9072, expectedAccountId: 7, reason: "illness", startDate: "2026-02-01", endDate: "2026-02-03" };
 
 // ---------------------------------------------------------------------------
 // Read path
@@ -231,7 +231,7 @@ test("input validation rejects bad requests before any network call", async () =
   const bad = [
     { ...VALID, childId: 0 },
     { ...VALID, childId: 1.5 },
-    { ...VALID, parentAccountId: -1 },
+    { ...VALID, expectedAccountId: -1 },
     { ...VALID, reason: "holiday" },
     { ...VALID, startDate: "2026-02-30" },
     { ...VALID, endDate: "2026-2-3" },

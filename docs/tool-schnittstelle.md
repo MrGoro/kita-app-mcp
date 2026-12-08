@@ -48,6 +48,7 @@ Der Kalenderdienst (`CalendarService` in `packages/mcp`) trifft bis zur Prüfung
 | `reauth_required` | Elternkonto braucht eine neue lokale Anmeldung. Der Fehler enthält weder Passwort noch KitaPlus-Token. |
 | `upstream_unavailable` / `rate_limited` | Wartung, Verbindungsfehler oder zu viele Abrufe. Ggf. mit Wartehinweis. |
 | `module_unavailable` | Die Datenquelle ist nach einem belegten Befund für dieses Profil nicht verfügbar. |
+| `business_conflict` | Ein belegter Sachverhalt blockiert den gewünschten Schritt (zum Beispiel eine aktive Essensbestellung, die eine Stornierung verlangt). Der nächste Schritt liegt in der KitaPlus-Eltern-App; der Dienst storniert nie selbst. |
 | `upstream_schema_changed` | Die Quelle liefert ein unerwartetes Format. Vorhandene Ergebnisse anderer Quellen können als Teilantwort erhalten bleiben. |
 | `attachment_unavailable` / `attachment_limit_exceeded` | Datei fehlt, ist beschädigt oder überschreitet die dokumentierte Grenze für die Übergabe. Die Referenz zur Mitteilung bleibt erhalten. |
 

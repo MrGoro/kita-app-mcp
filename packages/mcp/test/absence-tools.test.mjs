@@ -24,8 +24,14 @@ import { FakeTransport, makeSession, jsonResponse, NOW } from "../../client/test
 
 const KEY = "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 const ACCOUNT = 73_451;
+// The child's linked elternkonto id, deliberately different from the
+// authenticated get_own account id.
+const PARENT_LINK = 300;
 const FROM = "2027-01-20";
 const TO = "2027-01-21";
+// A distinct, non-overlapping later window for the second proposal in the
+// identity-namespace regression.
+const TO2 = "2027-01-23";
 const DEFAULT_TOOLS = [
   "kita_find_messages",
   "kita_get_attachment",
@@ -36,8 +42,10 @@ const DEFAULT_TOOLS = [
 ];
 const SAVE_PATH = "/abwesenheitsmeldung/saveAbwesenheit";
 
-// The sending client proves the parent account of the effect against the
-// authenticated bearer, so the fixture parent account is the session account.
+// The child's linked parent account (`elternkonto.id`) lives in a different
+// identity namespace than the authenticated session account (the `/benutzer/
+// get_own` `data.id`): the one-shot send proves the session account, while the
+// linked id only associates the child, the facility and the order reads.
 function child(id, vorname, idExtern, extra = {}) {
   return {
     id,
@@ -46,7 +54,7 @@ function child(id, vorname, idExtern, extra = {}) {
     istVppAktiv: true,
     einrichtungId: 10,
     elternkonto: {
-      id: ACCOUNT,
+      id: PARENT_LINK,
       einrichtung: { id: 10, currentStammdaten: { name: "Kita Nord" } },
     },
     ...extra,
@@ -82,7 +90,9 @@ function mealRows(kinder, mode) {
 
 function windowDays() {
   const days = [];
-  for (let ms = Date.parse(`${FROM}T00:00:00Z`); ms <= Date.parse(`${TO}T00:00:00Z`); ms += 86_400_000) {
+  // The base window plus the later window of the identity-namespace
+  // regression: every synthetic day is shaped by the meal mode.
+  for (let ms = Date.parse(`${FROM}T00:00:00Z`); ms <= Date.parse(`${TO2}T00:00:00Z`); ms += 86_400_000) {
     days.push(new Date(ms).toISOString().slice(0, 10));
   }
   return days;
@@ -164,7 +174,7 @@ async function harness(t, spec = {}) {
       authenticatedAccountId: async () => (await client.getAccountId()).id,
     },
   };
-  return { dir, state, transport, services };
+  return { dir, state, transport, services, ledger };
 }
 
 async function connectedClient(t, services) {
@@ -365,6 +375,62 @@ test("prepare previews the proven effect and only the operator-approved proposal
   assert.equal(state.saves.length, 1);
 });
 
+test("the send proves the authenticated session account while the child link stays separate", async (t) => {
+  // The fixture child carries a linked elternkonto id (PARENT_LINK) that is
+  // deliberately different from the authenticated get_own account (ACCOUNT):
+  // one correct send must prove the session account and never the link id,
+  // and a different authenticated bearer must never reach a POST.
+  const { state, transport, services, ledger } = await harness(t);
+  const client = await connectedClient(t, services);
+
+  const prepared = await client.callTool({
+    name: "kita_prepare_absence",
+    arguments: { from: FROM, to: TO, reason: "illness" },
+  });
+  assert.equal(prepared.structuredContent.status, "prepared");
+  ledger.decide(prepared.structuredContent.actionRef, "approve");
+
+  const submitted = await client.callTool({
+    name: "kita_submit_absence",
+    arguments: { action_ref: prepared.structuredContent.actionRef },
+  });
+  assert.equal(submitted.structuredContent.status, "submitted");
+  assert.equal(state.saves.length, 1);
+
+  // The one-shot sender proved the authenticated session account with the
+  // same bearer immediately before the single POST; the saved form still
+  // carries exactly the one child.
+  const paths = transport.requests.map((request) => new URL(request.url).pathname);
+  const saveIndex = paths.indexOf(SAVE_PATH);
+  assert.ok(saveIndex > 0);
+  assert.equal(paths[saveIndex - 1], "/benutzer/get_own");
+  const saved = new URLSearchParams(state.saves[0]);
+  assert.deepEqual(JSON.parse(saved.get("kindId")), [5001]);
+  assert.equal(saved.has("elternkonto"), false);
+
+  // A different authenticated bearer submits the owner's next proposal in a
+  // distinct, non-overlapping window: the identical blocked refusal answers
+  // and this bearer sends nothing at all.
+  const foreign = absenceHarness({ accountId: ACCOUNT + 1 });
+  const foreignService = new AbsenceService(foreign.client, ledger, {
+    installationKey: KEY,
+    now: () => NOW,
+  });
+  const ownerNext = await services.absence.service.prepareAbsence({
+    from: "2027-01-22",
+    to: "2027-01-23",
+    reason: "vacation",
+  });
+  assert.equal(ownerNext.kind, "prepared");
+  ledger.decide(ownerNext.actionRef, "approve");
+  await assert.rejects(
+    () => foreignService.submitAbsence({ actionRef: ownerNext.actionRef, accountId: ACCOUNT + 1 }),
+    (error) => error.name === "AbsenceServiceError" && error.reason === "blocked",
+  );
+  assert.equal(foreign.state.saves.length, 0);
+  assert.equal(state.saves.length, 1);
+});
+
 test("an exactly covered window is reported as existing without a proposal", async (t) => {
   const { services, state } = await harness(t, {
     reports: [
@@ -420,7 +486,8 @@ test("a proven missing meal module prepares while unclear or active evidence ref
   assert.equal(unclearFailure.code, "upstream_unavailable");
   assert.match(unclearFailure.message, /meal/i);
 
-  // An active booking needs a cancellation this service never performs.
+  // An active booking is a proven business conflict the parent app must
+  // resolve, never a missing module: it gets the business-conflict code.
   const booked = await harness(t, { mealMode: "booked" });
   const bookedClient = await connectedClient(t, booked.services);
   const bookedFailure = assertFailure(
@@ -429,7 +496,7 @@ test("a proven missing meal module prepares while unclear or active evidence ref
       arguments: { from: FROM, to: TO, reason: "illness" },
     }),
   );
-  assert.equal(bookedFailure.code, "module_unavailable");
+  assert.equal(bookedFailure.code, "business_conflict");
   assert.match(bookedFailure.action, /parent app/);
 });
 
