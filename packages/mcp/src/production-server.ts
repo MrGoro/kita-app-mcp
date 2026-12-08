@@ -33,6 +33,8 @@ import {
   MessageSnapshotChangedError,
   MessageTokenError,
 } from "./message-tokens.js";
+import { AbsenceServiceError, MAX_COMMENT_CHARS, MAX_REASON_TEXT_CHARS } from "./absence-service.js";
+import type { AbsenceService, PrepareAbsenceResult, SubmitAbsenceResult } from "./absence-service.js";
 import type { CalendarService, ListCalendarEventsResult } from "./calendar-service.js";
 import { MealServiceError } from "./meal-service.js";
 import type { GetMealBalanceResult, ListMealBookingsResult, MealService } from "./meal-service.js";
@@ -77,6 +79,19 @@ export interface ToolFailure {
   action: string | null;
 }
 
+/**
+ * The opt-in absence tool pair. The isolated `AbsenceService` stays the single
+ * source of business logic; the adapter only maps its interface onto tools and
+ * supplies the authenticated parent account id of the submitting path, which
+ * the service re-proves before the one and only send.
+ */
+export interface AbsenceToolServices {
+  /** The isolated absence workflow bound to the F2 approval ledger. */
+  service: AbsenceService;
+  /** The authenticated parent account id of the current session. */
+  authenticatedAccountId(): Promise<number>;
+}
+
 export interface ProductionServerServices {
   /** Calendar read operation behind `kita_list_events`. */
   calendar: CalendarService;
@@ -84,6 +99,12 @@ export interface ProductionServerServices {
   messages: MessageService;
   /** Meal booking and balance reads behind the two meal tools. */
   meals: MealService;
+  /**
+   * The two absence tools are registered only when this is provided, which
+   * happens only for an explicitly enabled installation (`KITAPLUS_ABSENCE_TOOLS`).
+   * The default catalog stays the six read tools.
+   */
+  absence?: AbsenceToolServices;
 }
 
 const dateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Expected YYYY-MM-DD.");
@@ -135,6 +156,25 @@ const listMealBookingsInput = z
 const getMealBalanceInput = z
   .object({
     meal_account_ref: z.string().min(1).nullish(),
+  })
+  .strict();
+
+const prepareAbsenceInput = z
+  .object({
+    from: dateString,
+    to: dateString,
+    reason: z.enum(["illness", "vacation", "other"]),
+    // Required by the service for `other`; explicit free texts only.
+    reason_text: z.string().min(1).max(MAX_REASON_TEXT_CHARS).nullish(),
+    comment: z.string().min(1).max(MAX_COMMENT_CHARS).nullish(),
+    child_ref: z.string().min(1).nullish(),
+  })
+  .strict();
+
+const submitAbsenceInput = z
+  .object({
+    // The action_ref of a previously prepared, locally approved proposal.
+    action_ref: z.string().min(1),
   })
   .strict();
 
@@ -374,6 +414,44 @@ const getMealBalanceOutput = z.object({
   next_cursor: z.null(),
 });
 
+const prepareAbsenceOutput = z.object({
+  status: z.enum(["child-choice-required", "already-reported", "prepared"]),
+  // Only with `child-choice-required`; the child choices reuse the shared
+  // opaque child reference shape of the meal tools.
+  children: z.array(mealChildChoiceSchema),
+  // Only with `already-reported`: the exact existing coverage, nothing else.
+  existing: z
+    .object({ status: z.enum(["sent", "seen"]), fromDay: dateString, toDay: dateString })
+    .nullable(),
+  // Only with `prepared`: the ledger reference of the one approvable send.
+  actionRef: z.string().nullable(),
+  // Expiry of the proposal in epoch milliseconds; only with `prepared`.
+  expiresAt: z.number().int().nullable(),
+  // Only with `prepared`: the exact immutable effect awaiting human approval.
+  preview: z
+    .object({
+      childLabel: z.string().nullable(),
+      facilityName: z.string().nullable(),
+      fromDay: dateString,
+      toDay: dateString,
+      reason: z.enum(["illness", "vacation", "other"]),
+      // Proven only: the child has no meal module, or every window day is
+      // proven free of active bookings. Unclear evidence refuses preparation.
+      mealImpact: z.enum(["no_meal_module", "no_active_bookings"]),
+    })
+    .nullable(),
+});
+
+const submitAbsenceOutput = z.object({
+  status: z.enum(["submitted", "already-reported", "rejected", "parent-app-required", "uncertain", "blocked"]),
+  // Only with `submitted`, proven by an exact readback.
+  confirmation: z.enum(["sent", "seen"]).nullable(),
+  // Only with `parent-app-required`: the documented handoff, definitely unwritten.
+  requirement: z.enum(["pin", "meal-cancellation"]).nullable(),
+  // Human-readable, free of raw ids, payloads and the free reason texts.
+  summary: z.string().nullable(),
+});
+
 // ---------------------------------------------------------------------------
 // Projections: drop raw DTO fields and record ids, keep source, time,
 // coverage, cursor and warnings.
@@ -532,6 +610,53 @@ export function projectMealBalance(result: GetMealBalanceResult) {
   };
 }
 
+/**
+ * The absence results are projected one-to-one; the service results and
+ * errors never carry raw ids, payloads, tokens or the free reason texts, so
+ * the projections only flatten the discriminated kinds onto the published
+ * shape.
+ */
+export function projectPrepareAbsence(result: PrepareAbsenceResult) {
+  switch (result.kind) {
+    case "child-choice-required":
+      return {
+        status: result.kind,
+        children: result.children,
+        existing: null,
+        actionRef: null,
+        expiresAt: null,
+        preview: null,
+      };
+    case "already-reported":
+      return {
+        status: result.kind,
+        children: [],
+        existing: result.existing,
+        actionRef: null,
+        expiresAt: null,
+        preview: null,
+      };
+    case "prepared":
+      return {
+        status: result.kind,
+        children: [],
+        existing: null,
+        actionRef: result.actionRef,
+        expiresAt: result.expiresAt,
+        preview: result.preview,
+      };
+  }
+}
+
+export function projectSubmitAbsence(result: SubmitAbsenceResult) {
+  return {
+    status: result.kind,
+    confirmation: result.kind === "submitted" ? result.confirmation : null,
+    requirement: result.kind === "parent-app-required" ? result.requirement : null,
+    summary: "summary" in result ? result.summary : null,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Error mapping: stable codes, safe messages, actionable next steps
 // ---------------------------------------------------------------------------
@@ -574,6 +699,62 @@ export function mapToolError(error: unknown): ToolFailure {
         return toolFailure("upstream_schema_changed", error.message, error.nextAction);
       case "upstream-unavailable":
         return toolFailure("upstream_unavailable", error.message, error.nextAction);
+    }
+  }
+  if (error instanceof AbsenceServiceError) {
+    // Absence failures are public-safe by construction: the service messages
+    // never name raw ids, payloads or the free reason texts. Unclear upstream
+    // evidence (coverage-unclear, meal-impact-unclear, effect-changed) never
+    // reads as a cleared window; only a proven missing provider module
+    // (meal-cancellation-needed as a capability gap) maps to
+    // module_unavailable, and unclear evidence stays an availability signal.
+    switch (error.reason) {
+      case "malformed":
+      case "invalid-window":
+      case "invalid-reason":
+      case "overlap-parent-app":
+        return toolFailure("invalid_input", error.message, "Correct the input and call the tool again.");
+      case "not-visible":
+      case "profile-changed":
+      case "blocked":
+        // A blocked proposal is never disclosed beyond its safe status: the
+        // only way forward is a fresh preparation plus local human approval.
+        return toolFailure(
+          "not_found",
+          error.message,
+          "Prepare the report again and have the parent approve the exact proposal locally with kitaplus-mcp approve in the same state directory; an unapproved proposal never sends.",
+        );
+      case "ambiguous-profile":
+        return toolFailure(
+          "upstream_schema_changed",
+          error.message,
+          "Retry once; if the profile keeps repeating the same child, report it.",
+        );
+      case "coverage-unclear":
+      case "meal-impact-unclear":
+        return toolFailure(
+          "upstream_unavailable",
+          error.message,
+          "Retry the call later; unclear upstream evidence is never treated as a cleared window.",
+        );
+      case "meal-cancellation-needed":
+        return toolFailure(
+          "module_unavailable",
+          error.message,
+          "Manage the meal-order cancellation in the KitaPlus parent app; this service never cancels meals.",
+        );
+      case "identity-not-proven":
+        return toolFailure(
+          "reauth_required",
+          error.message,
+          "Ask the parent to log in to KitaPlus again locally, then prepare and submit again.",
+        );
+      case "effect-changed":
+        return toolFailure(
+          "invalid_input",
+          error.message,
+          "The situation changed since the proposal; prepare the report again.",
+        );
     }
   }
   if (error instanceof KitaPlusError) {
@@ -869,6 +1050,81 @@ export function createProductionServer(version: string, services: ProductionServ
     ({ meal_account_ref }) =>
       respond(() => services.meals.getMealBalance({ mealAccountRef: meal_account_ref ?? null }), projectMealBalance),
   );
+
+  // The two absence tools exist only for an explicitly enabled installation;
+  // the default catalog stays the six read tools. Registration alone never
+  // grants write access: a send happens only for a previously prepared,
+  // human-approved proposal in the same private state directory.
+  const absence = services.absence;
+  if (absence) {
+    server.registerTool(
+      "kita_prepare_absence",
+      {
+        title: "Abwesenheit vorbereiten",
+        description:
+          "Bereitet genau eine ganztägige Abwesenheitsmeldung für genau ein Kind vor (Europe/Berlin, " +
+          "heute oder später, höchstens 28 einschließbare Tage) und legt dafür einen kurzlebigen " +
+          "Freigabeauftrag an. Ohne child_ref werden bei mehreren Kindern die Auswahl mit Bezeichnung, " +
+          "Einrichtung und unsichtbarer Referenz child_ref gelistet; mit child_ref wird genau dieses " +
+          "Kind geprüft. Die Wirkung auf das Essen ist nur belegt: entweder nachweislich kein " +
+          "Verpflegungsmodul (no_meal_module) oder jeder Tag belegt ohne aktive Buchungen " +
+          "(no_active_bookings). Aktive Buchungen, unklare Nachweise und überlappende bestehende " +
+          "Meldungen werden vor der Vorbereitung abgelehnt; fehlende oder unklare Nachweise sind nie " +
+          "der Beweis, dass nichts gemeldet oder gebucht ist. Ein exakt bereits abgedeckter Zeitraum " +
+          "wird als already-reported ausgewiesen. Ein prepared-Ergebnis enthält action_ref und preview " +
+          "und darf erst nach persönlicher Freigabe durch die Eltern mit kitaplus-mcp approve im " +
+          "selben Zustandsordner gesendet werden. Rufe dieses Werkzeug auf, wenn gemeldet werden soll, " +
+          "dass ein Kind fehlt.",
+        inputSchema: prepareAbsenceInput,
+        outputSchema: prepareAbsenceOutput,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+      },
+      ({ from, to, reason, reason_text, comment, child_ref }) =>
+        respond(
+          () =>
+            absence.service.prepareAbsence({
+              from,
+              to,
+              reason,
+              // Explicit texts only; null is not a value the service accepts.
+              ...(reason_text == null ? {} : { reasonText: reason_text }),
+              ...(comment == null ? {} : { comment }),
+              ...(child_ref == null ? {} : { childRef: child_ref }),
+            }),
+          projectPrepareAbsence,
+        ),
+    );
+
+    server.registerTool(
+      "kita_submit_absence",
+      {
+        title: "Vorbereitete Abwesenheit senden",
+        description:
+          "Sendet genau eine vorbereitete Abwesenheitsmeldung anhand der action_ref aus " +
+          "kita_prepare_absence. Der Aufruf beweist zuerst dasselbe authentifizierte Elternkonto, " +
+          "prüft Abdeckung, Essen und Kind erneut und sendet genau einmal; nur ein die exakte " +
+          "Wirkende belegender Readback bestätigt sent oder seen. Ohne vorherige persönliche " +
+          "Freigabe mit kitaplus-mcp approve im selben Zustandsordner wird nichts gesendet. " +
+          "Timeout, widersprüchliche oder unvollständige Ergebnisse bleiben uncertain und blockieren " +
+          "weitere Versuche; ein zweiter Sendevorgang wird nie versucht. Ein benötigter PIN oder " +
+          "eine notwendige Essens-Stornierung endet als parent-app-required, ausdrücklich ungeschrieben.",
+        inputSchema: submitAbsenceInput,
+        outputSchema: submitAbsenceOutput,
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+      },
+      async ({ action_ref }) => {
+        try {
+          // The service re-proves this account against the sending bearer.
+          const accountId = await absence.authenticatedAccountId();
+          return successResult(
+            projectSubmitAbsence(await absence.service.submitAbsence({ actionRef: action_ref, accountId })),
+          );
+        } catch (error) {
+          return failureResult(mapToolError(error));
+        }
+      },
+    );
+  }
 
   return server;
 }

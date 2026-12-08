@@ -25,6 +25,8 @@ import {
   originValidation,
 } from "@modelcontextprotocol/node";
 import { FileSessionStore, KitaPlusClient } from "kitaplus-client";
+import { AbsenceService } from "./absence-service.js";
+import { openApprovalLedger, type ApprovalLedger } from "./approvals.js";
 import { CalendarService } from "./calendar-service.js";
 import { MealService } from "./meal-service.js";
 import { MessageService } from "./message-service.js";
@@ -44,11 +46,41 @@ import {
  */
 export const MAX_MCP_REQUEST_BYTES = 64 * 1024;
 
+/** Accepted values of the opt-in absence flag; anything else is a startup error. */
+const ABSENCE_FLAG_VALUES = new Set(["1", "true", "on"]);
+
+/**
+ * The opt-in flag for the two absence tools, read from the environment of the
+ * CLI or the container. Unset or empty keeps the default six-read catalog;
+ * `1`, `true` or `on` enables `kita_prepare_absence` and `kita_submit_absence`.
+ * The flag only registers the tools: a send still requires a previously
+ * prepared proposal that the private operator approved with
+ * `kitaplus-mcp approve` in the same state directory, so no flag ever grants
+ * write access to a read-only invocation.
+ */
+export function absenceToolsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.KITAPLUS_ABSENCE_TOOLS?.trim().toLowerCase();
+  if (value === undefined || value === "") return false;
+  if (!ABSENCE_FLAG_VALUES.has(value)) {
+    throw new CliError("KITAPLUS_ABSENCE_TOOLS must be 1, true or on (or unset).");
+  }
+  return true;
+}
+
 export interface ProductionServices {
   client: KitaPlusClient;
   calendar: CalendarService;
   messages: MessageService;
   meals: MealService;
+  /**
+   * The approval ledger and the absence workflow, present only for an
+   * explicitly enabled installation. The read-only services never open the
+   * ledger storage.
+   */
+  ledger?: ApprovalLedger;
+  absence?: AbsenceService;
+  /** The authenticated parent account id of the current session. */
+  absenceAccountId?: () => Promise<number>;
 }
 
 export interface ProductionServicesOptions {
@@ -58,6 +90,8 @@ export interface ProductionServicesOptions {
   baseUrl?: string;
   /** Injectable clock for deterministic service tests. */
   now?: () => number;
+  /** Build the approval ledger and the absence service; only for an explicitly enabled installation. */
+  absence?: boolean;
 }
 
 /**
@@ -82,7 +116,7 @@ export async function createProductionServices(
     maxAttachmentBytes: MAX_ORIGINAL_BYTES,
     ...(options.now ? { now: options.now } : {}),
   });
-  return {
+  const services: ProductionServices = {
     client,
     calendar: new CalendarService(client, options.now ? { now: options.now } : {}),
     messages: new MessageService(client, {
@@ -94,6 +128,18 @@ export async function createProductionServices(
       installationKey,
     }),
   };
+  if (options.absence) {
+    // Only the explicitly enabled path opens the ledger storage and builds
+    // the absence service; the read-only services never do.
+    const ledger = await openApprovalLedger(stateDir, options.now ? { now: options.now } : {});
+    services.ledger = ledger;
+    services.absence = new AbsenceService(client, ledger, {
+      installationKey,
+      ...(options.now ? { now: options.now } : {}),
+    });
+    services.absenceAccountId = async () => (await client.getAccountId()).id;
+  }
+  return services;
 }
 
 export interface ServeProductionOptions extends ProductionServicesOptions {
@@ -121,7 +167,7 @@ export async function serveProduction(
   const token = await loadOrCreateBearerToken(stateDir, env);
   const expectedAuthorization = Buffer.from(`Bearer ${token}`);
 
-  const services = await createProductionServices(options, env);
+  const services = await createProductionServices({ ...options, absence: absenceToolsEnabled(env) }, env);
   const extraHosts = env.KITAPLUS_MCP_HOSTS?.split(",").map((host) => host.trim()).filter(Boolean) ?? [];
   const validateHost = hostHeaderValidation(["localhost", "127.0.0.1", "[::1]", ...extraHosts]);
   // The endpoint is server-to-server and does not accept browser origins.
@@ -158,6 +204,14 @@ export async function serveProduction(
       calendar: services.calendar,
       messages: services.messages,
       meals: services.meals,
+      ...(services.absence
+        ? {
+            absence: {
+              service: services.absence,
+              authenticatedAccountId: () => services.absenceAccountId!(),
+            },
+          }
+        : {}),
     });
     const transport = new NodeStreamableHTTPServerTransport({
       enableJsonResponse: true,
@@ -180,5 +234,7 @@ export async function serveProduction(
   const listening = once(http, "listening");
   http.listen(port, bindHost);
   await listening;
+  // The enabled installation owns the ledger for the lifetime of the endpoint.
+  http.once("close", () => services.ledger?.close());
   return http;
 }

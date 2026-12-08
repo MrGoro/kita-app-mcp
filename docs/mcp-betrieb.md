@@ -28,6 +28,10 @@ Der Tunnel schützt den Netzpfad. Die Zuordnung zum Elternprofil hängt von der 
 
 OpenAI dokumentiert mobile Nutzung für Plugins, die dem jeweiligen Konto zur Verfügung stehen. Einrichtung und Installation des benutzerdefinierten Servers erfolgen laut Anleitung im Web. Zur Abnahme in einem neuen mobilen Chat einen persönlichen Postfachtext und einen vollständigen Anhang über das Plugin abrufen. Konto- und Workspace-Regeln sowie tatsächliche Verfügbarkeit des privaten Plugins bleiben bis dahin offen. [ChatGPT Plugin-Nutzung](https://learn.chatgpt.com/docs/plugins) · [Custom MCP in ChatGPT](https://developers.openai.com/api/docs/guides/custom-mcp-server)
 
+## Opt-in-Abwesenheitstools
+
+`KITAPLUS_ABSENCE_TOOLS=1` (auch `true` oder `on`) registriert bei `serve http` und `serve stdio` zusätzlich `kita_prepare_absence` und `kita_submit_absence`; ohne die Variable bleibt der Katalog die sechs Lese-Tools und der Freigabespeicher wird nicht geöffnet. Die Flag allein gewährt keinen Schreibzugriff: `kita_submit_absence` sendet nur eine vorher vorbereitete Meldung, die der private Betreiber mit `kitaplus-mcp approve` im selben Zustandsordner persönlich freigegeben hat, und sendet genau einmal. Der Vertrag der beiden Tools steht im [Tool-Vertrag](tool-schnittstelle.md).
+
 Der geplante Umfang gilt für normale Chats. Für Deep Research und Company Knowledge dokumentiert OpenAI einen eigenen Kompatibilitätsvertrag mit den Tools `search` und `fetch`. [MCP-Server für ChatGPT erstellen](https://developers.openai.com/api/docs/mcp)
 
 ## Vollständige Anhänge in ChatGPT
