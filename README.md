@@ -1,6 +1,6 @@
 # KitaPlus MCP
 
-Ein unabhängiges TypeScript-Projekt für den lesenden Zugriff auf Termine, Mitteilungen und Originalanhänge aus der KitaPlus-Eltern-App. Das Repository enthält zwei npm-Workspaces, einen API-Client und einen MCP-Server. Der MCP-Dienst bedient vier Lese Werkzeuge über Streamable HTTP und stdio; zusätzlich lässt sich der MCP-Transport mit synthetischen PDF- und Word-Dateien prüfen.
+KitaPlus MCP ist ein unabhängiges TypeScript-Projekt für den Zugriff auf Termine, Mitteilungen, Originalanhänge, gebuchte Essenstage und den Kontostand der Verpflegung. Der API-Client und der MCP-Server liegen in zwei npm-Workspaces. Der Server stellt sechs Lesewerkzeuge über Streamable HTTP und stdio bereit. Mit synthetischen PDF- und Word-Dateien lässt sich die Übertragung von Originalen prüfen.
 
 ## Einrichten und prüfen
 
@@ -28,7 +28,7 @@ node packages/mcp/dist/cli.js status    # Sitzungsstatus ohne Zugangsdaten
 
 Passwort und Einmalcode werden nur interaktiv abgefragt, niemals als Argument, Umgebungsvariable oder Ausgabe übergeben. Ohne Terminal bricht `login` ab. Eine abgelaufene oder abgewiesene Sitzung meldet `status`; die erneute Anmeldung erfolgt mit demselben Befehl `login`.
 
-Die vier Lese Werkzeuge stehen auch als CLI-Befehle bereit und geben dieselben Projektionen wie die MCP-Tools aus:
+Kalender, Mitteilungen und Anhänge kannst du auch über die CLI abrufen.
 
 ```sh
 node packages/mcp/dist/cli.js events --from 2026-12-01 --to 2026-12-31
@@ -44,7 +44,7 @@ node packages/mcp/dist/cli.js serve http     # Streamable HTTP auf 127.0.0.1:300
 node packages/mcp/dist/cli.js serve stdio    # derselbe Katalog über stdio
 ```
 
-Jeder `POST /mcp` braucht den Bearer-Token aus `KITAPLUS_MCP_TOKEN_FILE` oder, ohne diese Variable, aus der Datei `mcp-token` im Zustandsordner (erbeßt beim ersten Start, Rechte 0600). Der Dienst bindet standardmäßig nur an Loopback; `KITAPLUS_BIND_HOST`, `KITAPLUS_PORT` und `KITAPLUS_MCP_HOSTS` (kommagetrennte erlaubte `Host`-Werte) steuern das. `/healthz` und `/readyz` antworten ohne Token und ohne Kontodaten.
+Jeder `POST /mcp` braucht den Bearer-Token aus `KITAPLUS_MCP_TOKEN_FILE` oder, ohne diese Variable, aus der Datei `mcp-token` im Zustandsordner (wird beim ersten Start erzeugt, Rechte 0600). Der Dienst bindet standardmäßig nur an Loopback; `KITAPLUS_BIND_HOST`, `KITAPLUS_PORT` und `KITAPLUS_MCP_HOSTS` (kommagetrennte erlaubte `Host`-Werte) steuern das. `/healthz` und `/readyz` antworten ohne Token und ohne Kontodaten.
 
 Beispiel für einen lokalen MCP-Client (HTTP):
 
