@@ -1,0 +1,91 @@
+KitaPlus MCP: in-chat confirmation implementation tasks
+
+Run one OpenCode session at a time with the locally configured Qwen model and
+variant high. Supply a single stage letter with this brief. Stop after that
+stage, report evidence and the next dependency. Use a clean checkout based
+on the current origin/main plus any explicitly accepted preceding changes.
+Read docs/implementierung/10-chat-bestaetigung.md first. Keep the report to
+changed files, commands/results, wire or host evidence, and unresolved items.
+Do not use real KitaPlus credentials, send real writes, connect or deploy a
+test service externally, publish, or modify unrelated files.
+
+A. Prove the host flow with a disposable fixture. Implement only a tiny
+synthetic MCP tool, its deterministic test, and short run instructions. Use
+the repository SDK and current official docs. If direct dependency changes
+are genuinely necessary, check npm latest and compatibility first. The tool
+returns a fixed fake meal preview (fictional child, date, variant and exact
+price), requests explicit form input and increments only a local fake send
+counter once after acceptance. Exercise modern input_required over the same
+Streamable HTTP style as production, record protocol/capabilities and probe
+legacy or OpenAI extension only when needed. A reference client must prove
+accept, decline, cancel, expiry, no response, false or invalid response,
+wrong state and replay. Capture no tokens, personal details or raw request
+bodies. State whether the existing route can authenticate and isolate the
+intended host, how direct calls are excluded, and what remains to verify.
+Provide a short manual Web and iOS script with visible details and exactly
+one deliberate confirmation per action, including a second action in the
+same chat. Report each surface as pass, fail or unverified. Automating an
+SDK client alone cannot establish what the user sees in ChatGPT. Stop here
+until the orchestrator provides the ChatGPT and trust-path results.
+
+B. Tighten the existing domain contract, independently of ChatGPT. Write
+focused red tests first for differences between the approved value and the
+fresh value at the last possible pre-send check. For meals, cover price,
+meal type, variant label with unchanged ID, active booking, relevant
+account association and a different prior booking ID during reorder.
+Assert zero upstream writes and a fresh-preview requirement. Include zero
+price and exact string formatting without float conversion for the German
+preview. For absence, include inclusive Berlin dates, exact fields sent
+(category, reason text and comment if present), known meal impact, and
+active/unknown-meal blocking. Render from the typed, immutable effect
+and verified context. Resolve missing/ambiguous human labels before
+confirmation. Treat all labels and comments as plain data in the UI.
+Separately compare the current public PWA cart JSON with the client
+serializer. Document the provenance of each wire field, particularly
+amount, child identifiers and meal account, with a surgical fix only
+when the correct contract is established. Use fully synthetic fixtures.
+Flag the absence of real backend evidence rather than generating it.
+Preserve the existing single dispatch and readback. No batch support,
+new deadline logic, or new currency field in the API client.
+
+C. Implement the native confirmation adapter only after A is accepted
+and the new task supplies the proven trusted host path. Reuse the
+existing prepare, immutable proposal, atomic claim, dispatch and readback.
+Use explicit opt-in limited to that authenticated ingress. Retain the
+default six read tools and the existing terminal path. Bind the short-lived
+opaque continuation to action, tool, account, effect and the authenticated
+client context. Never use self-declared clientInfo, a public tool argument,
+or a generic confirmed Boolean as approval. A direct untrusted request,
+foreign identity, missing provenance, altered arguments/effect, expired
+or mismatched state, decline, cancel and missing/malformed answer must send
+zero POSTs. Parallel accepted continuations and transport retries must
+send at most one POST, even across processes. Test transport behavior and
+business outcomes, including changed price/label, exact readback, failure
+after dispatch and known rejection. Preserve the existing treatment of
+uncertain outcomes and accurate write annotations. Verify Web and iOS
+again with synthetic data before manual account acceptance. Update only
+the affected tool and operations docs. Run npm test and npm run typecheck.
+
+D. Verify cancellation as a separate domain task. First provide a
+source-backed table for active booking identity, eligibility at submit
+time, facility rule text vs per-item permission, permitted charging
+models, exact PWA cancellation fields and accounting readback. Check the
+meaning of the amount from the PWA cart, the original booking and
+/vpp/buchungen independently. Without an unambiguous linked transaction,
+show refund amount as unconfirmed even after successful cancellation.
+Do not infer a refund from a balance delta or the current variant price.
+Only implement after explicit acceptance of the evidence. Scope one existing
+active daily order for one child. Test allowed, unavailable, unknown,
+changed order/flag, already cancelled, deadline race, PIN, duplicate
+submit and uncertain outcome. Read back the same booking ID as cancelled
+and report financial confirmation independently. Never auto-cancel when
+reporting absence. Evaluate the shared conflict rules before introducing
+another operation in the ledger.
+
+Review (separate read-only session after each accepted implementation).
+Start from the diff and the relevant acceptance criteria above. Reproduce
+high-impact findings with narrowly scoped synthetic tests. Focus B on
+the approved-vs-sent contract and PWA evidence, C on the trusted ingress,
+account boundary and concurrent retries, and D on cancellation and proof
+of credit. Return concrete file/line, expected vs actual, reproduction
+command and severity. No code changes and no style-only findings.

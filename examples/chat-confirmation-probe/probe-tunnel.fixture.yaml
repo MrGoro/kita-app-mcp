@@ -1,0 +1,48 @@
+# Private Stage-A test route for the chat-confirmation-probe: a dedicated
+# Secure MCP Tunnel profile for the disposable probe service on the same host
+# (modeled on examples/tunnel-client.fixture.yaml). Use a copy outside the
+# repository. Keine Tokens, Tunnel-IDs oder Kontodaten in diese Datei
+# schreiben. Der produktive Tunnel und der produktive Dienst bleiben
+# unverändert; dieses Profil ist ein separater, dedizierter Tunnel. Kein
+# OAuth, kein zusätzlicher Server-Code.
+#
+# Benötigte Umgebung beim Start (nur Operator-Shell):
+#   CONTROL_PLANE_TUNNEL_ID=tunnel_...        # dedizierter Probe-only-Tunnel
+#   CONTROL_PLANE_API_KEY=...                 # Runtime-Key, nur im Operator-Shell
+#   PROBE_MCP_AUTHORIZATION=Bearer ...        # Probe-only-Dienstschlüssel,
+#                                             # zur Laufzeit aus der Umgebung
+#                                             # aufgelöst, nie in argv/Profil
+#
+# Host-lokaler Probe-Dienst (gleicher dedizierter Wert auf beiden Seiten,
+# ohne die Werte zu loggen):
+#   export PROBE_TOKEN="$(openssl rand -hex 32)"
+#   export PROBE_MCP_AUTHORIZATION="Bearer ${PROBE_TOKEN}"
+#   node examples/chat-confirmation-probe/probe-server.mjs
+config_version: 1
+control_plane:
+  base_url: https://api.openai.com
+  # tunnel_id und api_key werden aus CONTROL_PLANE_TUNNEL_ID bzw.
+  # CONTROL_PLANE_API_KEY gelesen. Nicht als Literal eintragen.
+log:
+  level: info
+  format: struct-text
+health:
+  # Eigener Port für den dedizierten Probe-Tunnel; 8080 gehört dem
+  # generischen Fixture-Profil und darf parallel frei bleiben.
+  listen_addr: 127.0.0.1:8081
+admin_ui:
+  open_browser: false
+mcp:
+  server_urls:
+    - channel: main
+      url: http://127.0.0.1:8787/mcp
+  # Der Probe verlangt einen Bearer-Token. Der Wert wird zur Laufzeit aus der
+  # Umgebung aufgelöst und erscheint nicht in argv oder im Profil; der
+  # Connector erhält das statische Token nicht. Der geheime Wert beweist nur
+  # den Zugriff auf genau diesen Probe-Dienst (Besitz), nicht Host- oder
+  # Menschennachweis. Der Probe behält weiterhin seine Loopback-Host-/Origin-
+  # Prüfung und die Bearer-Pflicht auf /mcp bei.
+  extra_headers:
+    Authorization: env:PROBE_MCP_AUTHORIZATION
+  oauth_discovery: disabled
+  startup_wait_timeout: 10s

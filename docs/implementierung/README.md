@@ -16,6 +16,8 @@ Hier liegen die Arbeitspläne für die [erste Version und ihre Ausbaustufen](../
 - [09 – Mitteilungssuche, Referenzen und Originalabruf](09-mitteilungsdienst.md)
 - [Auftrag für Qwen – Mitteilungssuche, Teil A](auftrag-mitteilungsdienst-a.txt)
 - [Auftrag für Qwen – Referenzen, Details und Originalabruf, Teil B](auftrag-mitteilungsdienst-b.txt)
+- [10 – Geplante Chat-Bestätigung und Essensstorno](10-chat-bestaetigung.md)
+- [Auftrag für Qwen – Chat-Bestätigung und Essensstorno](auftrag-chat-bestaetigung.txt)
 
 ## Abhängigkeiten und Basis-Image
 
