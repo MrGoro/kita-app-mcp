@@ -59,6 +59,9 @@ function mealHarness(spec = {}) {
       return jsonResponse({ success: true, data: { id: state.accountId, vorname: "Synthetic" } });
     }
     if (url.pathname === "/benutzer/get_einrichtungen_kinder") {
+      // Lets a test change the profile or the account identity between the
+      // identity reads and the final check.
+      spec.onProfileRead?.(state);
       return jsonResponse(state.kinder);
     }
     if (url.pathname === "/vpp/bestelldaten") {
@@ -531,6 +534,49 @@ test("kita_list_meal_bookings rechecks the exact child tuple after the read", as
   assert.equal(assertFailure(deactivatedFailure).code, "not_found");
 });
 
+test("kita_list_meal_bookings fails closed when the account identity changes inside the profile fetch", async (t) => {
+  // The initial proof reads the account before and after the profile fetch, so
+  // a session swapped inside getFacilitiesAndChildren fails closed instead of
+  // mixing two identities into one answer.
+  let flip = false;
+  const swapped = mealHarness({
+    kinder: profile(ANNA),
+    onProfileRead: (state) => {
+      if (flip) state.accountId = ACCOUNT + 1;
+    },
+  });
+  const swappedClient = await connectedClient(t, swapped.services);
+  flip = true;
+  const initial = await swappedClient.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-11" },
+  });
+  const initialFailure = assertFailure(initial);
+  assert.equal(initialFailure.code, "not_found");
+  assert.match(initialFailure.message, /changed/i);
+
+  // The final check compares the freshly read identity against the known
+  // account id, read once after the profile: a swap inside the revalidation
+  // profile fetch fails the same way, before the balance or choices are emitted.
+  let profileReads = 0;
+  const late = mealHarness({
+    kinder: profile(ANNA),
+    mealData: [bookingRow(5001, 6001, [{ datum: "2026-06-11", mahlzeitArten: [] }])],
+    onProfileRead: (state) => {
+      profileReads += 1;
+      if (profileReads === 2) state.accountId = ACCOUNT + 1;
+    },
+  });
+  const lateClient = await connectedClient(t, late.services);
+  const finalCheck = await lateClient.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-11" },
+  });
+  const finalFailure = assertFailure(finalCheck);
+  assert.equal(finalFailure.code, "not_found");
+  assert.match(finalFailure.message, /changed/i);
+});
+
 test("kita_list_meal_bookings rejects an ambiguous duplicated child binding", async (t) => {
   // Two kinder entries with the identical tuple would bind one reference to
   // two candidates; the ambiguous child stays out instead of being guessed.
@@ -760,6 +806,49 @@ test("kita_get_meal_balance fails closed without linked or enabled accounts", as
     assertFailure(await allInactive.callTool({ name: "kita_get_meal_balance", arguments: {} })).code,
     "module_unavailable",
   );
+});
+
+test("kita_get_meal_balance keeps an unreported account unknown, a removed link stale and a duplicated listing a schema issue", async (t) => {
+  const { services, state } = mealHarness({ kinder: profile(ANNA), mealAccounts: ACCOUNTS });
+  const client = await connectedClient(t, services);
+
+  const listed = await client.callTool({ name: "kita_get_meal_balance", arguments: {} });
+  const annaRef = listed.structuredContent.accounts[0].meal_account_ref;
+
+  // The listing becomes temporarily empty: with one linked account the missing
+  // row is unknown, never a claim that the module is unavailable.
+  state.mealAccounts = [];
+  const missing = assertFailure(await client.callTool({ name: "kita_get_meal_balance", arguments: {} }));
+  assert.equal(missing.code, "not_found");
+  assert.match(missing.message, /unknown/i);
+
+  // The supplied reference is still answered explicitly while the link exists:
+  // the stale check runs before the generic empty-subject rejection.
+  const missingRef = assertFailure(
+    await client.callTool({ name: "kita_get_meal_balance", arguments: { meal_account_ref: annaRef } }),
+  );
+  assert.equal(missingRef.code, "not_found");
+  assert.match(missingRef.message, /unknown/i);
+
+  // The last link is removed: the old reference is answered as stale, not as
+  // an unavailable module.
+  state.kinder = profile(
+    child(5005, "Nina", 6005, {
+      elternkonto: { id: 300, einrichtung: { id: 10, currentStammdaten: { name: "Kita Nord" } } },
+    }),
+  );
+  const stale = assertFailure(
+    await client.callTool({ name: "kita_get_meal_balance", arguments: { meal_account_ref: annaRef } }),
+  );
+  assert.equal(stale.code, "not_found");
+  assert.match(stale.message, /stale/i);
+
+  // Every returned linked row duplicated: the ambiguous listing is a schema
+  // issue, not inactivity.
+  state.kinder = profile(ANNA);
+  state.mealAccounts = [ACCOUNTS[0], { ...ACCOUNTS[0] }];
+  const ambiguous = assertFailure(await client.callTool({ name: "kita_get_meal_balance", arguments: {} }));
+  assert.equal(ambiguous.code, "invalid_input");
 });
 
 test("meal tools reject unknown arguments without touching the upstream", async (t) => {

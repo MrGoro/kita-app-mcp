@@ -217,8 +217,8 @@ export class MealService {
    * a day without usable evidence stays `unverified`, never `no_booking`.
    */
   async listMealBookings(request: ListMealBookingsRequest): Promise<ListMealBookingsResult> {
-    const { from, to } = strictWindow(request.from, request.to);
-    const windowDates = enumerateDays(from, to);
+    const { from, to, fromMs, toMs } = strictWindow(request.from, request.to);
+    const windowDates = enumerateDays(fromMs, toMs);
 
     const { accountId, profile } = await this.#authorizedProfile();
     const children = this.#verifiedChildren(accountId, profile);
@@ -303,33 +303,63 @@ export class MealService {
    * multi-child and shared-account cases. Exactly one account is resolved: the
    * requested reference or, when unambiguous, the only eligible account. With
    * several eligible accounts and no reference the tool lists the choices
-   * without balances. A stale reference is answered explicitly, never by
-   * silently selecting another account.
+   * without balances. A supplied reference is answered before any generic
+   * empty-subject rejection, so a stale reference is never silently resolved
+   * to another account and stays answerable even after the last link was
+   * removed. An empty subject list is classified honestly: an explicitly
+   * inactive linked account stays module-unavailable, a duplicated listing is
+   * a schema issue, and an unreported linked account stays unknown.
    */
   async getMealBalance(request: GetMealBalanceRequest = {}): Promise<GetMealBalanceResult> {
     const { accountId, profile } = await this.#authorizedProfile();
     const links = this.#mealAccountLinks(profile);
-    if (links.size === 0) {
+    if (links.size === 0 && request.mealAccountRef == null) {
       throw new MealServiceError(
         "module-unavailable",
         "No meal account is linked to this parent profile.",
       );
     }
 
-    const listed = await this.#client.listMealAccounts();
-    const subjects = this.#verifiedAccounts(accountId, profile, listed.accounts, links);
-    if (subjects.length === 0) {
-      throw new MealServiceError(
-        "module-unavailable",
-        "No enabled meal account is listed for this parent profile.",
-      );
-    }
+    // Without any link a supplied reference can only be stale, so the listing
+    // is not fetched for a classification that cannot improve on it.
+    const listedAccounts = links.size === 0 ? [] : (await this.#client.listMealAccounts()).accounts;
+    const subjects = this.#verifiedAccounts(accountId, profile, listedAccounts, links);
 
     const selected = request.mealAccountRef
-      ? this.#selectAccountByRef(accountId, subjects, links, listed.accounts, request.mealAccountRef)
+      ? this.#selectAccountByRef(accountId, subjects, links, listedAccounts, request.mealAccountRef)
       : subjects.length === 1
         ? (subjects[0] ?? null)
         : null;
+
+    if (!request.mealAccountRef && subjects.length === 0) {
+      // One status check over the linked rows explains the empty subject list:
+      // a duplicated row is a schema issue, an explicitly inactive row keeps
+      // the module-unavailable answer, and a missing row stays unknown —
+      // absence of a row is never read as inactivity.
+      let ambiguous = 0;
+      let inactive = 0;
+      for (const linkedId of links.keys()) {
+        const rows = listedAccounts.filter((entry) => entry.id === linkedId);
+        if (rows.length > 1) ambiguous += 1;
+        else if (rows[0]?.isActive === false) inactive += 1;
+      }
+      if (ambiguous > 0) {
+        throw new MealServiceError(
+          "malformed",
+          "The meal account listing reported a linked account more than once; the account data is ambiguous.",
+        );
+      }
+      if (inactive > 0) {
+        throw new MealServiceError(
+          "module-unavailable",
+          "No enabled meal account is listed for this parent profile.",
+        );
+      }
+      throw new MealServiceError(
+        "not-visible",
+        "KitaPlus did not report an eligible meal account for this parent profile; the linked accounts stay unknown.",
+      );
+    }
 
     if (selected) {
       // The profile can change in a shared local session: the account must
@@ -348,7 +378,7 @@ export class MealService {
         childNames: entry.childNames,
       })),
       as_of: new Date(this.#now()).toISOString(),
-      warnings: this.#balanceWarnings(selected, links, listed.accounts),
+      warnings: this.#balanceWarnings(selected, links, listedAccounts),
       next_cursor: null,
     };
   }
@@ -399,10 +429,22 @@ export class MealService {
   // Profile proof and subject enumeration
   // -----------------------------------------------------------------------
 
-  async #authorizedProfile(): Promise<{ accountId: number; profile: FacilitiesAndChildren }> {
+  /**
+   * The authorized profile with the account identity read around the profile
+   * fetch, so a session that swaps the account inside `getFacilitiesAndChildren`
+   * fails closed instead of mixing two identities. On the initial read the
+   * account is obtained before and checked after the profile fetch; with an
+   * expected account the identity is read once after the profile and compared
+   * against the known id.
+   */
+  async #authorizedProfile(expectedAccountId?: number): Promise<{ accountId: number; profile: FacilitiesAndChildren }> {
     // Identity proof and the authorized profile come from the reviewed client steps.
-    const account = await this.#client.getAccountId();
+    const before = expectedAccountId === undefined ? await this.#client.getAccountId() : null;
     const profile = await this.#client.getFacilitiesAndChildren();
+    const account = await this.#client.getAccountId();
+    if ((before !== null && before.id !== account.id) || (expectedAccountId !== undefined && expectedAccountId !== account.id)) {
+      throw new MealServiceError("profile-changed", "The parent profile changed while the meal data was read.");
+    }
     return { accountId: account.id, profile };
   }
 
@@ -590,29 +632,19 @@ export class MealService {
    * Re-verify the selected child with the same criteria as the initial
    * enumeration: the exact tuple bound to the reference must still match one
    * authorized child. A changed external id, parent, facility, a guest or
-   * VPP-inactive flag, or an ambiguous duplicate binding fails closed.
+   * VPP-inactive flag fails closed; an ambiguous duplicate binding is already
+   * dropped by the verified enumeration, so a single match check suffices.
    */
   async #revalidateSelectedChild(accountId: number, ref: string): Promise<void> {
-    const current = await this.#client.getAccountId();
-    if (current.id !== accountId) {
-      throw new MealServiceError("profile-changed", "The parent profile changed while the meal data was read.");
-    }
-    const profile = await this.#client.getFacilitiesAndChildren();
-    const matches = this.#verifiedChildren(accountId, profile).filter((entry) => entry.ref === ref);
-    if (matches.length === 0) {
+    const { profile } = await this.#authorizedProfile(accountId);
+    const match = this.#verifiedChildren(accountId, profile).find((entry) => entry.ref === ref);
+    if (!match) {
       throw new MealServiceError("profile-changed", "The selected child is no longer visible or enabled in this parent profile.");
-    }
-    if (matches.length > 1) {
-      throw new MealServiceError("profile-changed", "The selected child reference is ambiguous in the current profile.");
     }
   }
 
   async #assertAccountStillLinked(accountId: number, mealAccountId: number): Promise<void> {
-    const current = await this.#client.getAccountId();
-    if (current.id !== accountId) {
-      throw new MealServiceError("profile-changed", "The parent profile changed while the meal data was read.");
-    }
-    const profile = await this.#client.getFacilitiesAndChildren();
+    const { profile } = await this.#authorizedProfile(accountId);
     if (!this.#mealAccountLinks(profile).has(mealAccountId)) {
       throw new MealServiceError(
         "profile-changed",
@@ -755,73 +787,53 @@ export class MealService {
 }
 
 // ---------------------------------------------------------------------------
-// Input window: strict dates, at most 31 inclusive days, UTC date-only
-// arithmetic. A huge rejected range fails on one subtraction, never on a scan.
+// Input window: strict dates, at most 31 inclusive days, UTC date-only. The
+// count is computed before any date is produced, so a huge rejected range
+// fails on one subtraction, never on a scan.
 // ---------------------------------------------------------------------------
 
 const DAY_MS = 86_400_000;
 
-function strictWindow(from: string, to: string): { from: string; to: string } {
-  for (const [name, value] of [
-    ["from", from],
-    ["to", to],
-  ] as const) {
-    if (typeof value !== "string" || !DATE_PATTERN.test(value) || !isExistingCalendarDate(value)) {
-      throw new InvalidInputError(`${name} must be a real calendar date as YYYY-MM-DD.`);
-    }
+function strictWindow(from: string, to: string): { from: string; to: string; fromMs: number; toMs: number } {
+  const fromMs = utcDayMs(from);
+  const toMs = utcDayMs(to);
+  if (fromMs === null) {
+    throw new InvalidInputError("from must be a real calendar date as YYYY-MM-DD.");
+  }
+  if (toMs === null) {
+    throw new InvalidInputError("to must be a real calendar date as YYYY-MM-DD.");
   }
   if (from > to) {
     throw new InvalidInputError("from must not be after to.");
   }
-  if ((utcDayMs(to) - utcDayMs(from)) / DAY_MS + 1 > MAX_MEAL_WINDOW_DAYS) {
+  if ((toMs - fromMs) / DAY_MS + 1 > MAX_MEAL_WINDOW_DAYS) {
     throw new InvalidInputError(`The meal window is limited to ${MAX_MEAL_WINDOW_DAYS} inclusive days.`);
   }
-  return { from, to };
+  return { from, to, fromMs, toMs };
 }
 
 /**
- * A `YYYY-MM-DD` string as UTC date-only milliseconds. Both endpoints take the
- * same `setUTCFullYear` path, so years 0001-0099 keep their real year (the
- * `Date.UTC` constructor would shift them to 1901-1999) and the difference of
- * two date-only values is an exact multiple of a day, DST-independent.
+ * A `YYYY-MM-DD` string as UTC date-only milliseconds, or null when it is not
+ * a real calendar date. The parse anchors at UTC midnight and the exact
+ * `toISOString()` roundtrip rejects rolled-over values such as 02-30 without
+ * any manual calendar arithmetic; year 0000 is rejected explicitly. Years
+ * 0001-9999 keep their real year, so the difference of two date-only values
+ * is an exact multiple of a day and DST-independent.
  */
-function utcDayMs(date: string): number {
-  const parsed = new Date(0);
-  parsed.setUTCHours(0, 0, 0, 0);
-  parsed.setUTCFullYear(Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10)));
-  return parsed.getTime();
+function utcDayMs(value: string): number | null {
+  if (typeof value !== "string" || !DATE_PATTERN.test(value) || value.startsWith("0000")) return null;
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString().slice(0, 10) === value ? ms : null;
 }
 
-function formatUtcDay(ms: number): string {
-  const parsed = new Date(ms);
-  return (
-    `${String(parsed.getUTCFullYear()).padStart(4, "0")}-` +
-    `${String(parsed.getUTCMonth() + 1).padStart(2, "0")}-` +
-    `${String(parsed.getUTCDate()).padStart(2, "0")}`
-  );
-}
-
-function enumerateDays(from: string, to: string): string[] {
-  const start = utcDayMs(from);
-  const count = (utcDayMs(to) - start) / DAY_MS + 1;
+/** At most MAX_MEAL_WINDOW_DAYS inclusive dates, produced only after the count check. */
+function enumerateDays(fromMs: number, toMs: number): string[] {
   const dates: string[] = [];
-  for (let index = 0; index < count; index += 1) {
-    dates.push(formatUtcDay(start + index * DAY_MS));
+  for (let ms = fromMs; ms <= toMs; ms += DAY_MS) {
+    dates.push(new Date(ms).toISOString().slice(0, 10));
   }
   return dates;
-}
-
-function isLeapYear(year: number): boolean {
-  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-}
-
-function isExistingCalendarDate(value: string): boolean {
-  const year = Number(value.slice(0, 4));
-  const month = Number(value.slice(5, 7));
-  const day = Number(value.slice(8, 10));
-  if (year < 1 || year > 9999 || month < 1 || month > 12) return false;
-  const daysInMonth = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  return day >= 1 && day <= (daysInMonth[month - 1] ?? 0);
 }
 
 /**
