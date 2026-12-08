@@ -39,15 +39,7 @@ test("an interrupted owner releases its lock and two waiting stores never overla
       const session = await store.read();
       await store.write({ ...session, refreshState: { kind: "in-progress", startedAt: Date.now() } });
       process.stdout.write("holding\\n");
-      // Reachable gate: the resolver stays referenced (an unreachable resolver
-      // can be GC-collected, releasing the lock early under forced V8 GC),
-      // while the interval keeps this process alive until the parent's
-      // intentional SIGKILL arrives.
-      const hold = new Promise((resolve) => {
-        globalThis.__releaseLock = resolve;
-        setInterval(() => {}, 1_000);
-      });
-      await hold;
+      await new Promise((resolve) => setTimeout(resolve, 60_000));
     });
   `, sessionPath], { stdio: ["ignore", "pipe", "inherit"] });
   const ownerExit = once(owner, "exit");
