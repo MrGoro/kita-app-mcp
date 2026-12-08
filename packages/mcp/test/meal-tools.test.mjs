@@ -578,22 +578,19 @@ test("kita_list_meal_bookings fails closed when the account identity changes ins
 });
 
 test("kita_list_meal_bookings rejects an ambiguous duplicated child binding", async (t) => {
-  // Two kinder entries with the identical tuple would bind one reference to
-  // two candidates; the ambiguous child stays out instead of being guessed.
+  // Two kinder entries with the identical tuple are ambiguous upstream data:
+  // the call fails instead of guessing between the copies or silently
+  // dropping the child and listing the others.
   const { services } = mealHarness({ kinder: profile(child(5001, "Anna", 6001), child(5001, "Anna", 6001), BEN) });
   const client = await connectedClient(t, services);
 
-  const result = await client.callTool({
-    name: "kita_list_meal_bookings",
-    arguments: { from: "2026-06-11", to: "2026-06-11" },
-  });
-  assert.equal(result.isError, undefined);
-  assert.deepEqual(
-    result.structuredContent.children.map((entry) => entry.label),
-    ["Ben"],
+  const failure = assertFailure(
+    await client.callTool({
+      name: "kita_list_meal_bookings",
+      arguments: { from: "2026-06-11", to: "2026-06-11" },
+    }),
   );
-  const refs = result.structuredContent.children.map((entry) => entry.child_ref);
-  assert.equal(new Set(refs).size, refs.length, "references stay unique");
+  assert.equal(failure.code, "upstream_schema_changed");
 });
 
 // ---------------------------------------------------------------------------
@@ -710,7 +707,7 @@ test("kita_get_meal_balance lists choices without balances, then resolves one ac
     arguments: { meal_account_ref: benRef },
   });
   const missingFailure = assertFailure(missing);
-  assert.equal(missingFailure.code, "not_found");
+  assert.equal(missingFailure.code, "upstream_unavailable");
   assert.match(missingFailure.message, /unknown/);
 
   // Anna's own reference still resolves after all of that.
@@ -795,17 +792,69 @@ test("kita_get_meal_balance fails closed without linked or enabled accounts", as
     "module_unavailable",
   );
 
-  // Linked, but every listed account is explicitly inactive.
+  // Linked, and every linked account is reported and explicitly inactive.
   const allInactive = await connectedClient(
     t,
     mealHarness({
-      mealAccounts: [{ id: 9087, istAktiv: false, kontostand: "0.00" }],
+      mealAccounts: [
+        { id: 9087, istAktiv: false, kontostand: "0.00" },
+        { id: 9088, istAktiv: false, kontostand: "25.50" },
+      ],
     }).services,
   );
   assert.equal(
     assertFailure(await allInactive.callTool({ name: "kita_get_meal_balance", arguments: {} })).code,
     "module_unavailable",
   );
+});
+
+test("kita_get_meal_balance rejects a duplicated linked listing instead of auto-releasing the other account", async (t) => {
+  // Two linked accounts, one reported twice with conflicting amounts and the
+  // other once: the duplicated id makes the source ambiguous even though the
+  // other account alone would look resolvable, so no balance is auto-released.
+  const { services, state } = mealHarness({ mealAccounts: ACCOUNTS });
+  const client = await connectedClient(t, services);
+  const listed = await client.callTool({ name: "kita_get_meal_balance", arguments: {} });
+  const annaRef = listed.structuredContent.accounts[0].meal_account_ref;
+
+  state.mealAccounts = [
+    { ...ACCOUNTS[0], kontostand: "10.00" },
+    { ...ACCOUNTS[0], kontostand: "12.50" },
+    ACCOUNTS[1],
+  ];
+  const ambiguous = assertFailure(await client.callTool({ name: "kita_get_meal_balance", arguments: {} }));
+  assert.equal(ambiguous.code, "upstream_schema_changed");
+
+  // An explicit reference cannot bypass the ambiguous listing either.
+  const explicit = assertFailure(
+    await client.callTool({ name: "kita_get_meal_balance", arguments: { meal_account_ref: annaRef } }),
+  );
+  assert.equal(explicit.code, "upstream_schema_changed");
+});
+
+test("kita_get_meal_balance does not auto-release the one reported account while another linked account is missing", async (t) => {
+  // Two linked accounts but only one reported: the single choice stays a
+  // choice, so its balance stays null until it is explicitly selected.
+  const { services } = mealHarness({ mealAccounts: [ACCOUNTS[0]] });
+  const client = await connectedClient(t, services);
+
+  const result = await client.callTool({ name: "kita_get_meal_balance", arguments: {} });
+  assert.equal(result.isError, undefined);
+  const { accounts, warnings } = result.structuredContent;
+  assert.equal(accounts.length, 1);
+  assert.deepEqual(accounts[0].childNames, ["Anna"]);
+  assert.equal(accounts[0].balance, null, "the balance stays hidden while a linked account is missing");
+  const codes = warnings.map((warning) => warning.code);
+  assert.ok(codes.includes("account-selection-required"));
+  assert.ok(codes.includes("meal-account-unavailable"));
+
+  // The explicit reference still resolves through the visibility check.
+  const selected = await client.callTool({
+    name: "kita_get_meal_balance",
+    arguments: { meal_account_ref: accounts[0].meal_account_ref },
+  });
+  assert.equal(selected.isError, undefined);
+  assert.equal(selected.structuredContent.accounts[0].balance, "0.00");
 });
 
 test("kita_get_meal_balance keeps an unreported account unknown, a removed link stale and a duplicated listing a schema issue", async (t) => {
@@ -819,15 +868,15 @@ test("kita_get_meal_balance keeps an unreported account unknown, a removed link 
   // row is unknown, never a claim that the module is unavailable.
   state.mealAccounts = [];
   const missing = assertFailure(await client.callTool({ name: "kita_get_meal_balance", arguments: {} }));
-  assert.equal(missing.code, "not_found");
+  assert.equal(missing.code, "upstream_unavailable");
   assert.match(missing.message, /unknown/i);
 
   // The supplied reference is still answered explicitly while the link exists:
-  // the stale check runs before the generic empty-subject rejection.
+  // the unknown classification runs before the generic empty-subject rejection.
   const missingRef = assertFailure(
     await client.callTool({ name: "kita_get_meal_balance", arguments: { meal_account_ref: annaRef } }),
   );
-  assert.equal(missingRef.code, "not_found");
+  assert.equal(missingRef.code, "upstream_unavailable");
   assert.match(missingRef.message, /unknown/i);
 
   // The last link is removed: the old reference is answered as stale, not as
@@ -848,7 +897,7 @@ test("kita_get_meal_balance keeps an unreported account unknown, a removed link 
   state.kinder = profile(ANNA);
   state.mealAccounts = [ACCOUNTS[0], { ...ACCOUNTS[0] }];
   const ambiguous = assertFailure(await client.callTool({ name: "kita_get_meal_balance", arguments: {} }));
-  assert.equal(ambiguous.code, "invalid_input");
+  assert.equal(ambiguous.code, "upstream_schema_changed");
 });
 
 test("meal tools reject unknown arguments without touching the upstream", async (t) => {

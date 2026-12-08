@@ -55,7 +55,13 @@ export type MealDayStatus = "active" | "cancelled" | "no_booking" | "no_offer" |
 
 /** Failures of the meal operations. Messages never name raw ids or upstream text. */
 export class MealServiceError extends Error {
-  readonly reason: "malformed" | "not-visible" | "profile-changed" | "module-unavailable";
+  readonly reason:
+    | "malformed"
+    | "not-visible"
+    | "profile-changed"
+    | "module-unavailable"
+    | "upstream-schema"
+    | "upstream-unavailable";
   readonly nextAction: string;
 
   constructor(
@@ -74,6 +80,10 @@ export class MealServiceError extends Error {
         "profile-changed": "Call the tool again for fresh data and references.",
         "module-unavailable":
           "Check the KitaPlus app; the meal module may not be enabled for this profile.",
+        "upstream-schema":
+          "Retry once; if the source keeps reporting a duplicated listing, report it.",
+        "upstream-unavailable":
+          "Retry the call later; a linked account that is not reported stays unknown.",
       }[reason];
   }
 }
@@ -301,14 +311,13 @@ export class MealService {
    * Verpflegungskonto balances of the current profile. Accounts are associated
    * through the verified parent `verpflegungskontoId` links, including
    * multi-child and shared-account cases. Exactly one account is resolved: the
-   * requested reference or, when unambiguous, the only eligible account. With
-   * several eligible accounts and no reference the tool lists the choices
-   * without balances. A supplied reference is answered before any generic
+   * requested reference, or the single account only when exactly one account
+   * is linked and verified; otherwise the choices are listed without balances.
+   * A linked id reported more than once is unconditionally rejected as source
+   * ambiguity; a linked account that is not reported stays unknown, never
+   * proof of inactivity. A supplied reference is answered before any generic
    * empty-subject rejection, so a stale reference is never silently resolved
-   * to another account and stays answerable even after the last link was
-   * removed. An empty subject list is classified honestly: an explicitly
-   * inactive linked account stays module-unavailable, a duplicated listing is
-   * a schema issue, and an unreported linked account stays unknown.
+   * to another account.
    */
   async getMealBalance(request: GetMealBalanceRequest = {}): Promise<GetMealBalanceResult> {
     const { accountId, profile } = await this.#authorizedProfile();
@@ -327,37 +336,23 @@ export class MealService {
 
     const selected = request.mealAccountRef
       ? this.#selectAccountByRef(accountId, subjects, links, listedAccounts, request.mealAccountRef)
-      : subjects.length === 1
+      : links.size === 1 && subjects.length === 1
         ? (subjects[0] ?? null)
         : null;
 
     if (!request.mealAccountRef && subjects.length === 0) {
-      // One status check over the linked rows explains the empty subject list:
-      // a duplicated row is a schema issue, an explicitly inactive row keeps
-      // the module-unavailable answer, and a missing row stays unknown —
-      // absence of a row is never read as inactivity.
-      let ambiguous = 0;
-      let inactive = 0;
-      for (const linkedId of links.keys()) {
-        const rows = listedAccounts.filter((entry) => entry.id === linkedId);
-        if (rows.length > 1) ambiguous += 1;
-        else if (rows[0]?.isActive === false) inactive += 1;
-      }
-      if (ambiguous > 0) {
+      // Unknown evidence takes precedence: while a linked account is missing
+      // from the listing the answer stays unknown, and only when every linked
+      // row is reported and explicitly inactive is the module unavailable.
+      if ([...links.keys()].some((linkedId) => !listedAccounts.some((entry) => entry.id === linkedId))) {
         throw new MealServiceError(
-          "malformed",
-          "The meal account listing reported a linked account more than once; the account data is ambiguous.",
-        );
-      }
-      if (inactive > 0) {
-        throw new MealServiceError(
-          "module-unavailable",
-          "No enabled meal account is listed for this parent profile.",
+          "upstream-unavailable",
+          "KitaPlus did not report an eligible meal account for this parent profile; the linked accounts stay unknown.",
         );
       }
       throw new MealServiceError(
-        "not-visible",
-        "KitaPlus did not report an eligible meal account for this parent profile; the linked accounts stay unknown.",
+        "module-unavailable",
+        "No enabled meal account is listed for this parent profile.",
       );
     }
 
@@ -452,14 +447,15 @@ export class MealService {
    * Children of the parsed `kinder[]` list with verified non-guest evidence,
    * an active meal module, a matching parent account and an external id. The
    * reference binds the exact tuple of internal id, external id, parent
-   * account and facility; a child whose tuple is duplicated stays out instead
-   * of offering an ambiguous binding. PWA gastkinder never appear in this
-   * list; an explicit `istGast: true` and an explicit `vppActive: false`
-   * exclude an entry. Unknown flags are kept: a generic rejection is not
-   * inactive.
+   * account and facility; a child reported with an identical tuple is source
+   * ambiguity and the call is rejected instead of silently dropping it. PWA
+   * gastkinder never appear in this list; an explicit `istGast: true` and an
+   * explicit `vppActive: false` exclude an entry. Unknown flags are kept: a
+   * generic rejection is not inactive.
    */
   #verifiedChildren(accountId: number, profile: FacilitiesAndChildren): VerifiedChild[] {
     const verified: VerifiedChild[] = [];
+    const refs = new Set<string>();
     for (const child of profile.children) {
       if (child.raw.istGast === true) continue;
       if (child.vppActive === false) continue;
@@ -472,16 +468,26 @@ export class MealService {
         (entry) => entry.id === parentAccountId && entry.facilityId === child.facilityId,
       );
       if (!parent) continue;
+      const ref = this.#childRef(accountId, child, externalId, parentAccountId);
+      // The reference binds the exact tuple: a duplicated tuple makes the
+      // source ambiguous, so it is rejected rather than guessed or dropped.
+      if (refs.has(ref)) {
+        throw new MealServiceError(
+          "upstream-schema",
+          "KitaPlus reported the same child more than once; the child data is ambiguous.",
+        );
+      }
+      refs.add(ref);
       verified.push({
         child,
         externalId,
         parentAccountId,
-        ref: this.#childRef(accountId, child, externalId, parentAccountId),
+        ref,
         label: child.firstName,
         facilityName: this.#facilityName(profile, child.facilityId),
       });
     }
-    return uniqueRefs(verified);
+    return verified;
   }
 
   /**
@@ -519,9 +525,20 @@ export class MealService {
     links: Map<number, { parent: ParentAccountSummary; childNames: string[] }>,
   ): VerifiedAccount[] {
     const subjects: VerifiedAccount[] = [];
+    const seen = new Set<number>();
     for (const account of accounts) {
       const link = links.get(account.id);
       if (!link) continue;
+      // A linked id reported more than once is source ambiguity even when the
+      // rows disagree on amount or activity; it is rejected, never resolved or
+      // silently dropped, so the check runs before the inactive exclusion.
+      if (seen.has(account.id)) {
+        throw new MealServiceError(
+          "upstream-schema",
+          "KitaPlus reported a linked meal account more than once; the account data is ambiguous.",
+        );
+      }
+      seen.add(account.id);
       if (account.isActive === false) continue;
       subjects.push({
         account,
@@ -530,9 +547,7 @@ export class MealService {
         childNames: link.childNames,
       });
     }
-    // A duplicated listed id would bind one reference to two accounts; the
-    // ambiguous binding is rejected instead of resolved arbitrarily.
-    return uniqueRefs(subjects);
+    return subjects;
   }
 
   #facilityName(
@@ -614,7 +629,7 @@ export class MealService {
         );
       }
       throw new MealServiceError(
-        "not-visible",
+        "upstream-unavailable",
         "The referenced meal account is no longer reported by KitaPlus; its state stays unknown.",
       );
     }
@@ -632,8 +647,8 @@ export class MealService {
    * Re-verify the selected child with the same criteria as the initial
    * enumeration: the exact tuple bound to the reference must still match one
    * authorized child. A changed external id, parent, facility, a guest or
-   * VPP-inactive flag fails closed; an ambiguous duplicate binding is already
-   * dropped by the verified enumeration, so a single match check suffices.
+   * VPP-inactive flag fails closed; a duplicated tuple is already rejected by
+   * the verified enumeration, so a single match check suffices.
    */
   async #revalidateSelectedChild(accountId: number, ref: string): Promise<void> {
     const { profile } = await this.#authorizedProfile(accountId);
@@ -834,18 +849,6 @@ function enumerateDays(fromMs: number, toMs: number): string[] {
     dates.push(new Date(ms).toISOString().slice(0, 10));
   }
   return dates;
-}
-
-/**
- * Drop entries whose reference is bound to more than one candidate: an
- * ambiguous binding is rejected instead of resolved arbitrarily.
- */
-function uniqueRefs<T extends { ref: string }>(entries: T[]): T[] {
-  const counts = new Map<string, number>();
-  for (const entry of entries) {
-    counts.set(entry.ref, (counts.get(entry.ref) ?? 0) + 1);
-  }
-  return entries.filter((entry) => counts.get(entry.ref) === 1);
 }
 
 const DECIMAL_PATTERN = /^-?\d+(?:\.\d+)?$/;

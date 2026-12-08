@@ -570,6 +570,10 @@ export function mapToolError(error: unknown): ToolFailure {
         return toolFailure("not_found", error.message, error.nextAction);
       case "module-unavailable":
         return toolFailure("module_unavailable", error.message, error.nextAction);
+      case "upstream-schema":
+        return toolFailure("upstream_schema_changed", error.message, error.nextAction);
+      case "upstream-unavailable":
+        return toolFailure("upstream_unavailable", error.message, error.nextAction);
     }
   }
   if (error instanceof KitaPlusError) {
