@@ -1,0 +1,1150 @@
+/**
+ * Meal booking service: the single-date, single-child meal-order workflow
+ * bound to the F2 approval ledger. It is an isolated service on purpose — no
+ * MCP tool is registered here; a later adapter only maps this interface onto
+ * tools.
+ *
+ * Read steps use only the reviewed client calls `getAccountId`,
+ * `getFacilitiesAndChildren`, `listAbsenceReports` and `getMealOrderData`.
+ * The write goes through the client's verified `prepareMealOrder`/
+ * `sendMealOrder` contract, whose one-shot sender is never retried, replayed
+ * or refreshed after dispatch. The internal ledger child key is the exact
+ * shared F3 key (`deriveChildReferenceKey`/`childLedgerReference`), so an
+ * absence and a meal booking for the same verified parent/child/facility
+ * overlap in the ledger even though their public child references live in
+ * distinct namespaces. Public references of this service use their own key
+ * namespace.
+ *
+ * No write happens on an existing active meal (reported directly instead),
+ * an unverified cancellation, unclear eligibility, an unclear required
+ * variant, or an active or unverifiable overlapping absence. The typed
+ * client contract carries no deadline field, so a facility deadline can only
+ * surface as the client's definite `rejected` send outcome; nothing here
+ * guesses a deadline, a currency or a price. The price is displayed exactly
+ * as the decimal string KitaPlus sent. Results and errors never carry raw
+ * ids, payloads, tokens or upstream free text.
+ */
+
+import { createHash, createHmac, hkdfSync } from "node:crypto";
+import { InvalidInputError, KitaPlusConfigError, ReauthRequiredError } from "kitaplus-client";
+import type {
+  AbsenceReport,
+  ChildSummary,
+  FacilitiesAndChildren,
+  KitaPlusClient,
+  MealDay,
+  MealOrderData,
+  MealOrderPreview,
+  MealOrderSendResult,
+  MealType,
+  MealVariant,
+} from "kitaplus-client";
+import { ApprovalError, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
+import { childLedgerReference, deriveChildReferenceKey } from "./absence-service.js";
+
+/** All local days are resolved in this timezone; the workflow is date-only. */
+export const MEAL_BOOKING_TIMEZONE = "Europe/Berlin";
+/** The ledger operation kind of this workflow. */
+export const MEAL_BOOKING_OPERATION = "meal-booking";
+
+/** Failures of the meal-booking operations. Messages never name raw ids or upstream text. */
+export class MealBookingServiceError extends Error {
+  readonly reason:
+    | "malformed"
+    | "invalid-date"
+    | "not-visible"
+    | "ambiguous-profile"
+    | "profile-changed"
+    | "child-not-bookable"
+    | "absence-blocked"
+    | "absence-unclear"
+    | "offer-unclear"
+    | "no-offer"
+    | "variant-unknown"
+    | "identity-not-proven"
+    | "effect-changed"
+    | "blocked";
+
+  constructor(reason: MealBookingServiceError["reason"], message: string) {
+    super(message);
+    this.name = "MealBookingServiceError";
+    this.reason = reason;
+  }
+}
+
+export interface MealBookingServiceOptions {
+  /** Installation key (at least 32 bytes) that binds the opaque references. */
+  installationKey: Buffer | Uint8Array | string;
+  /** Injectable clock; defaults to `Date.now`. Only used for the local-today bound. */
+  now?: () => number;
+}
+
+export interface PrepareMealBookingRequest {
+  /** The single local booking day, `YYYY-MM-DD`; today or later in Europe/Berlin. */
+  date: string;
+  /** Opaque child reference; required when several bookable children are visible. */
+  childRef?: string;
+  /** Opaque variant reference offered by a `variant-choice-required` result. */
+  variantRef?: string;
+}
+
+export interface MealBookingChildChoice {
+  child_ref: string;
+  label: string | null;
+  facilityName: string | null;
+}
+
+export interface MealBookingVariantChoice {
+  variant_ref: string;
+  label: string | null;
+  mealTypeName: string | null;
+  /** Exact price as the decimal string KitaPlus sent, e.g. `"3.85"`. No currency is inferred. */
+  price: string;
+}
+
+export interface MealBookingPreview {
+  childLabel: string | null;
+  facilityName: string | null;
+  date: string;
+  mealTypeName: string | null;
+  variantName: string | null;
+  /** Exact price as the decimal string KitaPlus sent, e.g. `"3.85"`. No currency is inferred. */
+  price: string;
+  /** True when a proven cancelled prior booking is reordered with its id. */
+  reordersCancelledPrior: boolean;
+}
+
+export type PrepareMealBookingResult =
+  /** Several bookable children are visible and no reference was given; the adapter must ask. */
+  | { kind: "child-choice-required"; children: MealBookingChildChoice[] }
+  /** Several orderable variants exist and none was chosen; the adapter must ask. */
+  | { kind: "variant-choice-required"; date: string; variants: MealBookingVariantChoice[] }
+  /** An active meal booking for the day is proven; it is reported directly, never overwritten. */
+  | {
+      kind: "already-booked";
+      existing: { date: string; mealTypeName: string | null; variantName: string | null; price: string | null };
+    }
+  /** A new, human-approved proposal for exactly one send; `actionRef` is the ledger ref. */
+  | {
+      kind: "prepared";
+      actionRef: string;
+      expiresAt: number;
+      preview: MealBookingPreview;
+    };
+
+export interface SubmitMealBookingRequest {
+  /** The `actionRef` of a prepared proposal. */
+  actionRef: string;
+  /** The authenticated parent account id of the submitting path. */
+  accountId: number;
+}
+
+export type SubmitMealBookingResult =
+  /** Sent and proven by readback with the exact child, day, variant and an active order. */
+  | { kind: "submitted"; summary: string }
+  /** The fresh recheck proved an active booking for the day; nothing was sent. */
+  | { kind: "already-booked"; summary: string }
+  /**
+   * The send was refused before any POST (KitaPlus rejected it, a newer
+   * confirmed overlapping order made the stale proposal unwritable, or a
+   * changed absence blocked it); nothing is pending.
+   */
+  | { kind: "rejected"; summary: string }
+  /**
+   * The facility requires a PIN. Documented as definitely unwritten; the
+   * parent app must finish the case. A second POST is never attempted.
+   */
+  | { kind: "parent-app-required"; requirement: "pin"; summary: string }
+  /**
+   * Timeout, contradictory or incomplete response/readback. The proposal
+   * stays persisted and blocking; never make a second attempt while this
+   * could have applied.
+   */
+  | { kind: "uncertain"; summary: string }
+  /** Another claim already holds this proposal; this call sent nothing. */
+  | { kind: "blocked"; reason: "already-claimed"; summary: string };
+
+interface MealBookingChild {
+  child: ChildSummary;
+  externalId: number;
+  parentAccountId: number;
+  /** The public reference of this service's own namespace. */
+  ref: string;
+  /** The shared internal ledger child key, identical to the F3 absence key. */
+  ledgerRef: string;
+  /** An explicitly inactive meal module is not bookable; unknown stays allowed. */
+  bookable: boolean;
+  label: string | null;
+  facilityName: string | null;
+}
+
+/** The immutable, normalized effect of one meal-order send. */
+interface MealBookingEffect {
+  kind: typeof MEAL_BOOKING_OPERATION;
+  childId: number;
+  facilityId: number | null;
+  parentAccountId: number;
+  date: string;
+  mealTypeId: number | null;
+  mealTypeName: string | null;
+  variantId: number;
+  variantName: string | null;
+  /** Exact decimal string as KitaPlus sent it; no currency. */
+  price: string;
+  /** `cancelled-prior` only with a proven cancelled booking carrying its id. */
+  bookingEvidence: "first" | "cancelled-prior";
+}
+
+/** An explicitly orderable, priced, addressable variant of one day. */
+interface OfferEntry {
+  mealType: MealType;
+  variant: MealVariant;
+  variantId: number;
+  price: string;
+}
+
+const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const REFERENCE_PATTERN = /^[0-9a-f]{64}$/;
+const KEY_BYTES = 32;
+const MIN_KEY_BYTES = 32;
+const HKDF_SALT = "kitaplus-meal-booking-service/v1";
+
+export class MealBookingService {
+  readonly #client: KitaPlusClient;
+  readonly #ledger: ApprovalLedger;
+  readonly #now: () => number;
+  /** This service's public-reference key; distinct from the shared ledger key. */
+  readonly #publicKey: Buffer;
+  /** The exact shared F3 ledger key; identical for the same verified tuple. */
+  readonly #ledgerKey: Buffer;
+
+  constructor(client: KitaPlusClient, ledger: ApprovalLedger, options: MealBookingServiceOptions) {
+    this.#client = client;
+    this.#ledger = ledger;
+    this.#now = options.now ?? (() => Date.now());
+    const master = parseInstallationKey(options.installationKey);
+    this.#publicKey = Buffer.from(
+      hkdfSync("sha256", master, HKDF_SALT, "meal-booking-reference-binding", KEY_BYTES),
+    );
+    this.#ledgerKey = deriveChildReferenceKey(options.installationKey);
+  }
+
+  /**
+   * Validates the single day, proves the authorized child scope, refuses an
+   * active or unverifiable overlapping absence, reads the current offers and
+   * stores a short-lived approval proposal for exactly one send when the case
+   * is executable.
+   *
+   * Returned instead of a proposal: an existing active booking for the day
+   * (`already-booked`), several orderable variants without a choice
+   * (`variant-choice-required`) or several bookable children without a
+   * reference (`child-choice-required`). Refused before any proposal: an
+   * active or unverifiable overlapping absence, unclear offers or eligibility,
+   * an unverified cancellation, a day without offers and an unknown variant
+   * reference. The price is stored for the human approval display exactly as
+   * the decimal string KitaPlus sent; no currency is inferred.
+   */
+  async prepareMealBooking(request: PrepareMealBookingRequest): Promise<PrepareMealBookingResult> {
+    const date = this.#strictDate(request.date);
+
+    const { accountId, profile } = await this.#authorizedProfile();
+    const children = this.#verifiedChildren(accountId, profile);
+    const bookable = children.filter((entry) => entry.bookable);
+
+    let selected: MealBookingChild;
+    if (request.childRef === undefined) {
+      if (bookable.length === 0) {
+        throw new MealBookingServiceError(
+          "not-visible",
+          "No child with an active meal module is visible in this parent profile.",
+        );
+      }
+      if (bookable.length > 1) {
+        return {
+          kind: "child-choice-required",
+          children: bookable.map((entry) => ({
+            child_ref: entry.ref,
+            label: entry.label,
+            facilityName: entry.facilityName,
+          })),
+        };
+      }
+      selected = bookable[0] as MealBookingChild;
+    } else {
+      selected = this.#selectChild(children, request.childRef);
+      if (!selected.bookable) {
+        throw new MealBookingServiceError(
+          "child-not-bookable",
+          "The referenced child has no active meal module; no meal can be booked for it.",
+        );
+      }
+    }
+
+    const absence = await this.#absenceConflict(selected.child.id, date);
+    if (absence === "blocked") {
+      throw new MealBookingServiceError(
+        "absence-blocked",
+        "An absence report already covers this day; manage the absence in the parent app before any meal order.",
+      );
+    }
+    if (absence === "unclear") {
+      throw new MealBookingServiceError(
+        "absence-unclear",
+        "An absence report for this child cannot be verified; the meal booking is blocked.",
+      );
+    }
+
+    const scan = await this.#scanDay(selected, date);
+    if (scan.kind === "unclear") {
+      throw new MealBookingServiceError(
+        "offer-unclear",
+        "The offers or booking states of the day cannot be verified; the booking is blocked.",
+      );
+    }
+    if (scan.kind === "no-offer") {
+      throw new MealBookingServiceError("no-offer", "The day carries no meal offers.");
+    }
+    if (scan.active.length === 1) {
+      const active = scan.active[0] as { mealType: MealType; variant: MealVariant };
+      return {
+        kind: "already-booked",
+        existing: {
+          date,
+          mealTypeName: active.mealType.name,
+          variantName: active.variant.name,
+          price: active.variant.price,
+        },
+      };
+    }
+    if (scan.active.length > 1) {
+      throw new MealBookingServiceError(
+        "offer-unclear",
+        "The day reports more than one active meal booking; the situation is contradictory.",
+      );
+    }
+    if (scan.offers.length === 0) {
+      if (scan.unknownEligibility) {
+        throw new MealBookingServiceError(
+          "offer-unclear",
+          "The eligibility of the day's variants is not explicitly stated; the booking is blocked.",
+        );
+      }
+      throw new MealBookingServiceError("no-offer", "No variant of the day is explicitly orderable.");
+    }
+
+    const offer = this.#selectOffer(accountId, selected, date, scan.offers, request.variantRef);
+    if (!offer) {
+      return {
+        kind: "variant-choice-required",
+        date,
+        variants: scan.offers.map((entry) => ({
+          variant_ref: this.#variantRef(accountId, selected, date, entry.variantId),
+          label: entry.variant.name,
+          mealTypeName: entry.mealType.name,
+          price: entry.price,
+        })),
+      };
+    }
+
+    const effect: MealBookingEffect = {
+      kind: MEAL_BOOKING_OPERATION,
+      childId: selected.child.id,
+      facilityId: selected.child.facilityId,
+      parentAccountId: selected.parentAccountId,
+      date,
+      mealTypeId: offer.mealType.id,
+      mealTypeName: offer.mealType.name,
+      variantId: offer.variantId,
+      variantName: offer.variant.name,
+      price: offer.price,
+      bookingEvidence: offer.variant.bookingState === "booked" ? "cancelled-prior" : "first",
+    };
+    const basis = this.#basisHash(accountId, selected, effect);
+
+    const proposal = this.#ledger.prepare({
+      accountId,
+      childRef: selected.ledgerRef,
+      childName: selected.label ?? "Kind",
+      operation: MEAL_BOOKING_OPERATION,
+      fromDay: date,
+      toDay: date,
+      effect: { ...effect },
+      effectBasisHash: basis,
+      cost: effect.price,
+      sideEffects: [],
+    });
+
+    return {
+      kind: "prepared",
+      actionRef: proposal.ref,
+      expiresAt: proposal.expiresAt,
+      preview: {
+        childLabel: selected.label,
+        facilityName: selected.facilityName,
+        date,
+        mealTypeName: effect.mealTypeName,
+        variantName: effect.variantName,
+        price: effect.price,
+        reordersCancelledPrior: effect.bookingEvidence === "cancelled-prior",
+      },
+    };
+  }
+
+  /**
+   * Sends exactly one prepared, human-approved meal booking after the
+   * ledger's atomic one-shot claim. The same authenticated account as the
+   * proposal is required; an unknown, foreign-operation or foreign-account
+   * reference all answer with one identical refusal that reveals neither
+   * existence, state nor operation kind — and status lookups and the
+   * operation type become visible only after that ownership gate. After the
+   * claim a newer confirmed overlapping operation for the same account and
+   * child — including a confirmed absence through the shared ledger key —
+   * rejects this stale proposal, the authoritative child scope, the absence
+   * conflict and the offers are read again, and only then does the client's
+   * verified one-shot sender rebuild every preview fact from fresh reads and
+   * dispatch exactly once with the approved account. Every refusal before
+   * the POST is a definite refusal, never an uncertain outcome. The outcome
+   * is only confirmed by a readback that proves the exact child, day, variant
+   * and an active order. Timeout, contradictory or incomplete answers stay
+   * uncertain and blocking; no second attempt is ever made while an uncertain
+   * operation could have applied.
+   */
+  async submitMealBooking(request: SubmitMealBookingRequest): Promise<SubmitMealBookingResult> {
+    if (!Number.isInteger(request.accountId) || request.accountId <= 0) {
+      throw new MealBookingServiceError("malformed", "accountId must be a positive integer.");
+    }
+
+    // The authenticated account and the claimed account must be the same one;
+    // this gate runs before anything about the proposal is used or disclosed.
+    const account = await this.#client.getAccountId();
+    if (account.id !== request.accountId) {
+      throw new MealBookingServiceError(
+        "identity-not-proven",
+        "The authenticated account does not match the submitting account; nothing was sent.",
+      );
+    }
+
+    // One identical refusal for an unknown reference, a reference of another
+    // operation and a reference of another account: the answer never separates
+    // existence, state or operation kind of a row.
+    const proposal = this.#ledger.get(request.actionRef);
+    if (
+      !proposal ||
+      proposal.operation !== MEAL_BOOKING_OPERATION ||
+      proposal.accountId !== String(request.accountId)
+    ) {
+      throw this.#blocked(
+        "Zu dieser Auftragsreferenz ist kein freigegebener Essensauftrag dieses Kontos gespeichert.",
+      );
+    }
+
+    const effect = mealBookingEffect(proposal);
+
+    // A repeated submit of an already confirmed order delivers the stored
+    // state after a fresh readback instead of sending anything again.
+    if (proposal.status === "confirmed") {
+      return this.#confirmedReplay(proposal, effect, account.id);
+    }
+
+    if (proposal.status !== "approved") {
+      // Not approved (or already claimed, denied, uncertain or finalized):
+      // the ledger's own gate answers definitively; no recheck, no dispatch.
+      let gate;
+      try {
+        gate = this.#ledger.claim(proposal.ref, {
+          accountId: request.accountId,
+          effectBasisHash: proposal.effectBasisHash,
+        });
+      } catch (error) {
+        throw this.#wrapApproval(error);
+      }
+      if (gate.outcome === "in-progress") {
+        return {
+          kind: "blocked",
+          reason: "already-claimed",
+          summary: "This proposal is already claimed for sending; no second submission was attempted.",
+        };
+      }
+      // Unreachable for non-approved rows; answer conservatively without sending.
+      throw this.#blocked("Der Auftrag kann nicht sicher übermittelt werden; es wurde nichts gesendet.");
+    }
+
+    // Fresh recheck of child scope, absence conflict and offers before the
+    // claim, then the atomic one-shot claim with the fresh basis so a changed
+    // situation (including a price or offer change) rejects the proposal as
+    // stale. A pre-claim abort never finalizes the row: it stays `approved`,
+    // but its stored basis no longer matches, so it can never be claimed again.
+    const rechecked = await this.#preClaimRecheck(proposal, effect, account.id);
+    if (rechecked.kind === "already-booked") {
+      return { kind: "already-booked", summary: rechecked.summary };
+    }
+
+    let claimed;
+    try {
+      claimed = this.#ledger.claim(proposal.ref, {
+        accountId: request.accountId,
+        effectBasisHash: rechecked.basis,
+      });
+    } catch (error) {
+      throw this.#wrapApproval(error);
+    }
+    if (claimed.outcome === "in-progress") {
+      return {
+        kind: "blocked",
+        reason: "already-claimed",
+        summary: "This proposal is already claimed for sending; no second submission was attempted.",
+      };
+    }
+
+    // A newer confirmed overlapping operation for the same account and child —
+    // an absence included, through the shared ledger key — makes this stale
+    // proposal definitely unwritable even while a stale read still hides the
+    // confirmed order; older confirmed rows never block.
+    if (this.#ledger.hasNewerConfirmedOverlap(claimed.proposal)) {
+      this.#ledger.finalize(claimed.proposal.ref, "rejected");
+      return {
+        kind: "rejected",
+        summary:
+          "A newer overlapping confirmed order for this child already exists; this proposal is stale and nothing was sent.",
+      };
+    }
+
+    // The claim is held and the single POST has not begun. The absence
+    // conflict is read again: a conflict found here is definitely unwritten,
+    // so the proposal is finalized as rejected and the call ends with a
+    // definite refusal. `uncertain` stays reserved for outcomes that cannot
+    // safely be known after the POST began.
+    try {
+      const absence = await this.#absenceConflict(effect.childId, effect.date);
+      if (absence === "blocked") {
+        throw new MealBookingServiceError(
+          "absence-blocked",
+          "An absence report appeared for this day; the order is blocked and nothing was sent.",
+        );
+      }
+      if (absence === "unclear") {
+        throw new MealBookingServiceError(
+          "absence-unclear",
+          "The absence situation became unverifiable; the order is blocked and nothing was sent.",
+        );
+      }
+    } catch (error) {
+      this.#ledger.finalize(claimed.proposal.ref, "rejected");
+      throw error;
+    }
+
+    return this.#dispatchOnce(claimed.proposal, effect, rechecked.selected, account.id);
+  }
+
+  // -----------------------------------------------------------------------
+  // Authorization and child scope (shared tuple, two reference namespaces)
+  // -----------------------------------------------------------------------
+
+  async #authorizedProfile(): Promise<{ accountId: number; profile: FacilitiesAndChildren }> {
+    const before = await this.#client.getAccountId();
+    const profile = await this.#client.getFacilitiesAndChildren();
+    const account = await this.#client.getAccountId();
+    if (before.id !== account.id) {
+      throw new MealBookingServiceError(
+        "profile-changed",
+        "The parent profile changed while the meal data was read.",
+      );
+    }
+    return { accountId: account.id, profile };
+  }
+
+  /**
+   * Children of the parsed `kinder[]` list with verified non-guest evidence
+   * and a matching parent account link, exactly as in the absence service.
+   * Each entry carries both the public reference of this service and the
+   * shared internal ledger key. A child with an explicitly inactive meal
+   * module stays listed but is not bookable. Duplicated identity tuples are
+   * source ambiguity and reject the call instead of guessing.
+   */
+  #verifiedChildren(accountId: number, profile: FacilitiesAndChildren): MealBookingChild[] {
+    const verified: MealBookingChild[] = [];
+    const refs = new Set<string>();
+    for (const child of profile.children) {
+      if (child.raw.istGast === true) continue;
+      const externalId = positiveInteger(child.raw.idExtern);
+      if (externalId === null) continue;
+      const parentAccountId = child.parentAccountId;
+      if (parentAccountId === null) continue;
+      const parent = profile.parentAccounts.find(
+        (entry) => entry.id === parentAccountId && entry.facilityId === child.facilityId,
+      );
+      if (!parent) continue;
+      const ledgerRef = childLedgerReference(this.#ledgerKey, {
+        accountId,
+        childId: child.id,
+        externalId,
+        parentAccountId,
+        facilityId: child.facilityId,
+      });
+      if (refs.has(ledgerRef)) {
+        throw new MealBookingServiceError(
+          "ambiguous-profile",
+          "KitaPlus reported the same child more than once; the child data is ambiguous.",
+        );
+      }
+      refs.add(ledgerRef);
+      verified.push({
+        child,
+        externalId,
+        parentAccountId,
+        ref: this.#childRef(accountId, child, externalId, parentAccountId),
+        ledgerRef,
+        bookable: child.vppActive !== false,
+        label: child.firstName,
+        facilityName: this.#facilityName(profile, child.facilityId),
+      });
+    }
+    return verified;
+  }
+
+  #selectChild(children: MealBookingChild[], supplied: string): MealBookingChild {
+    this.#assertReferenceFormat(supplied, "child");
+    const match = children.find((entry) => entry.ref === supplied);
+    if (!match) {
+      throw new MealBookingServiceError(
+        "not-visible",
+        "The referenced child is no longer visible in this parent profile.",
+      );
+    }
+    return match;
+  }
+
+  #facilityName(profile: FacilitiesAndChildren, facilityId: number | null): string | null {
+    if (facilityId === null) return null;
+    return profile.facilities.find((facility) => facility.id === facilityId)?.name ?? null;
+  }
+
+  #childRef(accountId: number, child: ChildSummary, externalId: number, parentAccountId: number): string {
+    return this.#publicRef(
+      `meal-booking-refs/v1|child|${accountId}|${child.id}|${externalId}|${parentAccountId}|${child.facilityId ?? "none"}`,
+    );
+  }
+
+  #variantRef(accountId: number, selected: MealBookingChild, date: string, variantId: number): string {
+    return this.#publicRef(
+      `meal-booking-refs/v1|variant|${accountId}|${selected.child.id}|${selected.externalId}|${selected.parentAccountId}|${date}|${variantId}`,
+    );
+  }
+
+  #publicRef(domain: string): string {
+    return createHmac("sha256", this.#publicKey).update(domain, "utf8").digest("hex");
+  }
+
+  #assertReferenceFormat(supplied: string, kind: "child" | "variant"): void {
+    if (typeof supplied !== "string" || !REFERENCE_PATTERN.test(supplied)) {
+      throw new MealBookingServiceError(
+        "malformed",
+        `The ${kind} reference is not a valid opaque reference.`,
+      );
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Absence conflict and day offers
+  // -----------------------------------------------------------------------
+
+  /**
+   * An absence report of this child that covers the day blocks the order;
+   * a report of this child without parsed dates or status could overlap
+   * anything and stays unverifiable. Non-overlapping reports are irrelevant.
+   */
+  async #absenceConflict(childId: number, date: string): Promise<"clear" | "blocked" | "unclear"> {
+    const { reports } = await this.#client.listAbsenceReports();
+    let blocked = false;
+    for (const report of reports) {
+      if (report.childId !== childId) continue;
+      if (report.startDate === null || report.endDate === null || report.status === null) {
+        return "unclear";
+      }
+      if (report.startDate <= date && report.endDate >= date) {
+        blocked = true;
+      }
+    }
+    return blocked ? "blocked" : "clear";
+  }
+
+  /**
+   * Reads the single day and classifies it: unclear whenever a day row, a
+   * coverage list, a booking state or a cancellation is missing, duplicated
+   * or unverifiable; no-offer for an explicitly empty day; otherwise the
+   * proven active bookings and the explicitly orderable, priced variants.
+   */
+  async #scanDay(selected: MealBookingChild, date: string): Promise<DayScan> {
+    const order = await this.#client.getMealOrderData({
+      childId: selected.child.id,
+      childExternalId: selected.externalId,
+      parentAccountId: selected.parentAccountId,
+      from: date,
+      to: date,
+    });
+    return this.#classifyDay(order.days, date);
+  }
+
+  #classifyDay(days: MealDay[], date: string): DayScan {
+    const rows = days.filter((day) => day.date === date);
+    // A missing, duplicated or undated day is never proof of anything.
+    if (rows.length !== 1) return { kind: "unclear" };
+    const day = rows[0];
+    if (!day || day.mealTypes === null) return { kind: "unclear" };
+    if (day.mealTypes.length === 0) return { kind: "no-offer" };
+    const active: { mealType: MealType; variant: MealVariant }[] = [];
+    const offers: OfferEntry[] = [];
+    let unknownEligibility = false;
+    for (const mealType of day.mealTypes) {
+      if (mealType.variants === null) return { kind: "unclear" };
+      for (const variant of mealType.variants) {
+        if (variant.bookingState === "unknown") return { kind: "unclear" };
+        if (variant.bookingState === "booked") {
+          const booking = variant.booking;
+          // Only a proven cancellation (`istAbbestellt === true`) proceeds;
+          // a missing or unclear cancellation flag is never permission.
+          if (booking === null || booking.isCancelled === null) return { kind: "unclear" };
+          if (booking.isCancelled === false) active.push({ mealType, variant });
+        }
+        // The client's send contract proves both levels; a variant is only
+        // offered when the meal type and the variant are explicitly orderable.
+        if (variant.isOrderable === true && mealType.isOrderable === true) {
+          // An orderable variant without a usable id or exact price cannot be
+          // addressed or shown for approval; that is unclear, not permission.
+          if (variant.id === null || variant.price === null) return { kind: "unclear" };
+          offers.push({ mealType, variant, variantId: variant.id, price: variant.price });
+        } else if (variant.isOrderable === null || mealType.isOrderable === null) {
+          unknownEligibility = true;
+        }
+      }
+    }
+    return { kind: "scanned", active, offers, unknownEligibility };
+  }
+
+  #selectOffer(
+    accountId: number,
+    selected: MealBookingChild,
+    date: string,
+    offers: OfferEntry[],
+    supplied: string | undefined,
+  ): OfferEntry | null {
+    if (supplied === undefined) {
+      return offers.length === 1 ? (offers[0] as OfferEntry) : null;
+    }
+    this.#assertReferenceFormat(supplied, "variant");
+    const match = offers.find((entry) => this.#variantRef(accountId, selected, date, entry.variantId) === supplied);
+    if (!match) {
+      throw new MealBookingServiceError(
+        "variant-unknown",
+        "The referenced variant is no longer offered or not explicitly orderable; prepare the booking again.",
+      );
+    }
+    return match;
+  }
+
+  // -----------------------------------------------------------------------
+  // Claim recheck, basis hash and the single dispatch
+  // -----------------------------------------------------------------------
+
+  /**
+   * The authoritative recheck before the claim: it re-runs the child scope,
+   * the absence conflict and the day offers and revalidates the stored effect
+   * against the freshly verified child. An active booking found here ends the
+   * call with a direct report; every other refusal is definite and nothing
+   * was sent.
+   */
+  async #preClaimRecheck(
+    proposal: ApprovalProposal,
+    effect: MealBookingEffect,
+    accountId: number,
+  ): Promise<{ kind: "already-booked"; summary: string } | { kind: "clear"; selected: MealBookingChild; basis: string }> {
+    const children = this.#verifiedChildren(accountId, await this.#client.getFacilitiesAndChildren());
+    const selected = children.find((entry) => entry.ledgerRef === proposal.childRef);
+    if (!selected) {
+      throw new MealBookingServiceError(
+        "profile-changed",
+        "The selected child is no longer visible or bookable in this parent profile.",
+      );
+    }
+    if (
+      effect.childId !== selected.child.id ||
+      effect.parentAccountId !== selected.parentAccountId ||
+      !selected.bookable
+    ) {
+      throw new MealBookingServiceError(
+        "effect-changed",
+        "The stored effect no longer matches the current situation; prepare the booking again.",
+      );
+    }
+    const absence = await this.#absenceConflict(effect.childId, effect.date);
+    if (absence === "blocked") {
+      throw new MealBookingServiceError(
+        "absence-blocked",
+        "An absence report now covers this day; prepare the booking again after managing the absence.",
+      );
+    }
+    if (absence === "unclear") {
+      throw new MealBookingServiceError(
+        "absence-unclear",
+        "The absence situation changed since the proposal; prepare the booking again.",
+      );
+    }
+    const scan = await this.#scanDay(selected, effect.date);
+    if (scan.kind === "unclear") {
+      throw new MealBookingServiceError(
+        "offer-unclear",
+        "The offers of the day changed in an unverifiable way; prepare the booking again.",
+      );
+    }
+    if (scan.kind === "no-offer") {
+      throw new MealBookingServiceError("no-offer", "The day no longer carries meal offers; prepare the booking again.");
+    }
+    if (scan.active.length === 1) {
+      return { kind: "already-booked", summary: `${summaryText(selected, effect)} is already booked; nothing was sent.` };
+    }
+    if (scan.active.length > 1) {
+      throw new MealBookingServiceError(
+        "offer-unclear",
+        "The day now reports more than one active meal booking; prepare the booking again.",
+      );
+    }
+    const offer = scan.offers.find((entry) => entry.variantId === effect.variantId);
+    if (!offer) {
+      throw new MealBookingServiceError(
+        "variant-unknown",
+        "The approved variant is no longer offered or not explicitly orderable; prepare the booking again.",
+      );
+    }
+    const evidence = offer.variant.bookingState === "booked" ? "cancelled-prior" : "first";
+    if (evidence !== effect.bookingEvidence || offer.price !== effect.price) {
+      throw new MealBookingServiceError(
+        "effect-changed",
+        "The offer changed since the proposal; prepare the booking again.",
+      );
+    }
+    return { kind: "clear", selected, basis: this.#basisHash(accountId, selected, effect) };
+  }
+
+  /**
+   * The single dispatch and its confirmation. The client rebuilds every
+   * preview fact from fresh reads before the form goes out exactly once,
+   * proving the session belongs to the proposal's authenticated account.
+   * Every failure of the pre-send preparation is definite (nothing was sent);
+   * every failure after the dispatch began stays uncertain and blocking,
+   * because a second attempt could duplicate the write; only a readback that
+   * proves the exact child, day, variant and an active order confirms it.
+   */
+  async #dispatchOnce(
+    proposal: ApprovalProposal,
+    effect: MealBookingEffect,
+    selected: MealBookingChild,
+    authenticatedAccountId: number,
+  ): Promise<SubmitMealBookingResult> {
+    const summary = summaryText(selected, effect);
+    let preview: MealOrderPreview;
+    try {
+      preview = await this.#client.prepareMealOrder({
+        childId: effect.childId,
+        childExternalId: selected.externalId,
+        parentAccountId: effect.parentAccountId,
+        date: effect.date,
+        variantId: effect.variantId,
+      });
+    } catch (error) {
+      // The client re-derives every fact from fresh reads; any failure here
+      // happens before the dispatch, so nothing was sent.
+      this.#ledger.finalize(proposal.ref, "rejected");
+      throw error;
+    }
+
+    let result: MealOrderSendResult;
+    try {
+      result = await this.#client.sendMealOrder(preview);
+    } catch (error) {
+      if (error instanceof InvalidInputError || error instanceof ReauthRequiredError) {
+        // Thrown by the identity proof before the form was dispatched.
+        this.#ledger.finalize(proposal.ref, "rejected");
+        throw new MealBookingServiceError(
+          "identity-not-proven",
+          "The account identity was not proven with the sending bearer; nothing was sent.",
+        );
+      }
+      // Transport failure, timeout, 429, 5xx, maintenance, an unrecognized
+      // response or any unknown send outcome: the write state is unknown and
+      // stays blocking.
+      this.#ledger.finalize(proposal.ref, "uncertain");
+      return {
+        kind: "uncertain",
+        summary: `${summary} has an unknown outcome; the booking stays blocked. Check the current state in the parent app before any new order.`,
+      };
+    }
+
+    if (result.outcome === "rejected") {
+      // The only typed channel a blocked deadline or a changed eligibility can
+      // take: a definite refusal before anything is pending.
+      this.#ledger.finalize(proposal.ref, "rejected");
+      return { kind: "rejected", summary: `${summary} was rejected by KitaPlus; nothing is pending.` };
+    }
+    if (result.outcome === "pin-needed") {
+      // Documented handoff: definitely unwritten, so the proposal ends and the
+      // parent app takes over. A second POST is never attempted.
+      this.#ledger.finalize(proposal.ref, "rejected");
+      return {
+        kind: "parent-app-required",
+        requirement: "pin",
+        summary: `${summary} needs a PIN confirmation in the parent app; nothing was sent.`,
+      };
+    }
+
+    // Accepted: confirm only through a readback that proves the exact child,
+    // day, variant and an active order. The pre-send recheck proved that no
+    // such booking existed, so a match is a new effect, not preflight.
+    let confirmed = false;
+    try {
+      if (
+        result.readback.childId === effect.childId &&
+        result.readback.childExternalId === selected.externalId &&
+        result.readback.parentAccountId === effect.parentAccountId &&
+        result.readback.from === effect.date &&
+        result.readback.to === effect.date
+      ) {
+        confirmed = this.#confirmFromReadback(await this.#client.getMealOrderData(result.readback), effect);
+      }
+    } catch {
+      confirmed = false;
+    }
+    if (!confirmed) {
+      this.#ledger.finalize(proposal.ref, "uncertain");
+      return {
+        kind: "uncertain",
+        summary: `${summary} was accepted but the readback does not prove it; the booking stays blocked. Check the current state in the parent app.`,
+      };
+    }
+    this.#ledger.finalize(proposal.ref, "confirmed");
+    return { kind: "submitted", summary: `${summary} is confirmed.` };
+  }
+
+  /**
+   * A repeated submit of a confirmed order: re-verify the stored booking from
+   * a fresh read and report the stored state; never send again.
+   */
+  async #confirmedReplay(
+    proposal: ApprovalProposal,
+    effect: MealBookingEffect,
+    accountId: number,
+  ): Promise<SubmitMealBookingResult> {
+    const children = this.#verifiedChildren(accountId, await this.#client.getFacilitiesAndChildren());
+    const selected = children.find((entry) => entry.ledgerRef === proposal.childRef);
+    const summary = selected ? summaryText(selected, effect) : `The meal booking for ${effect.date}`;
+    let confirmed = false;
+    try {
+      if (selected) {
+        confirmed = this.#confirmFromReadback(
+          await this.#client.getMealOrderData({
+            childId: effect.childId,
+            childExternalId: selected.externalId,
+            parentAccountId: effect.parentAccountId,
+            from: effect.date,
+            to: effect.date,
+          }),
+          effect,
+        );
+      }
+    } catch {
+      confirmed = false;
+    }
+    if (!confirmed) {
+      return {
+        kind: "uncertain",
+        summary: `${summary} was confirmed earlier but the booking cannot be re-verified; check the current state in the parent app.`,
+      };
+    }
+    return { kind: "submitted", summary: `${summary} is already confirmed; nothing was sent again.` };
+  }
+
+  /**
+   * Proves the accepted send from a fresh order-data read: exactly one day
+   * row for the day and exactly one variant of the effect carrying a booked,
+   * provably active order. Anything missing, incomplete or contradictory is
+   * not a confirmation and keeps the outcome uncertain.
+   */
+  #confirmFromReadback(order: MealOrderData, effect: MealBookingEffect): boolean {
+    const rows = order.days.filter((day) => day.date === effect.date);
+    if (rows.length !== 1) return false;
+    const day = rows[0];
+    if (!day || day.mealTypes === null) return false;
+    let matches = 0;
+    for (const mealType of day.mealTypes) {
+      if (mealType.variants === null) return false;
+      for (const variant of mealType.variants) {
+        if (variant.id !== effect.variantId) continue;
+        if (variant.bookingState !== "booked") return false;
+        if (variant.booking?.isCancelled !== false) return false;
+        matches += 1;
+      }
+    }
+    return matches === 1;
+  }
+
+  /**
+   * SHA-256 of the canonical current situation: the account, the exact child
+   * tuple, the day, the approved variant and its exact price, the booking
+   * evidence and the proven-free absence state. The claim recomputes it and a
+   * mismatch (an offer, price or eligibility change) rejects the proposal as
+   * stale.
+   */
+  #basisHash(accountId: number, selected: MealBookingChild, effect: MealBookingEffect): string {
+    const basis = {
+      account: accountId,
+      child: {
+        id: selected.child.id,
+        externalId: selected.externalId,
+        parentAccountId: selected.parentAccountId,
+        facilityId: selected.child.facilityId,
+      },
+      date: effect.date,
+      mealTypeId: effect.mealTypeId,
+      variantId: effect.variantId,
+      price: effect.price,
+      bookingEvidence: effect.bookingEvidence,
+      absence: "clear",
+    };
+    return createHash("sha256").update(canonicalJson(basis), "utf8").digest("hex");
+  }
+
+  /** Strict single local day: a real `YYYY-MM-DD`, today or later. */
+  #strictDate(value: string): string {
+    if (typeof value !== "string" || !DATE_PATTERN.test(value)) {
+      throw new MealBookingServiceError("malformed", "The date must be a calendar day as YYYY-MM-DD.");
+    }
+    const day = strictDay(value);
+    if (day === null) {
+      throw new MealBookingServiceError("malformed", "The date is not an existing calendar day.");
+    }
+    if (day < localToday(this.#now())) {
+      throw new MealBookingServiceError(
+        "invalid-date",
+        "The booking day is in the past; book today or a later day.",
+      );
+    }
+    return day;
+  }
+
+  #blocked(message: string): MealBookingServiceError {
+    return new MealBookingServiceError("blocked", message);
+  }
+
+  #wrapApproval(error: unknown): MealBookingServiceError {
+    if (error instanceof ApprovalError) {
+      return this.#blocked(error.message);
+    }
+    throw error;
+  }
+}
+
+type DayScan =
+  | { kind: "unclear" }
+  | { kind: "no-offer" }
+  | {
+      kind: "scanned";
+      active: { mealType: MealType; variant: MealVariant }[];
+      offers: OfferEntry[];
+      unknownEligibility: boolean;
+    };
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function mealBookingEffect(proposal: ApprovalProposal): MealBookingEffect {
+  const effect = proposal.effect as Partial<MealBookingEffect>;
+  if (
+    effect.kind !== MEAL_BOOKING_OPERATION ||
+    !Number.isInteger(effect.childId) ||
+    !Number.isInteger(effect.parentAccountId) ||
+    !Number.isInteger(effect.variantId) ||
+    typeof effect.date !== "string" ||
+    strictDay(effect.date) === null ||
+    effect.date !== proposal.fromDay ||
+    proposal.fromDay !== proposal.toDay ||
+    typeof effect.price !== "string" ||
+    effect.price.length === 0 ||
+    (effect.bookingEvidence !== "first" && effect.bookingEvidence !== "cancelled-prior")
+  ) {
+    throw new MealBookingServiceError("effect-changed", "The stored effect is not a valid meal-booking effect.");
+  }
+  return effect as MealBookingEffect;
+}
+
+function summaryText(selected: MealBookingChild, effect: MealBookingEffect): string {
+  const child = selected.label ?? "the child";
+  const facility = selected.facilityName === null ? "" : ` (${selected.facilityName})`;
+  const variant = effect.variantName ?? "the offered variant";
+  return `Meal booking for ${child}${facility} on ${effect.date} (${variant}, ${effect.price})`;
+}
+
+/** The current local day in Europe/Berlin as `YYYY-MM-DD`. */
+function localToday(nowMs: number): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: MEAL_BOOKING_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(nowMs));
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+  if (!year || !month || !day) {
+    throw new MealBookingServiceError("malformed", "The local date could not be resolved in Europe/Berlin.");
+  }
+  return `${year}-${month}-${day}`;
+}
+
+/** A strict `YYYY-MM-DD` real calendar date, or null. Year 0000 is rejected. */
+function strictDay(value: string): string | null {
+  if (typeof value !== "string" || !DATE_PATTERN.test(value) || value.startsWith("0000")) return null;
+  const ms = Date.parse(`${value}T00:00:00Z`);
+  if (!Number.isFinite(ms)) return null;
+  return new Date(ms).toISOString().slice(0, 10) === value ? value : null;
+}
+
+function positiveInteger(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/** Accepts at least 32 bytes as a Buffer/Uint8Array, a hex string or a Base64 string. */
+function parseInstallationKey(value: Buffer | Uint8Array | string): Buffer {
+  if (value instanceof Uint8Array) {
+    if (value.byteLength < MIN_KEY_BYTES) {
+      throw new KitaPlusConfigError("The installation key must provide at least 32 bytes.");
+    }
+    return Buffer.from(value);
+  }
+  if (typeof value === "string") {
+    const hex = value.trim();
+    if (/^[0-9a-fA-F]+$/.test(hex) && hex.length >= MIN_KEY_BYTES * 2) {
+      return Buffer.from(hex, "hex");
+    }
+    const decoded = Buffer.from(hex, "base64");
+    if (decoded.byteLength >= MIN_KEY_BYTES) return decoded;
+    throw new KitaPlusConfigError("The installation key must provide at least 32 bytes.");
+  }
+  throw new KitaPlusConfigError("The installation key must be a Buffer, Uint8Array or string.");
+}
+
+/** Stable key order so basis hashes are canonical. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(canonicalize(value));
+}
+
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (typeof value === "object" && value !== null) {
+    const result: Record<string, unknown> = Object.create(null);
+    for (const key of Object.keys(value).sort()) {
+      result[key] = canonicalize((value as Record<string, unknown>)[key]);
+    }
+    return result;
+  }
+  return value;
+}

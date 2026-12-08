@@ -192,10 +192,7 @@ export class AbsenceService {
     this.#client = client;
     this.#ledger = ledger;
     this.#now = options.now ?? (() => Date.now());
-    const master = parseInstallationKey(options.installationKey);
-    this.#referenceKey = Buffer.from(
-      hkdfSync("sha256", master, HKDF_SALT, "absence-reference-binding", KEY_BYTES),
-    );
+    this.#referenceKey = deriveChildReferenceKey(options.installationKey);
   }
 
   /**
@@ -771,9 +768,13 @@ export class AbsenceService {
   }
 
   #childRef(accountId: number, child: ChildSummary, externalId: number, parentAccountId: number): string {
-    return this.#ref(
-      `absence-refs/v1|child|${accountId}|${child.id}|${externalId}|${parentAccountId}|${child.facilityId ?? "none"}`,
-    );
+    return childLedgerReference(this.#referenceKey, {
+      accountId,
+      childId: child.id,
+      externalId,
+      parentAccountId,
+      facilityId: child.facilityId,
+    });
   }
 
   #ref(domain: string): string {
@@ -967,6 +968,43 @@ export class AbsenceService {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * The installation-bound key behind the internal ledger child references. It
+ * is exported so a sibling write service (the meal booking workflow) derives
+ * the exact same scoped key and therefore stores the exact same internal
+ * child/overlap identity for the same verified parent/child/facility tuple.
+ * Public child references of a service may use their own namespace; the
+ * ledger key must not, or overlap detection across operations would break.
+ */
+export function deriveChildReferenceKey(installationKey: Buffer | Uint8Array | string): Buffer {
+  const master = parseInstallationKey(installationKey);
+  return Buffer.from(hkdfSync("sha256", master, HKDF_SALT, "absence-reference-binding", KEY_BYTES));
+}
+
+/**
+ * The canonical internal ledger child key for one verified tuple. The tuple
+ * keeps the three id namespaces strictly apart: `accountId` is the
+ * authenticated `/benutzer/get_own` account id, `parentAccountId` the
+ * facility `elternkonto` id and `externalId` the KitaPlus external child id.
+ */
+export function childLedgerReference(
+  referenceKey: Buffer,
+  scope: {
+    accountId: number;
+    childId: number;
+    externalId: number;
+    parentAccountId: number;
+    facilityId: number | null;
+  },
+): string {
+  return createHmac("sha256", referenceKey)
+    .update(
+      `absence-refs/v1|child|${scope.accountId}|${scope.childId}|${scope.externalId}|${scope.parentAccountId}|${scope.facilityId ?? "none"}`,
+      "utf8",
+    )
+    .digest("hex");
+}
 
 function proposalEffect(proposal: ApprovalProposal): AbsenceEffect {
   const effect = proposal.effect as Partial<AbsenceEffect>;
