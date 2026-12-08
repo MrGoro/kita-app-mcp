@@ -39,11 +39,13 @@
  * for exactly the selected child: counted date buckets for booked, cancelled,
  * unbooked, no-offer and unverified days plus the incomplete days. A day is
  * only named actionable (`openOrderable`) when the verified `istBestellbar`
- * flags prove an orderable unbooked offer; otherwise its bookability stays
- * unknown or explicitly not orderable and is never merged into the no-offer
- * bucket. The summary reports booking facts only, never whether the child
- * needs care or food on a day, and `view: "summary"` returns just that
- * overview without the per-day reports.
+ * flags prove an orderable unbooked offer at both levels — meal type and
+ * variant explicitly orderable — and the day is today or later in
+ * Europe/Berlin; unknown or explicitly not orderable bookability, and past
+ * days even with a stale orderable flag, stay in `openOther` and are never
+ * merged into the no-offer bucket. The summary reports booking facts only,
+ * never whether the child needs care or food on a day, and `view: "summary"`
+ * returns just that overview without the per-day reports.
  */
 
 import { createHmac, hkdfSync } from "node:crypto";
@@ -163,22 +165,24 @@ export interface MealOverviewBucket {
  * outside the tool and is named as such in `notes`.
  */
 export interface MealOverviewSummary {
-  /** The UTC date of `as_of`; the reference between past and upcoming days. */
+  /** Today's date in Europe/Berlin; the reference between past and upcoming days. */
   today: string;
   /** Days with at least one visible active booking, even on incomplete days. */
   booked: MealOverviewBucket;
   /** Days whose only booking evidence is a verified cancellation. */
   cancelled: MealOverviewBucket;
   /**
-   * Verified unbooked days with a verified orderable offer (`istBestellbar`
-   * on the variant, or on the meal type while the variant flag is unknown):
+   * Verified unbooked days today or later with a verified orderable offer
+   * (`istBestellbar` explicitly true on both the variant and the meal type):
    * the actionable dates, with bookability exactly as KitaPlus reported it.
    */
   openOrderable: MealOverviewBucket;
   /**
    * Verified unbooked days with a verified offer whose bookability is not
-   * proven orderable — unknown or explicitly not orderable. Not actionable
-   * without checking the KitaPlus app, and never merged into `noOffer`.
+   * proven orderable at both levels — unknown or explicitly not orderable at
+   * either — plus past days even when a stale flag reports them orderable.
+   * Not actionable without checking the KitaPlus app, never merged into
+   * `noOffer`, and a past day is never implied booked.
    */
   openOther: MealOverviewBucket;
   /** Days with a verified empty offer list. */
@@ -364,7 +368,7 @@ export class MealService {
       from,
       to,
       days: summaryOnly ? null : reports,
-      summary: this.#overviewSummary(reports, orderableDates, asOf.toISOString().slice(0, 10)),
+      summary: this.#overviewSummary(reports, orderableDates, localToday(this.#now())),
       coverage: {
         requested: { from, to, maxDays: MAX_MEAL_WINDOW_DAYS },
         daysRequested: windowDates.length,
@@ -746,7 +750,7 @@ export class MealService {
     reports: MealDayReport[];
     warnings: MealWarning[];
     daysReported: number;
-    /** Days with a verified orderable unbooked offer, from the `istBestellbar` flags only. */
+    /** Days with a verified orderable unbooked offer: both `istBestellbar` flags explicitly true. */
     orderableDates: Set<string>;
   } {
     const rowsByDate = new Map<string, MealDay[]>();
@@ -822,13 +826,11 @@ export class MealService {
             } else if (variant.bookingState === "unknown") {
               // An absent booking field is not proof of no booking.
               unknown = true;
-            } else if (
-              variant.isOrderable === true ||
-              (variant.isOrderable === null && mealType.isOrderable === true)
-            ) {
+            } else if (variant.isOrderable === true && mealType.isOrderable === true) {
               // Bookability of an unbooked offer comes only from the verified
-              // `istBestellbar` flags: the variant first, the meal type only
-              // while the variant flag is unknown. Nothing else is inferred.
+              // `istBestellbar` flags, with the same explicit criteria as the
+              // booking path: meal type and variant must both be explicitly
+              // orderable. Unknown or false at either level proves nothing.
               orderableOpen = true;
             }
           }
@@ -889,8 +891,10 @@ export class MealService {
    * sum to the requested days); `incomplete` is the cross-cutting subset of
    * days with unknown or duplicate evidence and may contain booked days. An
    * unbooked day is only actionable when the verified `istBestellbar` flags
-   * prove an orderable offer; bookability that stays unknown or explicitly
-   * not orderable lands in `openOther`, never in `noOffer` or `booked`.
+   * prove an orderable offer at both levels and the day is not past; unknown
+   * or explicitly not orderable bookability, and past days even with a stale
+   * orderable flag, land in `openOther`, never in `noOffer` or `booked`.
+   * `today` is the current local day in Europe/Berlin.
    */
   #overviewSummary(reports: MealDayReport[], orderableDates: Set<string>, today: string): MealOverviewSummary {
     const booked: MealOverviewBucket = { count: 0, dates: [] };
@@ -900,6 +904,7 @@ export class MealService {
     const noOffer: MealOverviewBucket = { count: 0, dates: [] };
     const unverified: MealOverviewBucket = { count: 0, dates: [] };
     const incomplete: MealOverviewBucket = { count: 0, dates: [] };
+    const pastOrderable: string[] = [];
     const put = (bucket: MealOverviewBucket, date: string): void => {
       bucket.count += 1;
       bucket.dates.push(date);
@@ -908,10 +913,30 @@ export class MealService {
       // `reports` follows the sorted window, so every bucket stays sorted.
       if (day.status === "active") put(booked, day.date);
       else if (day.status === "cancelled") put(cancelled, day.date);
-      else if (day.status === "no_booking") put(orderableDates.has(day.date) ? openOrderable : openOther, day.date);
-      else if (day.status === "no_offer") put(noOffer, day.date);
+      else if (day.status === "no_booking") {
+        if (orderableDates.has(day.date) && day.date < today) {
+          // A stale upstream flag never makes a past day actionable; the
+          // verified offer stays honestly reported in `openOther`.
+          pastOrderable.push(day.date);
+          put(openOther, day.date);
+        } else {
+          put(orderableDates.has(day.date) ? openOrderable : openOther, day.date);
+        }
+      } else if (day.status === "no_offer") put(noOffer, day.date);
       else put(unverified, day.date);
       if (day.incomplete) put(incomplete, day.date);
+    }
+    const notes = [
+      "Booking and offer facts for exactly one child only: the tool cannot determine whether the child needs care or food on a day.",
+      "openOrderable lists unbooked days today or later whose unbooked offer KitaPlus reports as orderable at both levels (istBestellbar on meal type and variant); bookability and deadlines can change, so confirm in the KitaPlus app before booking.",
+      "openOther days have a verified offer but unproven bookability (unknown or explicitly not orderable at either level); they are not actionable without checking the KitaPlus app.",
+      "unverified and incomplete days carry missing or duplicate evidence and are never proof that no action is needed.",
+      "Dates before today (Europe/Berlin) are past and cannot be acted on; future menus can still change.",
+    ];
+    if (pastOrderable.length > 0) {
+      notes.push(
+        `The reported orderable offers for ${pastOrderable.join(", ")} stay in openOther, not openOrderable: those days are past and can no longer be booked.`,
+      );
     }
     return {
       today,
@@ -922,13 +947,7 @@ export class MealService {
       noOffer,
       unverified,
       incomplete,
-      notes: [
-        "Booking and offer facts for exactly one child only: the tool cannot determine whether the child needs care or food on a day.",
-        "openOrderable lists unbooked days whose unbooked offer KitaPlus reports as orderable (istBestellbar); bookability and deadlines can change, so confirm in the KitaPlus app before booking.",
-        "openOther days have a verified offer but unproven bookability (unknown or explicitly not orderable); they are not actionable without checking the KitaPlus app.",
-        "unverified and incomplete days carry missing or duplicate evidence and are never proof that no action is needed.",
-        "Dates before today are past and cannot be acted on; future menus can still change.",
-      ],
+      notes,
     };
   }
 }
@@ -984,6 +1003,27 @@ function enumerateDays(fromMs: number, toMs: number): string[] {
 }
 
 const DECIMAL_PATTERN = /^-?\d+(?:\.\d+)?$/;
+
+/**
+ * The current local day in Europe/Berlin as `YYYY-MM-DD`; the summary
+ * reference between past and upcoming days. Same small helper as the other
+ * local-time services; wall-clock dates are never taken from UTC.
+ */
+function localToday(nowMs: number): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/Berlin",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(nowMs));
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+  if (!year || !month || !day) {
+    throw new MealServiceError("malformed", "The local date could not be resolved in Europe/Berlin.");
+  }
+  return `${year}-${month}-${day}`;
+}
 
 /** The exact decimal booking amount the booking record itself carries, or null. */
 function bookingAmount(booking: MealBooking | null): string | null {

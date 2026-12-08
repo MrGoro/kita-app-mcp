@@ -423,7 +423,7 @@ const mealOverviewBucketSchema = z.object({
 });
 
 const mealOverviewSummarySchema = z.object({
-  // UTC date of `as_of`, the reference between past and upcoming days.
+  // Today's date in Europe/Berlin, the reference between past and upcoming days.
   today: dateString,
   // The five status buckets partition the window; `incomplete` is the
   // cross-cutting subset of days with unknown or duplicate evidence.
@@ -1282,8 +1282,10 @@ export function createProductionServer(version: string, services: ProductionServ
         "unbekannte Tage behaupten niemals einen Negativstatus. Sichtbare aktive Buchungen bleiben " +
         "mit Bezeichnung erhalten; der Betrag stammt nur aus der Buchung selbst. Jedes Ergebnis " +
         "enthält zusätzlich die kompakte Übersicht summary mit gezählten Datums-Gruppen: gebucht, " +
-        "storniert, buchbare ungebuchte Tage (openOrderable, nur bei belegtem istBestellbar " +
-        "handlungsfähig), andere ungebuchte Angebotstage mit unbelegter Bestellbarkeit (openOther), " +
+        "storniert (nie als gebucht gewertet), buchbare ungebuchte Tage (openOrderable, nur wenn " +
+        "istBestellbar auf Mahlzeitart und Variante ausdrücklich bestellbar ist und der Tag heute " +
+        "oder später in Europe/Berlin liegt), andere ungebuchte Angebotstage mit unbelegter " +
+        "Bestellbarkeit sowie Vergangene trotz veraltetem Bestellbar-Flag (openOther), " +
         "kein Angebot, unverifiziert und unvollständig. view=summary liefert nur diese Übersicht " +
         "ohne Tagesdetails, view=detail (Standard) zusätzlich je Tag. Rufe dieses Werkzeug bei " +
         "Fragen nach Mahlzeiten, Buchungen und Storno-Status auf; so beantwortet ein einzelner " +

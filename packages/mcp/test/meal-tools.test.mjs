@@ -83,7 +83,7 @@ function mealHarness(spec = {}) {
   const services = {
     calendar: null,
     messages: null,
-    meals: new MealService(client, { now: () => NOW, installationKey: KEY }),
+    meals: new MealService(client, { now: () => spec.nowMs ?? NOW, installationKey: KEY }),
   };
   return { state, transport, services };
 }
@@ -509,23 +509,32 @@ test("kita_list_meal_bookings view=summary returns only the compact overview", a
 });
 
 test("kita_list_meal_bookings separates proven bookability from unknown and not orderable", async (t) => {
+  // Future days relative to the injected clock (2027-01-15), so the
+  // past-day rule does not mask the flag combinations.
   const days = [
-    // Variant explicitly orderable and unbooked: the actionable day.
-    dayRow("2026-06-11", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: true })] }]),
-    // Explicitly not orderable: a verified offer, but not bookable.
-    dayRow("2026-06-12", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: false })] }]),
-    // Unknown variant flag with an orderable meal type: proven bookability.
-    dayRow("2026-06-13", [
-      { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Suppe")] },
+    // Meal type and variant both explicitly orderable and unbooked: the
+    // actionable day — the same explicit criteria as the booking path.
+    dayRow("2027-02-01", [
+      { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Nudeln", { istBestellbar: true })] },
     ]),
     // The explicit variant flag beats the meal type: not bookable.
-    dayRow("2026-06-14", [
+    dayRow("2027-02-02", [
       { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Nudeln", { istBestellbar: false })] },
     ]),
+    // An orderable variant under an explicitly unorderable meal type proves
+    // nothing at either level's agreement: not actionable.
+    dayRow("2027-02-03", [
+      { name: "Mittagessen", istBestellbar: false, varianten: [openVariant("Nudeln", { istBestellbar: true })] },
+    ]),
+    // Unknown variant flag with an orderable meal type is unknown, not proof.
+    dayRow("2027-02-04", [
+      { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Suppe")] },
+    ]),
     // Booked wins over an orderable sibling: the day is booked, never open.
-    dayRow("2026-06-15", [
+    dayRow("2027-02-05", [
       {
         name: "Mittagessen",
+        istBestellbar: true,
         varianten: [
           openVariant("Nudeln", { bestellung: { istAbbestellt: false } }),
           openVariant("Brot", { istBestellbar: true }),
@@ -533,7 +542,7 @@ test("kita_list_meal_bookings separates proven bookability from unknown and not 
       },
     ]),
     // No offers at all stays its own bucket, not an unbooked one.
-    dayRow("2026-06-16", []),
+    dayRow("2027-02-06", []),
   ];
   const { services } = mealHarness({
     kinder: profile(ANNA),
@@ -543,16 +552,89 @@ test("kita_list_meal_bookings separates proven bookability from unknown and not 
 
   const result = await client.callTool({
     name: "kita_list_meal_bookings",
-    arguments: { from: "2026-06-11", to: "2026-06-16", view: "summary" },
+    arguments: { from: "2027-02-01", to: "2027-02-06", view: "summary" },
   });
   assert.equal(result.isError, undefined);
   const { summary } = result.structuredContent;
-  assert.deepEqual(summary.openOrderable, { count: 2, dates: ["2026-06-11", "2026-06-13"] });
-  assert.deepEqual(summary.openOther, { count: 2, dates: ["2026-06-12", "2026-06-14"] });
-  assert.deepEqual(summary.booked, { count: 1, dates: ["2026-06-15"] });
-  assert.deepEqual(summary.noOffer, { count: 1, dates: ["2026-06-16"] });
+  // Only the day where both istBestellbar levels are explicitly true.
+  assert.deepEqual(summary.openOrderable, { count: 1, dates: ["2027-02-01"] });
+  // Variant false, variant true under a false parent and an unknown variant
+  // flag all stay verified offers without proven bookability.
+  assert.deepEqual(summary.openOther, { count: 3, dates: ["2027-02-02", "2027-02-03", "2027-02-04"] });
+  assert.deepEqual(summary.booked, { count: 1, dates: ["2027-02-05"] });
+  assert.deepEqual(summary.noOffer, { count: 1, dates: ["2027-02-06"] });
   assert.deepEqual(summary.incomplete, { count: 0, dates: [] });
   assert.ok(summary.notes.some((note) => /openOther/.test(note) && /KitaPlus app/.test(note)));
+});
+
+test("kita_list_meal_bookings never makes a past day actionable even with a stale orderable flag", async (t) => {
+  // The whole window lies before the injected clock date (2027-01-15).
+  const days = [
+    dayRow("2026-06-10", [
+      { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Nudeln", { istBestellbar: true })] },
+    ]),
+    // A cancelled past day stays its own bucket, never booked.
+    dayRow("2026-06-11", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { bestellung: { istAbbestellt: true } })] }]),
+  ];
+  const { services } = mealHarness({
+    kinder: profile(ANNA),
+    mealData: [bookingRow(5001, 6001, days)],
+  });
+  const client = await connectedClient(t, services);
+
+  const result = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-10", to: "2026-06-12", view: "summary" },
+  });
+  assert.equal(result.isError, undefined);
+  const { summary } = result.structuredContent;
+  // The stale upstream flag never places the past day in openOrderable.
+  assert.deepEqual(summary.openOrderable, { count: 0, dates: [] });
+  assert.deepEqual(summary.openOther, { count: 1, dates: ["2026-06-10"] });
+  // The cancelled bucket stays independent: a cancelled day is not booked.
+  assert.deepEqual(summary.cancelled, { count: 1, dates: ["2026-06-11"] });
+  assert.deepEqual(summary.booked, { count: 0, dates: [] });
+  // A precise note names the demoted dates.
+  assert.ok(
+    summary.notes.some((note) => /2026-06-10/.test(note) && /past/.test(note) && /openOther/.test(note)),
+    "the summary names the past orderable day precisely",
+  );
+});
+
+test("kita_list_meal_bookings summary today follows the Berlin day across a midnight rollover", async (t) => {
+  // 2027-01-15T23:30Z is already 2027-01-16T00:30 in Europe/Berlin while
+  // UTC still reports the previous day.
+  const days = [
+    dayRow("2027-01-15", [
+      { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Nudeln", { istBestellbar: true })] },
+    ]),
+    dayRow("2027-01-16", [
+      { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Suppe", { istBestellbar: true })] },
+    ]),
+    dayRow("2027-01-17", [
+      { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Brot", { istBestellbar: true })] },
+    ]),
+  ];
+  const { services } = mealHarness({
+    kinder: profile(ANNA),
+    nowMs: Date.parse("2027-01-15T23:30:00Z"),
+    mealData: [bookingRow(5001, 6001, days)],
+  });
+  const client = await connectedClient(t, services);
+
+  const result = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2027-01-15", to: "2027-01-17", view: "summary" },
+  });
+  assert.equal(result.isError, undefined);
+  const { summary, as_of } = result.structuredContent;
+  // The local Berlin day already rolled over although UTC has not.
+  assert.equal(summary.today, "2027-01-16");
+  assert.match(as_of, /^2027-01-15T23:30:00/);
+  // The Berlin-yesterday 01-15 is past, even though its flags are orderable.
+  assert.deepEqual(summary.openOther, { count: 1, dates: ["2027-01-15"] });
+  assert.deepEqual(summary.openOrderable, { count: 2, dates: ["2027-01-16", "2027-01-17"] });
+  assert.ok(summary.notes.some((note) => /2027-01-15/.test(note) && /past/.test(note)));
 });
 
 test("one call answers 'do I still need to book food until the given date?' for one child", async (t) => {
@@ -562,13 +644,13 @@ test("one call answers 'do I still need to book food until the given date?' for 
     dayRow("2027-01-15", [
       { name: "Mittagessen", varianten: [openVariant("Nudeln", { bestellung: { istAbbestellt: false, betrag: "2.40" } })] },
     ]),
-    dayRow("2027-01-16", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: true })] }]),
-    dayRow("2027-01-17", [{ name: "Mittagessen", varianten: [openVariant("Suppe", { istBestellbar: true })] }]),
-    dayRow("2027-01-18", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: false })] }]),
+    dayRow("2027-01-16", [{ name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Nudeln", { istBestellbar: true })] }]),
+    dayRow("2027-01-17", [{ name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Suppe", { istBestellbar: true })] }]),
+    dayRow("2027-01-18", [{ name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Nudeln", { istBestellbar: false })] }]),
     dayRow("2027-01-19", []),
     dayRow("2027-01-20", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { bestellung: { istAbbestellt: true } })] }]),
     // 2027-01-21 missing; 2027-01-22 duplicated; the range simply ends.
-    dayRow("2027-01-22", [{ name: "Mittagessen", varianten: [openVariant("Nudeln", { istBestellbar: true })] }]),
+    dayRow("2027-01-22", [{ name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Nudeln", { istBestellbar: true })] }]),
   ];
   const { services, transport } = mealHarness({
     kinder: profile(ANNA, BEN),
