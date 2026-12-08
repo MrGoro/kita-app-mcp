@@ -25,6 +25,8 @@ KitaPlus dokumentiert kostenfreies Abbestellen bis zur Frist und automatische An
 
 Der öffentlich sichtbare PWA-Client prüft für den Einzelfall u. a. `istAbbestellbar`, vorhandene Bestellung und Abrechnungsart. Verbindliche Pauschalen haben einen eigenen UI-Pfad. Für Tagesbestellungen verwendet die PWA `POST /vpp/bestellungen` auch zum Abbestellen, mit der vorhandenen Bestell-ID, `istAbbestellt: true`, `abbestellerId` und `benutzerId: null`. Das ist ein Befund zum PWA-Client. Der Repository-Client unterstützt aktuell nur den neuen Bestellpfad und Wiederbestellung einer bereits stornierten Position.
 
+Die PWA ordnet der Einzelabrechnung `mahlzeitArt.abrechnungsart = 0` zu. Die Werte `1` und `2` stehen für verbindliche und buchbare Pauschalen. Für den ersten Storno bleibt zu prüfen, ob der passende Tagesdatensatz den Abrechnungstyp und die Abbestellbarkeit eindeutig liefert und ob die konkrete bestehende Bestell-ID nach dem POST als storniert zurückkommt. Der neue Build enthält noch kein Storno-Werkzeug. [Ausgelieferter PWA-Code](https://eltern.kitaplus.de/app.js)
+
 Der Vergleich mit der ausgelieferten PWA belegt für eine Einzelbestellung `betrag` als JSON-Zahl sowie `kindKitaPlusId` und `verpflegungskontoId` in der Position. `kindId` stammt in Formular und Position aus dem Kindprofil. Der Client bildet diese Felder für den unterstützten Pfad nach. Der Angebotsbetrag bleibt in der Vorschau exakt als Dezimalstring und wird erst für den POST in die von der PWA verwendete Darstellung überführt. Synthetische Tests prüfen das Formular, getrennte ID-Werte und die Betragsdarstellung. Ob das Backend die Buchung mit einem echten Konto übernimmt, bleibt bis zur abgestimmten Einzelbuchung offen. [Ausgelieferter PWA-Code](https://eltern.kitaplus.de/app.js)
 
 Für den Storno-Dialog sind Kind, Datum, Variante, ursprünglicher gebuchter Betrag (falls vorhanden) und „Verpflegung abbestellen“ belastbar formulierbar. Den ursprünglichen Betrag getrennt von einer erwarteten Gutschrift anzeigen. Die PWA zeigt bei ihrem einfachen Warenkorb-Storno einen positiven Betrag an, der aus dem Variantenpreis der übermittelten Position stammt. Das belegt keine tatsächlich verbuchte Gutschrift in dieser Höhe. Für eine belastbare Erfolgsmeldung gelten zwei getrennte Nachweise:
@@ -51,16 +53,25 @@ Wenn Form Elicitation auf einer Zieloberfläche fehlt, die Vorschau abschneidet 
 
 ## Arbeitspakete und Abnahme
 
+Der [gebündelte OpenCode-Auftrag](auftrag-mcp-umbau.txt) setzt Vorschau, verbleibende Fachlogik und den nativen Adapter als einen lokalen Bauauftrag um. Der Adapter kann vor der Host-Abnahme mit synthetischen Daten und dem echten Auftragsbuch getestet werden. Die Host-Abnahme bleibt Voraussetzung für eine Freischaltung echter Chat-Buchungen. Storno gehört mit der unten beschriebenen Quellenprüfung in denselben Auftrag.
+
 | Paket | Startbedingung | Ergebnis |
 |---|---|---|
 | A · Host-Probe | Gesondert beauftragt | Isoliertes Dummy-Werkzeug mit synthetischen Daten. Reproduzierbar mit Referenzclient. In der tatsächlichen ChatGPT-Verbindung Web und iOS separat prüfen. Genau eine explizite Bestätigung pro Auftrag, lesbare serverseitige Details, Ablehnen/Abbrechen ohne Zähleränderung, neue Anfrage verlangt neue Freigabe. Ein fehlender Test ist offen. Dokumentieren, wie der vertrauenswürdige Host technisch vom übrigen Zugang unterschieden werden kann. |
 | B · Fachvertrag und Regressionen | Lokal unabhängig vom Host-Test | Ablauf und Vorschautexte aus bestehender Fachlogik. PWA-/Client-Wire-Abgleich fürs Essen separat prüfen. Reproduzierbare Tests für Preis/Bezeichnung/Bestell-ID-Wechsel, Pflichtdaten, Abwesenheitstexte, Konflikte, Versandzahl und Rücklesung. |
-| C · MCP-Adapter und getrenntes Review | Freigegebener Host-Pfad und B abgeschlossen | Opt-in für die beiden bestehenden Aktionen am belegten Zugang. Vorschau, Bestätigung und Rückmeldung im Chat. Testmatrix aus dem Auftrag für Manipulation, parallele Fortsetzungen und Transport. Unabhängige lokale Review-Session prüft die kritischen Fälle. Danach Probe mit tatsächlich gewünschter Aktion und PWA-Abgleich vor Aktivierung im Alltag. |
-| D · Storno als eigener Fachvertrag | Nach B, getrennte Beauftragung | Belegmatrix für Abbestellbarkeit, Abrechnungsart, Storno-POST, Rücklesung und Gutschrift. Erst wenn eindeutige synthetische Fixtures und der Eltern-App-Abgleich vorliegen, einen Tages-Storno und seine Bestätigung implementieren. |
+| C · MCP-Adapter | Nach B lokal, Freischaltung nach Host-Abnahme | Vorschau, Bestätigung und Rückmeldung über die moderne MCP-Schnittstelle. Lokale Integrationstests mit bestehender Fachlogik, Auftragsbuch und synthetischer API prüfen Ablehnen, manipulierte und parallele Fortsetzungen sowie Rücklesung. Danach Probe mit tatsächlich gewünschter Aktion und Eltern-App-Abgleich vor Aktivierung im Alltag. |
+| D · Storno als eigener Fachvertrag | Nach B und belegtem Vertrag für den unterstützten Einzelstorno | Abbestellbarkeit, Abrechnungsart, Storno-POST, Rücklesung und Gutschrift prüfen. Den belegten Fall mit synthetischen Antworten implementieren. Fehlende Belege bleiben als offene Abnahmepunkte dokumentiert. |
 
 Wenn A auf dem Handy scheitert oder der Herkunftsnachweis offen bleibt, erst den konkreten Befund bewerten. Die Schreibgarantien und der Terminalpfad bleiben bis zu einem belegten Ersatz erhalten.
 
 Die laufende Runde verwendet nur lokale Tests. Die synthetische Probe weist dabei das Form-Protokoll und die Ausführung nach der Entscheidung im Referenzclient nach. Darstellung und Freigabeverhalten in ChatGPT Web und iOS bleiben eigene spätere Abnahmepunkte. Der Test benötigt keinen neuen Tunnel im Home-Lab.
+
+Der native Adapter bietet `kita_book_meal` und `kita_report_absence`, wenn der Transport einen unabhängig authentifizierten Host-Kontext übergibt. Der produktive Standardtransport übergibt diesen Kontext derzeit nicht. In Docker und stdio werden Schreibaufträge weiterhin über die bestehende lokale Freigabe bestätigt. Die nativen Integrationstests verwenden die echten Dienste und das SQLite-Auftragsbuch mit einer simulierten KitaPlus-API. Sie prüfen sichtbare Vorschauen, neue Freigaben, Abbruch, geänderten Preis sowie fremde und parallele Fortsetzungen.
+
+```sh
+npm run build
+node --test --test-name-pattern=native packages/mcp/test/meal-booking-tools.test.mjs packages/mcp/test/absence-tools.test.mjs
+```
 
 ## Verifikation der bestehenden Einzelbuchung
 
@@ -77,4 +88,4 @@ Diese Prüfung verwendet den bestehenden lokalen Freigabeweg und kann unabhängi
 | 3 · Lesender Home-Lab-Abgleich | Mit der vorhandenen Sitzung einen tatsächlich gewünschten, aktuell ungebuchten Tag im API-Client und in der Eltern-App vergleichen. Die Vorschau im MCP muss dasselbe Kind, Datum, Menü und denselben Preis zeigen. Die Auflösung mehrerer Kinder wird mit synthetischen Kontodaten getestet. |
 | 4 · Eine abgestimmte Live-Bestellung | Erst nach Bestätigung von Kind, Datum, Menü, Preis und der Entscheidung, die Buchung zu behalten. Genau ein freigegebener Bestellversuch, danach Rücklesung der aktiven Bestellung für Kind, Datum und Variante sowie Sichtprüfung in der Eltern-App. Den tatsächlich gebuchten Betrag nur anhand der Buchung oder einer zugeordneten Kontobewegung angeben. Bei unklarem Ausgang zunächst lesend klären. Storno und Gutschrift sind eine separate Abnahme. |
 
-Qwen bearbeitet den Client-Vertrag und die MCP-Integration nacheinander. Ein separater Review prüft die Auslegung der Antwort, die Referenzauflösung und den Pfad bis zur Rücklesung. Fixtures und Review erhalten nur synthetische Daten. Der Live-Abgleich bleibt im Home-Lab.
+Der Fix für Client-Vertrag und MCP-Integration ist lokal in `6f84e6d` umgesetzt. Der gebündelte Auftrag führt den verbleibenden Umbau weiter. Für die spätere Einzelbuchung wird der konkrete Vorschlag mit den Eltern abgestimmt.

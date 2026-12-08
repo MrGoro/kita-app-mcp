@@ -18,6 +18,7 @@ Hier liegen die Arbeitspläne für die [erste Version und ihre Ausbaustufen](../
 - [Auftrag für Qwen – Referenzen, Details und Originalabruf, Teil B](auftrag-mitteilungsdienst-b.txt)
 - [10 – Geplante Chat-Bestätigung und Essensstorno](10-chat-bestaetigung.md)
 - [Auftrag für Qwen – Chat-Bestätigung und Essensstorno](auftrag-chat-bestaetigung.txt)
+- [Gebündelter Bauauftrag für den MCP-Umbau](auftrag-mcp-umbau.txt)
 
 ## Abhängigkeiten und Basis-Image
 

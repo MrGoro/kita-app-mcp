@@ -24,6 +24,7 @@ import { openApprovalLedger } from "../dist/approvals.js";
 import { MealService } from "../dist/meal-service.js";
 import { KitaPlusClient, MemorySessionStore } from "kitaplus-client";
 import { FakeTransport, makeSession, jsonResponse, NOW } from "../../client/test-support/upstream.mjs";
+import { nativeConfirmationFixture } from "../test-support/native-confirmation.mjs";
 
 // NOW is 2027-01-15T09:00 in Europe/Berlin, so the synthetic order day below
 // is strictly later than the local today the workflow binds to.
@@ -41,6 +42,7 @@ const VARIANT_ID = 21;
 const VARIANT_ID2 = 22;
 const PRICE = "3.85";
 const SEND_PATH = "/vpp/bestellungen";
+const NATIVE_BOOK = "kita_book_meal";
 const DEFAULT_TOOLS = [
   "kita_find_messages",
   "kita_get_attachment",
@@ -227,6 +229,97 @@ async function connectedClient(t, services) {
   await client.connect(clientTransport);
   return client;
 }
+
+test("native meal confirmation presents the verified offer and asks again after a decline", async (t) => {
+  const h = await harness(t);
+  const fixture = await nativeConfirmationFixture(t, h);
+  const { client, prompts } = await fixture.connect({
+    respond: () => prompts.length === 1
+      ? { action: "decline" }
+      : { action: "accept", content: { confirm: true } },
+  });
+  const { client: direct } = await fixture.connect({ token: null });
+  const tools = await client.listTools();
+  assert.deepEqual(tools.tools.map(({ name }) => name).sort(), [NATIVE_BOOK, ...DEFAULT_TOOLS]);
+  assert.ok(!(await direct.listTools()).tools.some(({ name }) => name === NATIVE_BOOK));
+
+  const call = () => client.callTool({ name: NATIVE_BOOK, arguments: { date: DAY } });
+  const declined = await call();
+  assert.equal(declined.structuredContent?.status, "cancelled", JSON.stringify(declined));
+  assert.equal(h.state.sends.length, 0);
+  assert.equal((await call()).structuredContent.status, "submitted");
+  assert.equal(h.state.sends.length, 1);
+  assert.equal(prompts.length, 2);
+  for (const prompt of prompts) {
+    assert.match(prompt.message, /für Mila/);
+    assert.match(prompt.message, /Nudeln/);
+    assert.match(prompt.message, /20\.01\.2027/);
+    assert.match(prompt.message, /3,85\s*€/);
+    assert.deepEqual(prompt.requestedSchema.required, ["confirm"]);
+    assert.equal(prompt.requestedSchema.properties.confirm.default, undefined);
+  }
+  assert.equal((await call()).structuredContent.status, "already-booked");
+  assert.equal(prompts.length, 2);
+});
+
+test("native selection keeps the labels and references for multiple children", async (t) => {
+  const h = await harness(t, { kinder: { kinder: [MILA, LEO] } });
+  const fixture = await nativeConfirmationFixture(t, h);
+  const { client, prompts } = await fixture.connect();
+  const choice = await client.callTool({ name: NATIVE_BOOK, arguments: { date: DAY } });
+  assert.equal(choice.structuredContent.status, "child-choice-required");
+  assert.deepEqual(choice.structuredContent.children.map(({ label }) => label), ["Mila", "Leo"]);
+  assert.ok(choice.structuredContent.children.every(({ child_ref }) => /^[0-9a-f]{64}$/.test(child_ref)));
+  assert.equal(prompts.length, 0);
+  assert.equal(h.state.sends.length, 0);
+});
+
+test("native continuation binds the host and arguments and concurrent replays send once", async (t) => {
+  const h = await harness(t);
+  const fixture = await nativeConfirmationFixture(t, h);
+  const { client } = await fixture.connect({ autoFulfill: false });
+  const args = { date: DAY };
+  const pending = await client.callTool({ name: NATIVE_BOOK, arguments: args }, { allowInputRequired: true });
+  assert.equal(pending.resultType, "input_required", JSON.stringify(pending));
+  const { requestState } = pending;
+  const wrongHost = await fixture.resume(NATIVE_BOOK, args, requestState, fixture.hostB);
+  assert.equal(wrongHost.result?.isError, true);
+  const changed = await fixture.resume(NATIVE_BOOK, { date: DAY2 }, requestState);
+  assert.equal(changed.result?.isError, true);
+  h.state.accountId += 1;
+  const wrongAccount = await fixture.resume(NATIVE_BOOK, args, requestState);
+  assert.equal(wrongAccount.result?.isError, true);
+  h.state.accountId -= 1;
+  const tampered = await fixture.resume(NATIVE_BOOK, args, `invalid.${requestState}`);
+  assert.equal(tampered.error?.code, -32602);
+  assert.equal(h.state.sends.length, 0);
+
+  const calls = await Promise.all([
+    fixture.resume(NATIVE_BOOK, args, requestState),
+    fixture.resume(NATIVE_BOOK, args, requestState),
+  ]);
+  assert.equal(calls.filter(({ result }) => result?.structuredContent?.status === "submitted").length, 1);
+  assert.equal(h.state.sends.length, 1);
+});
+
+test("a price change after the native prompt prevents any POST", async (t) => {
+  const h = await harness(t);
+  const fixture = await nativeConfirmationFixture(t, h);
+  const { client } = await fixture.connect({ autoFulfill: false });
+  const args = { date: DAY };
+  const pending = await client.callTool({ name: NATIVE_BOOK, arguments: args }, { allowInputRequired: true });
+  assert.equal(pending.resultType, "input_required");
+  for (const row of h.state.mealData) {
+    for (const day of row.tage) {
+      for (const mealType of day.mahlzeitArten) {
+        for (const variant of mealType.varianten) variant.preis = "4.00";
+      }
+    }
+  }
+  const attempted = await fixture.resume(NATIVE_BOOK, args, pending.requestState);
+  assert.equal(attempted.result?.isError, true);
+  assert.equal(h.state.sends.length, 0);
+});
 
 function assertFailure(result) {
   assert.equal(result.isError, true);

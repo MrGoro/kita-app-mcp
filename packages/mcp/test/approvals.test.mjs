@@ -16,6 +16,7 @@ import {
   ApprovalError,
   openApprovalLedger,
   renderApprovalSummary,
+  renderOperationPreview,
 } from "../dist/approvals.js";
 
 const CLI = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
@@ -467,6 +468,234 @@ test("renderApprovalSummary is deterministic and control-character free", async 
     const summary = renderApprovalSummary(proposal);
     assert.equal(summary, renderApprovalSummary(ledger.get(proposal.ref) ?? proposal));
     assert.doesNotMatch(summary, /[\u0000-\u0009\u000B-\u001F\u007F-\u009F]/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The readable per-operation preview
+// ---------------------------------------------------------------------------
+
+test("the meal preview names child, meal type, variant, weekday date and price", async (t) => {
+  await withLedger(t, async ({ ledger }) => {
+    const prepared = ledger.prepare(proposalInput({
+      operation: "meal-booking",
+      childName: "Lea",
+      fromDay: "2026-12-15",
+      toDay: "2026-12-15",
+      effect: {
+        kind: "meal-booking",
+        childId: 11,
+        facilityId: 21,
+        parentAccountId: 73451,
+        date: "2026-12-15",
+        mealTypeId: 3,
+        mealTypeName: "Mittagessen",
+        variantId: 9,
+        variantName: "Vegetarisch",
+        price: "3.85",
+        bookingEvidence: "first",
+        priorBookingId: null,
+      },
+      cost: "3.85",
+    }));
+    const stored = ledger.get(prepared.ref);
+    assert.ok(stored);
+    assert.equal(
+      renderOperationPreview(stored),
+      "Mittagessen · Vegetarisch für Lea am Dienstag, 15.12.2026 buchen. Preis laut KitaPlus: 3,85 €.",
+    );
+    assert.match(renderApprovalSummary(stored), /^Vorschau: Mittagessen · Vegetarisch für Lea/m);
+  });
+});
+
+test("the meal preview adds the reorder indication for a cancelled prior booking", async (t) => {
+  await withLedger(t, async ({ ledger }) => {
+    const prepared = ledger.prepare(proposalInput({
+      operation: "meal-booking",
+      childName: "Lea",
+      effect: {
+        kind: "meal-booking",
+        childId: 11,
+        facilityId: 21,
+        parentAccountId: 73451,
+        date: "2026-12-15",
+        mealTypeId: 3,
+        mealTypeName: "Mittagessen",
+        variantId: 9,
+        variantName: "Vegetarisch",
+        price: "3.85",
+        bookingEvidence: "cancelled-prior",
+        priorBookingId: 77,
+      },
+    }));
+    const stored = ledger.get(prepared.ref);
+    assert.equal(
+      renderOperationPreview(stored),
+      "Mittagessen · Vegetarisch für Lea am Dienstag, 15.12.2026 buchen. Preis laut KitaPlus: 3,85 €." +
+        " Für diesen Tag wurde die frühere Bestellung bereits storniert.",
+    );
+  });
+});
+
+test("the absence preview names the range, reason, meal impact and exact texts", async (t) => {
+  await withLedger(t, async ({ ledger }) => {
+    const prepared = ledger.prepare(proposalInput({
+      childName: "Lea",
+      fromDay: "2026-12-15",
+      toDay: "2026-12-17",
+      effect: {
+        kind: "absence",
+        childId: 11,
+        facilityId: 21,
+        parentAccountId: 73451,
+        reason: "illness",
+        startDate: "2026-12-15",
+        endDate: "2026-12-17",
+        mealImpact: "no_active_bookings",
+        comment: "Bitte bestätigen.",
+      },
+    }));
+    const stored = ledger.get(prepared.ref);
+    assert.equal(
+      renderOperationPreview(stored),
+      "Lea vom 15.12. bis einschließlich 17.12.2026 krankmelden." +
+        " Für diese Tage sind keine aktiven Essensbuchungen vorhanden." +
+        " Kommentar: „Bitte bestätigen.“.",
+    );
+  });
+});
+
+test("the absence preview renders a single day, the other reason and the reason text", async (t) => {
+  await withLedger(t, async ({ ledger }) => {
+    const prepared = ledger.prepare(proposalInput({
+      childName: "Lea",
+      effect: {
+        kind: "absence",
+        childId: 11,
+        facilityId: null,
+        parentAccountId: 73451,
+        reason: "other",
+        startDate: "2026-12-15",
+        endDate: "2026-12-15",
+        mealImpact: "no_meal_module",
+        reasonText: "Umzug",
+      },
+    }));
+    const stored = ledger.get(prepared.ref);
+    assert.equal(
+      renderOperationPreview(stored),
+      "Lea am Dienstag, 15.12.2026 abmelden (Sonstiges)." +
+        " Für diese Tage ist kein Essensmodul verfügbar." +
+        " Zu meldender Text: „Umzug“.",
+    );
+  });
+});
+
+test("the absence preview writes a cross-year range with both years", async (t) => {
+  await withLedger(t, async ({ ledger }) => {
+    const prepared = ledger.prepare(proposalInput({
+      fromDay: "2026-12-30",
+      toDay: "2027-01-02",
+      effect: {
+        kind: "absence",
+        childId: 11,
+        facilityId: null,
+        parentAccountId: 73451,
+        reason: "vacation",
+        startDate: "2026-12-30",
+        endDate: "2027-01-02",
+        mealImpact: "no_active_bookings",
+      },
+    }));
+    const stored = ledger.get(prepared.ref);
+    assert.equal(
+      renderOperationPreview(stored),
+      "Mila vom 30.12.2026 bis einschließlich 02.01.2027 abmelden (Urlaub)." +
+        " Für diese Tage sind keine aktiven Essensbuchungen vorhanden.",
+    );
+  });
+});
+
+test("unknown, incomplete or invalid previews fall back to the exact effect", async (t) => {
+  await withLedger(t, async ({ ledger }) => {
+    // An unknown operation kind, an incomplete meal effect, an invalid date
+    // and an unknown absence reason all answer null, so the summary keeps
+    // the canonical effect-JSON fallback without a preview line.
+    assert.equal(
+      renderOperationPreview(ledger.prepare(proposalInput({ operation: "storno" }))),
+      null,
+    );
+    assert.equal(
+      renderOperationPreview(
+        ledger.prepare(proposalInput({
+          operation: "meal-booking",
+          effect: { kind: "meal-booking", date: "2026-12-15", price: "3.85" },
+        })),
+      ),
+      "Eine Essensbestellung für Mila am Dienstag, 15.12.2026 buchen. Preis laut KitaPlus: 3,85 €.",
+    );
+    assert.equal(
+      renderOperationPreview(
+        ledger.prepare(proposalInput({
+          operation: "meal-booking",
+          effect: {
+            kind: "meal-booking",
+            date: "2026-02-30",
+            mealTypeName: "Mittagessen",
+            variantName: "Suppe",
+            price: "3.85",
+          },
+        })),
+      ),
+      null,
+    );
+    assert.equal(
+      renderOperationPreview(
+        ledger.prepare(proposalInput({ effect: { kind: "absence", reason: "unknown", startDate: "2026-12-15", endDate: "2026-12-15" } })),
+      ),
+      null,
+    );
+    // Keep the exact decimal value even if it has more than two fractional digits.
+    assert.equal(
+      renderOperationPreview(
+        ledger.prepare(proposalInput({
+          operation: "meal-booking",
+          effect: {
+            kind: "meal-booking",
+            date: "2026-12-15",
+            mealTypeName: "Mittagessen",
+            variantName: "Suppe",
+            price: "3.855",
+          },
+        })),
+      ),
+      "Mittagessen · Suppe für Mila am Dienstag, 15.12.2026 buchen. Preis laut KitaPlus: 3,855 €.",
+    );
+    // An unknown operation keeps the canonical fallback without a preview.
+    const storno = ledger.get(ledger.prepare(proposalInput({ operation: "storno" })).ref);
+    assert.ok(storno);
+    assert.doesNotMatch(renderApprovalSummary(storno), /Vorschau:/);
+  });
+});
+
+test("the preview escapes C1 and bidi controls in stored display strings", async (t) => {
+  await withLedger(t, async ({ ledger }) => {
+    const effect = JSON.parse(
+      '{"kind":"meal-booking","date":"2026-12-15","mealTypeName":"Mittag\\u009bessen",' +
+        '"variantName":"Sup\\u202eppe","price":"3.85"}',
+    );
+    const prepared = ledger.prepare(proposalInput({
+      operation: "meal-booking",
+      childName: "Mi\u202ela",
+      effect,
+    }));
+    const stored = ledger.get(prepared.ref);
+    const preview = renderOperationPreview(stored);
+    assert.ok(preview);
+    assert.doesNotMatch(preview.replaceAll("\n", ""), /[\p{Cc}\p{Cf}]/u);
+    assert.match(preview, /Mittag\\u009bessen/);
+    assert.match(preview, /Sup\\u202eppe/);
+    assert.match(preview, /für Mi\\u202ela/);
   });
 });
 

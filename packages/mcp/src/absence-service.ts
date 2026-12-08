@@ -164,6 +164,8 @@ interface AbsenceEffect {
   reason: AbsenceReason;
   startDate: string;
   endDate: string;
+  /** The verified meal state of the window, frozen with the effect. */
+  mealImpact: "no_meal_module" | "no_active_bookings";
   comment?: string;
   reasonText?: string;
 }
@@ -273,6 +275,7 @@ export class AbsenceService {
       );
     }
     const basis = this.#basisHash(accountId, selected, coverage, meal, from, to);
+    const mealImpact = meal.state === "no_meal_module" ? "no_meal_module" : "no_active_bookings";
     const effect: AbsenceEffect = {
       kind: OPERATION,
       childId: selected.child.id,
@@ -281,6 +284,7 @@ export class AbsenceService {
       reason: request.reason,
       startDate: from,
       endDate: to,
+      mealImpact,
       ...(comment === null ? {} : { comment }),
       ...(reasonText === null ? {} : { reasonText }),
     };
@@ -308,7 +312,7 @@ export class AbsenceService {
         fromDay: from,
         toDay: to,
         reason: request.reason,
-        mealImpact: meal.state === "no_meal_module" ? "no_meal_module" : "no_active_bookings",
+        mealImpact,
       },
     };
   }

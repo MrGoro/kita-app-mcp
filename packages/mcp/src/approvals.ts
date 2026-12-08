@@ -517,9 +517,174 @@ export async function openApprovalLedger(
 }
 
 /**
+ * The deterministic, human-readable one-line preview of one stored proposal,
+ * rendered only from the persisted, verified effect facts and the sanitized
+ * display labels — never from model-authored text, raw technical ids,
+ * user-supplied prices or authorization material. Operations without a
+ * known, complete effect answer `null` so callers keep their canonical
+ * fallback (the exact effect JSON). Shared between the approval CLI and the
+ * in-chat confirmation flow, so both show exactly the same wording.
+ *
+ * Meal bookings name child, meal type, variant, the concrete weekday with
+ * its Berlin date and the exact offered price in euros, plus a reorder
+ * indication when a prior booking is cancelled and re-ordered. Absences name
+ * child, the inclusive date range, the reason category and the exact text
+ * that will be sent, plus the verified meal impact for the window.
+ */
+export function renderOperationPreview(proposal: ApprovalProposal): string | null {
+  const effect = proposal.effect;
+  if (effect === null || typeof effect !== "object" || Array.isArray(effect)) return null;
+  if (proposal.operation === "meal-booking") return mealPreview(proposal, effect);
+  if (proposal.operation === "absence") return absencePreview(proposal, effect);
+  return null;
+}
+
+const GERMAN_WEEKDAYS = [
+  "Sonntag",
+  "Montag",
+  "Dienstag",
+  "Mittwoch",
+  "Donnerstag",
+  "Freitag",
+  "Samstag",
+] as const;
+
+const ISO_DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+/** The `[year, month, dayOfMonth]` parts of a validated `YYYY-MM-DD` string. */
+function isoParts(day: string): [number, number, number] {
+  const parts = day.split("-");
+  return [Number(parts[0]), Number(parts[1]), Number(parts[2])];
+}
+
+/** Strict `YYYY-MM-DD` calendar-day validation; no Date parsing of stored text. */
+function isValidDay(day: unknown): day is string {
+  if (typeof day !== "string" || !ISO_DAY_PATTERN.test(day)) return false;
+  const [year, month, dayOfMonth] = isoParts(day);
+  const date = new Date(Date.UTC(year, month - 1, dayOfMonth));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === dayOfMonth
+  );
+}
+
+/** `2026-12-15` → `Dienstag, 15.12.2026`; invalid days answer `null`. */
+function germanDate(day: string): string | null {
+  if (!isValidDay(day)) return null;
+  const [year, month, dayOfMonth] = isoParts(day);
+  const weekday = GERMAN_WEEKDAYS[new Date(Date.UTC(year, month - 1, dayOfMonth)).getUTCDay()];
+  return `${weekday}, ${pad2(dayOfMonth)}.${pad2(month)}.${year}`;
+}
+
+/** `2026-12-15` → `15.12.`; invalid days answer `null`. */
+function germanDayMonth(day: string): string | null {
+  if (!isValidDay(day)) return null;
+  const [, month, dayOfMonth] = isoParts(day);
+  return `${pad2(dayOfMonth)}.${pad2(month)}.`;
+}
+
+function pad2(value: number): string {
+  return value < 10 ? `0${value}` : String(value);
+}
+
+/** `2026-12-17` → `17.12.2026`; invalid days answer `null`. */
+function germanFullDate(day: string): string | null {
+  if (!isValidDay(day)) return null;
+  const [year, month, dayOfMonth] = isoParts(day);
+  return `${pad2(dayOfMonth)}.${pad2(month)}.${year}`;
+}
+
+/**
+ * The euro presentation of the exact decimal string KitaPlus sent, per the
+ * planning doc: the dot becomes a comma and ` €` is appended. Pure string
+ * transform — no float conversion or rounding. Unsupported values cannot
+ * produce a preview.
+ */
+function priceDisplay(price: unknown): string | null {
+  if (typeof price !== "string" || !/^-?\d+(?:\.\d+)?$/.test(price)) return null;
+  return `${price.replace(".", ",")} €`;
+}
+
+function mealPreview(proposal: ApprovalProposal, effect: Record<string, unknown>): string | null {
+  if (effect.kind !== "meal-booking" || !isValidDay(effect.date)) return null;
+  const date = germanDate(effect.date);
+  if (date === null) return null;
+  const price = priceDisplay(effect.price);
+  if (price === null) return null;
+  const type = typeof effect.mealTypeName === "string" ? effect.mealTypeName : null;
+  const variant = typeof effect.variantName === "string" ? effect.variantName : null;
+  const subject =
+    type === null && variant === null
+      ? `Eine Essensbestellung für ${safeText(proposal.childName)}`
+      : `${safeText(type ?? "Essen")}${variant === null ? "" : ` · ${safeText(variant)}`} für ${safeText(proposal.childName)}`;
+  const reorder =
+    effect.bookingEvidence === "cancelled-prior"
+      ? " Für diesen Tag wurde die frühere Bestellung bereits storniert."
+      : "";
+  return `${subject} am ${date} buchen. Preis laut KitaPlus: ${safeText(price)}.${reorder}`;
+}
+
+const ABSENCE_REASON_PHRASES: Readonly<Record<string, string>> = {
+  illness: "krankmelden",
+  vacation: "abmelden (Urlaub)",
+  other: "abmelden (Sonstiges)",
+};
+
+const ABSENCE_MEAL_IMPACT_PHRASES: Readonly<Record<string, string>> = {
+  no_active_bookings: "Für diese Tage sind keine aktiven Essensbuchungen vorhanden.",
+  no_meal_module: "Für diese Tage ist kein Essensmodul verfügbar.",
+};
+
+function absencePreview(proposal: ApprovalProposal, effect: Record<string, unknown>): string | null {
+  if (effect.kind !== "absence") return null;
+  const reason = effect.reason;
+  if (typeof reason !== "string" || !Object.hasOwn(ABSENCE_REASON_PHRASES, reason) ||
+      !isValidDay(effect.startDate) || !isValidDay(effect.endDate)) return null;
+  const phrase = ABSENCE_REASON_PHRASES[reason];
+  const child = safeText(proposal.childName);
+  let range: string;
+  if (effect.startDate === effect.endDate) {
+    const date = germanDate(effect.startDate);
+    if (date === null) return null;
+    range = `am ${date}`;
+  } else {
+    const from = germanDayMonth(effect.startDate);
+    const to = germanFullDate(effect.endDate);
+    if (from === null || to === null) return null;
+    const fromYear = effect.startDate.slice(0, 4) !== effect.endDate.slice(0, 4);
+    // Different years: the start is written with its year too, e.g.
+    // `vom 30.12.2026 bis einschließlich 02.01.2027`.
+    range = fromYear
+      ? `vom ${from}${effect.startDate.slice(0, 4)} bis einschließlich ${to}`
+      : `vom ${from} bis einschließlich ${to}`;
+  }
+  const impact =
+    typeof effect.mealImpact === "string"
+      ? (ABSENCE_MEAL_IMPACT_PHRASES[effect.mealImpact] ?? null)
+      : null;
+  // The exact reason and comment text that will be sent, verbatim as display
+  // data; only rendered when the stored effect actually carries them.
+  const texts = [
+    typeof effect.reasonText === "string" && effect.reasonText.length > 0
+      ? `Zu meldender Text: „${safeText(effect.reasonText)}“.`
+      : null,
+    typeof effect.comment === "string" && effect.comment.length > 0
+      ? `Kommentar: „${safeText(effect.comment)}“.`
+      : null,
+  ].filter((text): text is string => text !== null);
+  return [
+    `${child} ${range} ${phrase}.`,
+    ...(impact === null ? [] : [impact]),
+    ...texts,
+  ].join(" ");
+}
+
+/**
  * The deterministic, stable summary shown before a human decides. It names
  * the actual child, the inclusive dates, the cost and the side effects the
- * operation supplied, plus the exact effect contents. Every stored or
+ * operation supplied, the readable operation preview when the stored effect
+ * is a known, complete one, plus the exact effect contents. Every stored or
  * upstream-controlled string is rendered through a visible-escape renderer:
  * raw C0/C1 controls and Unicode format characters — including bidi
  * overrides, and inside JSON effect strings and keys — appear as literal
@@ -527,11 +692,13 @@ export async function openApprovalLedger(
  * (including non-ASCII letters) pass through unchanged.
  */
 export function renderApprovalSummary(proposal: ApprovalProposal): string {
+  const preview = renderOperationPreview(proposal);
   return [
     `KitaPlus-Freigabe ${proposal.ref}`,
     `Konto: ${safeText(proposal.accountId)}`,
     `Kind: ${safeText(proposal.childName)} (${safeText(proposal.childRef)})`,
     `Vorgang: ${proposal.operation}`,
+    ...(preview === null ? [] : [`Vorschau: ${preview}`]),
     `Zeitraum: ${proposal.fromDay} bis ${proposal.toDay} (inklusive)`,
     `Kosten: ${safeText(proposal.cost ?? "nicht angegeben")}`,
     ...(proposal.sideEffects.length === 0

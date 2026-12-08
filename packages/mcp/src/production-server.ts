@@ -26,8 +26,16 @@
  *   resource blob, nothing partial, no text conversion and no external storage.
  */
 
-import { McpServer } from "@modelcontextprotocol/server";
+import {
+  acceptedContent,
+  inputRequired,
+  inputResponse,
+  McpServer,
+  type RequestStateCodec,
+} from "@modelcontextprotocol/server";
 import { KitaPlusError } from "kitaplus-client";
+import { createHash } from "node:crypto";
+import { renderOperationPreview, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
 import { z } from "zod/v4";
 import {
   MessageSnapshotChangedError,
@@ -113,6 +121,37 @@ export interface MealBookingToolServices {
   authenticatedAccountId(): Promise<number>;
 }
 
+/**
+ * The opaque continuation state carried between the confirmation round trips.
+ * `ref` is the random MCP ledger ref of the proposal; `binding` fingerprints
+ * the exact tool, host, account, effect and normalized input so a continuation
+ * can never be replayed onto another call. No raw technical ids appear in the
+ * readable payload.
+ */
+export interface Continuation {
+  ref: string;
+  binding: string;
+}
+
+/**
+ * The injected, transport-verified confirmation seam. It exists only when the
+ * transport has already authenticated the host and can attest it; the default
+ * production runtime never supplies it, so the native confirmation tools stay
+ * unregistered and the legacy local-approval flow is the only write path.
+ */
+export interface TrustedConfirmationServices {
+  /** The authenticated host identity the continuation is bound to. */
+  hostId: string;
+  /** The shared F2 ledger the proposal lives in. */
+  ledger: ApprovalLedger;
+  /**
+   * The request-state codec minting and verifying the opaque continuation.
+   * TTL must stay short (five minutes or less in the test harness); the real
+   * ledger `decide` re-checks the proposal `expiresAt` independently.
+   */
+  codec: RequestStateCodec<Continuation>;
+}
+
 export interface ProductionServerServices {
   /** Calendar read operation behind `kita_list_events`. */
   calendar: CalendarService;
@@ -134,6 +173,13 @@ export interface ProductionServerServices {
    * directory.
    */
   mealBooking?: MealBookingToolServices;
+  /**
+   * The native confirmation tools are registered only when this is provided,
+   * which happens only through a transport that has authenticated the host.
+   * The default production runtime never injects it; the CLI approval flow
+   * (`kitaplus-mcp approve`) then stays the one write path.
+   */
+  trustedConfirmation?: TrustedConfirmationServices;
 }
 
 const dateString = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Expected YYYY-MM-DD.");
@@ -1129,11 +1175,124 @@ async function respond<I, O>(invoke: () => Promise<I>, project: (value: I) => O)
 }
 
 // ---------------------------------------------------------------------------
+// Native in-chat confirmation (multi-round-trip input_required / elicitation)
+// ---------------------------------------------------------------------------
+
+/**
+ * The strict confirmation form of the native elicit round trip. Only an
+ * accepted response whose content parses as `{ confirm: true }` can approve;
+ * anything else (decline, cancel, missing, false, extra keys) cannot.
+ */
+const nativeConfirmSchema = z.object({ confirm: z.boolean().describe("Diesen Auftrag verbindlich ausführen") });
+const nativeConfirmAnswer = nativeConfirmSchema.strict();
+
+/**
+ * The service-specific half of a native confirmation tool: the semantic tool
+ * name, the ledger operation kind, the session account proof, the one-shot
+ * prepare of the current call and the single send after an approved decision.
+ */
+type NativeOperation<Prepared extends { kind: string; actionRef?: string }> = {
+  /** The semantic tool name the continuation binding is tied to. */
+  tool: string;
+  /** The ledger operation kind ("absence" or "meal-booking"). */
+  operation: string;
+  /** The authenticated parent account id of the current session. */
+  accountId(): Promise<number>;
+  /** The prepare of this call; non-prepared kinds are projected normally. */
+  prepare(): Promise<Prepared>;
+  /** Projects a non-prepared prepare result for the model; never carries actionRef. */
+  projectPrepared(result: Prepared): Record<string, unknown>;
+  /** The single send after an approved decide; the service claims before the POST. */
+  submit(ref: string, accountId: number): Promise<Record<string, unknown>>;
+};
+
+/**
+ * The shared native confirmation flow behind `kita_book_meal` and
+ * `kita_report_absence`. It only runs when the transport injected a trusted
+ * confirmation seam; the default production runtime never does.
+ *
+ * First call: prepare, load the fresh ledger row, re-check account, operation
+ * and `proposed` status, render the exact preview from the persisted effect,
+ * bind tool + host + account + effect hash + preview + normalized input into
+ * a SHA256 fingerprint and return an `inputRequired` elicit carrying the
+ * codec-minted opaque continuation `{ ref, binding }`.
+ *
+ * Resume call: the codec-verified state is re-checked against a freshly
+ * recomputed binding, then only an accepted elicit response with
+ * `{ confirm: true }` reaches `ledger.decide("approve")` and the single
+ * service send; decline, cancel, invalid, false or missing answers end as
+ * `cancelled` or `not_confirmed` without any send. Replays and concurrent
+ * resumes are handled by the final decide and the claim-before-POST inside
+ * the service: at most one send ever happens.
+ */
+async function runNativeConfirmation<Prepared extends { kind: string; actionRef?: string }>(
+  trust: TrustedConfirmationServices,
+  operation: NativeOperation<Prepared>,
+  args: Record<string, unknown>,
+  state: Continuation | undefined,
+  responses: Parameters<typeof inputResponse>[0],
+) {
+  try {
+    const accountId = await operation.accountId();
+    const ref = state?.ref;
+    const prepared = ref === undefined ? await operation.prepare() : null;
+    if (prepared && (prepared.kind !== "prepared" || !prepared.actionRef)) {
+      return successResult(operation.projectPrepared(prepared));
+    }
+    const selectedRef = ref ?? prepared?.actionRef;
+    const proposal = selectedRef ? trust.ledger.get(selectedRef) : null;
+    if (!proposal || proposal.accountId !== String(accountId) ||
+        proposal.operation !== operation.operation || proposal.status !== "proposed") {
+      return failureResult(toolFailure("not_found", "Der Auftrag ist nicht verfügbar.", null));
+    }
+    const preview = renderOperationPreview(proposal);
+    if (!preview) {
+      return failureResult(toolFailure("business_conflict", "Die Vorschau kann nicht eindeutig erstellt werden.", null));
+    }
+    const keyOrder = Object.keys(args).sort();
+    const binding = createHash("sha256").update(JSON.stringify([
+      operation.tool, trust.hostId, accountId, proposal.effectHash, preview,
+      keyOrder.map(key => [key, args[key]]),
+    ])).digest("hex");
+    if (state === undefined) {
+      return inputRequired({
+        requestState: await trust.codec.mint({ ref: proposal.ref, binding }),
+        inputRequests: { confirm: inputRequired.elicit({ message: preview, requestedSchema: nativeConfirmSchema }) },
+      });
+    }
+    if (state.binding !== binding) {
+      return failureResult(toolFailure("not_found", "Der Freigabeauftrag passt nicht mehr.", null));
+    }
+    const answer = inputResponse(responses, "confirm");
+    const content = acceptedContent(responses, "confirm", nativeConfirmAnswer);
+    if (answer.kind === "elicit" && (answer.action === "decline" || answer.action === "cancel" ||
+        (answer.action === "accept" && content?.confirm === false))) {
+      trust.ledger.decide(proposal.ref, "deny");
+      return successResult({ status: "cancelled" });
+    }
+    if (answer.kind !== "elicit" || answer.action !== "accept" || content?.confirm !== true) {
+      return successResult({ status: "not_confirmed" });
+    }
+    trust.ledger.decide(proposal.ref, "approve");
+    return successResult(await operation.submit(proposal.ref, accountId));
+  } catch (error) {
+    return failureResult(mapToolError(error));
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Server factory
 // ---------------------------------------------------------------------------
 
 export function createProductionServer(version: string, services: ProductionServerServices): McpServer {
-  const server = new McpServer({ name: "kitaplus-mcp", version });
+  const trust = services.trustedConfirmation;
+  // The codec verifies the echoed requestState before any handler runs; the
+  // seam answers an invalid or expired state with the frozen -32602. This
+  // option exists only for an injected, transport-verified confirmation seam.
+  const server = new McpServer(
+    { name: "kitaplus-mcp", version },
+    trust ? { requestState: { verify: (state, ctx) => trust.codec.verify(state, ctx) } } : undefined,
+  );
 
   server.registerTool(
     "kita_list_events",
@@ -1330,7 +1489,7 @@ export function createProductionServer(version: string, services: ProductionServ
   // grants write access: a send happens only for a previously prepared,
   // human-approved proposal in the same private state directory.
   const absence = services.absence;
-  if (absence) {
+  if (absence && !trust) {
     server.registerTool(
       "kita_prepare_absence",
       {
@@ -1405,7 +1564,7 @@ export function createProductionServer(version: string, services: ProductionServ
   // alone never grants write access: a send happens only for a previously
   // prepared, human-approved proposal in the same private state directory.
   const mealBooking = services.mealBooking;
-  if (mealBooking) {
+  if (mealBooking && !trust) {
     server.registerTool(
       "kita_prepare_meal_booking",
       {
@@ -1470,6 +1629,117 @@ export function createProductionServer(version: string, services: ProductionServ
           return failureResult(mapToolError(error));
         }
       },
+    );
+  }
+
+  // The native confirmation tools exist only when a transport injected the
+  // trusted confirmation seam; the default production runtime never does, so
+  // the legacy local-approval flow stays the only write path there. They
+  // prepare, show the exact preview and send only after an explicit
+  // confirmed answer in the host; the service still re-proves the account
+  // and claims before the one and only send.
+  if (trust && absence) {
+    server.registerTool(
+      "kita_report_absence",
+      {
+        title: "Abwesenheit melden",
+        description:
+          "Meldet für genau ein Kind genau eine ganztägige Abwesenheit (Europe/Berlin, heute " +
+          "oder später, höchstens 28 einschließbare Tage). Ohne child_ref werden bei mehreren " +
+          "Kindern die Auswahl mit Bezeichnung, Einrichtung und unsichtbarer Referenz child_ref " +
+          "gelistet; mit child_ref wird genau dieses Kind geprüft. Das Werkzeug bereitet die " +
+          "Meldung vor, zeigt die exakte Wirkung zur Bestätigung im Host und sendet nur nach " +
+          "ausdrücklicher Bestätigung durch die Eltern; ohne Bestätigung wird nie etwas " +
+          "gesendet. Aktive Buchungen, unklare Nachweise und überlappende bestehende Meldungen " +
+          "werden abgelehnt; ein exakt bereits abgedeckter Zeitraum wird als already-reported " +
+          "ausgewiesen. Rufe dieses Werkzeug auf, wenn gemeldet werden soll, dass ein Kind fehlt.",
+        inputSchema: prepareAbsenceInput,
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      },
+      (args, ctx) =>
+        runNativeConfirmation(
+          trust,
+          {
+            tool: "kita_report_absence",
+            operation: "absence",
+            // The service re-proves this account against the sending bearer.
+            accountId: () => absence.authenticatedAccountId(),
+            prepare: () =>
+              absence.service.prepareAbsence({
+                from: args.from,
+                to: args.to,
+                reason: args.reason,
+                // Explicit texts only; null is not a value the service accepts.
+                ...(args.reason_text == null ? {} : { reasonText: args.reason_text }),
+                ...(args.comment == null ? {} : { comment: args.comment }),
+                ...(args.child_ref == null ? {} : { childRef: args.child_ref }),
+              }),
+            // Native results never carry the ledger actionRef.
+            projectPrepared: (result) => {
+              const { actionRef: _actionRef, ...rest } = projectPrepareAbsence(result);
+              return rest;
+            },
+            submit: async (ref, accountId) =>
+              projectSubmitAbsence(
+                await absence.service.submitAbsence({ actionRef: ref, accountId }),
+              ),
+          },
+          args,
+          ctx.mcpReq.requestState<Continuation>(),
+          ctx.mcpReq.inputResponses,
+        ),
+    );
+  }
+
+  if (trust && mealBooking) {
+    server.registerTool(
+      "kita_book_meal",
+      {
+        title: "Mahlzeit buchen",
+        description:
+          "Bucht für genau ein Kind genau eine Mahlzeit für genau einen Tag (Europe/Berlin, " +
+          "heute oder später). Ohne child_ref werden bei mehreren buchbaren Kindern die Auswahl " +
+          "mit Bezeichnung, Einrichtung und unsichtbarer Referenz child_ref gelistet; mit " +
+          "child_ref wird genau dieses Kind geprüft. Ohne variant_ref werden bei mehreren " +
+          "bestellbaren Varianten die Auswahl mit Bezeichnung, Mahlzeit und exaktem Preis " +
+          "gelistet. Das Werkzeug bereitet die Bestellung vor, zeigt die exakte Wirkung mit " +
+          "Preis zur Bestätigung im Host und sendet nur nach ausdrücklicher Bestätigung durch " +
+          "die Eltern; ohne Bestätigung wird nie etwas gesendet. Eine bestehende aktive Buchung " +
+          "des Tages wird als already-booked ausgewiesen und nie überschrieben; Abwesenheiten " +
+          "und unklare Buchungs- oder Angebotslagen werden abgelehnt. Rufe dieses Werkzeug " +
+          "auf, wenn eine Mahlzeit bestellt werden soll.",
+        inputSchema: prepareMealBookingInput,
+        annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+      },
+      (args, ctx) =>
+        runNativeConfirmation(
+          trust,
+          {
+            tool: "kita_book_meal",
+            operation: "meal-booking",
+            // The service re-proves this account against the sending bearer.
+            accountId: () => mealBooking.authenticatedAccountId(),
+            prepare: () =>
+              mealBooking.service.prepareMealBooking({
+                date: args.date,
+                // Opaque references only; null is not a value the service accepts.
+                ...(args.child_ref == null ? {} : { childRef: args.child_ref }),
+                ...(args.variant_ref == null ? {} : { variantRef: args.variant_ref }),
+              }),
+            // Native results never carry the ledger actionRef.
+            projectPrepared: (result) => {
+              const { actionRef: _actionRef, ...rest } = projectPrepareMealBooking(result);
+              return rest;
+            },
+            submit: async (ref, accountId) =>
+              projectSubmitMealBooking(
+                await mealBooking.service.submitMealBooking({ actionRef: ref, accountId }),
+              ),
+          },
+          args,
+          ctx.mcpReq.requestState<Continuation>(),
+          ctx.mcpReq.inputResponses,
+        ),
     );
   }
 

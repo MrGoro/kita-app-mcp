@@ -18,6 +18,7 @@ import { openApprovalLedger } from "../dist/approvals.js";
 import { MealService } from "../dist/meal-service.js";
 import { KitaPlusClient, MemorySessionStore } from "kitaplus-client";
 import { FakeTransport, makeSession, jsonResponse, NOW } from "../../client/test-support/upstream.mjs";
+import { nativeConfirmationFixture } from "../test-support/native-confirmation.mjs";
 
 // NOW is 2027-01-15T09:00 in Europe/Berlin, so the synthetic window below is
 // strictly later than the local today the workflow binds to.
@@ -189,6 +190,37 @@ async function connectedClient(t, services) {
   await client.connect(clientTransport);
   return client;
 }
+
+test("native absence confirmation shows the exact texts and cancel sends nothing", async (t) => {
+  const h = await harness(t);
+  const fixture = await nativeConfirmationFixture(t, h);
+  const { client, prompts } = await fixture.connect({
+    respond: () => {
+      assert.equal(h.state.saves.length, 0);
+      return prompts.length === 1 ? { action: "cancel" } : { action: "accept", content: { confirm: true } };
+    },
+  });
+  const call = () => client.callTool({
+    name: "kita_report_absence",
+    arguments: { from: FROM, to: TO, reason: "other", reason_text: "Familientermin", comment: "Abholung privat" },
+  });
+  const cancelled = await call();
+  assert.equal(cancelled.structuredContent?.status, "cancelled", JSON.stringify(cancelled));
+  assert.equal(h.state.saves.length, 0);
+  const result = await call();
+  assert.equal(result.structuredContent.status, "submitted");
+  assert.equal(result.structuredContent.confirmation, "sent");
+  assert.equal(h.state.saves.length, 1);
+  assert.equal(prompts.length, 2);
+  for (const { message } of prompts) {
+    assert.match(message, /Mila/);
+    assert.match(message, /20\.01\. bis einschließlich 21\.01\.2027/);
+    assert.match(message, /Sonstiges/);
+    assert.match(message, /Familientermin/);
+    assert.match(message, /Abholung privat/);
+    assert.match(message, /keine aktiven Essensbuchungen/i);
+  }
+});
 
 function assertFailure(result) {
   assert.equal(result.isError, true);
