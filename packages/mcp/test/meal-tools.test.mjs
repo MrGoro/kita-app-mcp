@@ -62,6 +62,8 @@ function mealHarness(spec = {}) {
       return jsonResponse(state.kinder);
     }
     if (url.pathname === "/vpp/bestelldaten") {
+      // Lets a test change the profile between the first proof and the final check.
+      spec.onMealRead?.(state);
       return jsonResponse({ success: true, data: state.mealData });
     }
     if (url.pathname === "/vpp/verpflegungskonten") {
@@ -178,7 +180,8 @@ test("kita_list_meal_bookings reports one honest status per window day", async (
           id: 9094,
           name: "Mittagessen",
           varianten: [
-            { id: 9093, name: "Nudeln", preis: "3.85", bestellung: { id: 9099, istAbbestellt: false } },
+            // The confirmed amount is the booking's own betrag, not the variant price.
+            { id: 9093, name: "Nudeln", preis: "3.85", bestellung: { id: 9099, istAbbestellt: false, betrag: "2.40" } },
           ],
         },
       ],
@@ -218,22 +221,36 @@ test("kita_list_meal_bookings reports one honest status per window day", async (
         {
           name: "Mittagessen",
           varianten: [
+            // A booking without betrag carries no amount, never the variant price.
             { name: "Nudeln", preis: "3.85", bestellung: { istAbbestellt: false } },
             { name: "Kuchen" },
           ],
         },
       ],
     },
+    {
+      // Duplicate date with two variants that are both explicitly unbooked:
+      // no negative status may be asserted.
+      datum: "2026-06-18",
+      mahlzeitArten: [{ name: "Mittagessen", varianten: [{ name: "Nudeln", bestellung: null }] }],
+    },
+    {
+      // Duplicate date with only canceled entries: still never "cancelled".
+      datum: "2026-06-19",
+      mahlzeitArten: [{ name: "Mittagessen", varianten: [{ name: "Nudeln", bestellung: { istAbbestellt: true } }] }],
+    },
   ];
+  // 06-17, 06-18 and 06-19 are each reported twice; 06-15 and 06-20 are missing.
+  const repeated = [days[5], days[6], days[7]];
   const { services } = mealHarness({
     kinder: profile(ANNA),
-    mealData: [bookingRow(5001, 6001, [...days, ...days.slice(5, 6)])], // 06-17 reported twice
+    mealData: [bookingRow(5001, 6001, [...days, ...repeated])],
   });
   const client = await connectedClient(t, services);
 
   const result = await client.callTool({
     name: "kita_list_meal_bookings",
-    arguments: { from: "2026-06-11", to: "2026-06-18" },
+    arguments: { from: "2026-06-11", to: "2026-06-20" },
   });
   assert.equal(result.isError, undefined);
   const { child, days: reports, coverage, warnings } = result.structuredContent;
@@ -242,14 +259,17 @@ test("kita_list_meal_bookings reports one honest status per window day", async (
   // Exactly one report per window day, dates sorted and unique.
   assert.deepEqual(
     reports.map((day) => day.date),
-    ["2026-06-11", "2026-06-12", "2026-06-13", "2026-06-14", "2026-06-15", "2026-06-16", "2026-06-17", "2026-06-18"],
+    [
+      "2026-06-11", "2026-06-12", "2026-06-13", "2026-06-14", "2026-06-15",
+      "2026-06-16", "2026-06-17", "2026-06-18", "2026-06-19", "2026-06-20",
+    ],
   );
   const byDate = Object.fromEntries(reports.map((day) => [day.date, day]));
 
   assert.deepEqual(byDate["2026-06-11"], {
     date: "2026-06-11",
     status: "active",
-    bookings: [{ mealType: "Mittagessen", variant: "Nudeln", price: "3.85" }],
+    bookings: [{ mealType: "Mittagessen", variant: "Nudeln", price: "2.40" }],
     incomplete: false,
   });
   assert.equal(byDate["2026-06-12"].status, "cancelled");
@@ -265,17 +285,32 @@ test("kita_list_meal_bookings reports one honest status per window day", async (
   });
   assert.equal(byDate["2026-06-16"].status, "unverified");
   assert.equal(byDate["2026-06-16"].incomplete, true);
-  // The visible active booking survives the unknown sibling variant.
+  // The visible active booking survives the unknown sibling variant; the amount
+  // stays null because the booking itself carries none.
   assert.equal(byDate["2026-06-17"].status, "active");
   assert.deepEqual(byDate["2026-06-17"].bookings, [
-    { mealType: "Mittagessen", variant: "Nudeln", price: "3.85" },
+    { mealType: "Mittagessen", variant: "Nudeln", price: null },
   ]);
   assert.equal(byDate["2026-06-17"].incomplete, true);
-  assert.equal(byDate["2026-06-18"].status, "unverified");
-  assert.equal(byDate["2026-06-18"].incomplete, true);
+  // Duplicated or canceled-only days keep positive evidence out but never
+  // assert a negative status.
+  assert.deepEqual(byDate["2026-06-18"], {
+    date: "2026-06-18",
+    status: "unverified",
+    bookings: [],
+    incomplete: true,
+  });
+  assert.deepEqual(byDate["2026-06-19"], {
+    date: "2026-06-19",
+    status: "unverified",
+    bookings: [],
+    incomplete: true,
+  });
+  assert.equal(byDate["2026-06-20"].status, "unverified");
+  assert.equal(byDate["2026-06-20"].incomplete, true);
 
-  assert.equal(coverage.daysRequested, 8);
-  assert.equal(coverage.daysReported, 6);
+  assert.equal(coverage.daysRequested, 10);
+  assert.equal(coverage.daysReported, 8);
   assert.equal(coverage.status, "partial");
   const codes = warnings.map((warning) => warning.code);
   assert.ok(codes.includes("missing-meal-days"));
@@ -349,6 +384,43 @@ test("kita_list_meal_bookings limits the window to 31 inclusive days", async (t)
     arguments: { from: "2026-02-30", to: "2026-03-01" },
   });
   assert.equal(assertFailure(impossible).code, "invalid_input");
+
+  // A very large rejected range fails on one subtraction, never on a full scan.
+  const huge = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "0001-01-01", to: "9999-12-31" },
+  });
+  assert.equal(assertFailure(huge).code, "invalid_input");
+});
+
+test("kita_list_meal_bookings keeps inclusive year, leap and month boundaries", async (t) => {
+  const { services } = mealHarness({ kinder: profile(ANNA) });
+  const client = await connectedClient(t, services);
+
+  const earliest = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "0001-01-01", to: "0001-01-31" },
+  });
+  assert.equal(earliest.isError, undefined);
+  assert.equal(earliest.structuredContent.days.length, 31);
+  assert.equal(earliest.structuredContent.days[0].date, "0001-01-01");
+  assert.equal(earliest.structuredContent.days.at(-1).date, "0001-01-31");
+
+  const leap = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2024-02-01", to: "2024-03-01" },
+  });
+  assert.equal(leap.isError, undefined);
+  assert.equal(leap.structuredContent.days.length, 30, "leap February counts 29 days");
+  assert.ok(leap.structuredContent.days.some((day) => day.date === "2024-02-29"));
+
+  const latest = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "9999-12-02", to: "9999-12-31" },
+  });
+  assert.equal(latest.isError, undefined);
+  assert.equal(latest.structuredContent.days.length, 30);
+  assert.equal(latest.structuredContent.days.at(-1).date, "9999-12-31");
 });
 
 test("kita_list_meal_bookings excludes guests and inactive children, never guesses", async (t) => {
@@ -408,6 +480,76 @@ test("kita_list_meal_bookings rejects stale or malformed child references safely
   assert.equal(assertFailure(malformed).code, "invalid_input");
 });
 
+test("kita_list_meal_bookings rechecks the exact child tuple after the read", async (t) => {
+  // The read itself succeeds, but the profile changes mid-call: the final
+  // check re-applies the verified criteria, so a changed external id or an
+  // explicit VPP deactivation fails closed instead of passing. The mutation
+  // arms only after the reference was listed, so the first call stays clean.
+  const readDay = () => [{ datum: "2026-06-11", mahlzeitArten: [] }];
+  let armed = false;
+
+  const changedExternal = mealHarness({
+    kinder: profile(ANNA),
+    mealData: [bookingRow(5001, 6001, readDay())],
+    onMealRead: (state) => {
+      if (armed) state.kinder = profile(child(5001, "Anna", 6999));
+    },
+  });
+  const externalClient = await connectedClient(t, changedExternal.services);
+  const listedExternal = await externalClient.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-11" },
+  });
+  assert.equal(listedExternal.isError, undefined);
+  const externalRef = listedExternal.structuredContent.children[0].child_ref;
+  armed = true;
+  const externalStale = await externalClient.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-11", child_ref: externalRef },
+  });
+  assert.equal(assertFailure(externalStale).code, "not_found");
+
+  armed = false;
+  const deactivated = mealHarness({
+    kinder: profile(ANNA),
+    mealData: [bookingRow(5001, 6001, readDay())],
+    onMealRead: (state) => {
+      if (armed) state.kinder = profile(child(5001, "Anna", 6001, { istVppAktiv: false }));
+    },
+  });
+  const deactivationClient = await connectedClient(t, deactivated.services);
+  const listedDeactivated = await deactivationClient.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-11" },
+  });
+  const deactivationRef = listedDeactivated.structuredContent.children[0].child_ref;
+  armed = true;
+  const deactivatedFailure = await deactivationClient.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-11", child_ref: deactivationRef },
+  });
+  assert.equal(assertFailure(deactivatedFailure).code, "not_found");
+});
+
+test("kita_list_meal_bookings rejects an ambiguous duplicated child binding", async (t) => {
+  // Two kinder entries with the identical tuple would bind one reference to
+  // two candidates; the ambiguous child stays out instead of being guessed.
+  const { services } = mealHarness({ kinder: profile(child(5001, "Anna", 6001), child(5001, "Anna", 6001), BEN) });
+  const client = await connectedClient(t, services);
+
+  const result = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2026-06-11", to: "2026-06-11" },
+  });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(
+    result.structuredContent.children.map((entry) => entry.label),
+    ["Ben"],
+  );
+  const refs = result.structuredContent.children.map((entry) => entry.child_ref);
+  assert.equal(new Set(refs).size, refs.length, "references stay unique");
+});
+
 // ---------------------------------------------------------------------------
 // kita_get_meal_balance
 // ---------------------------------------------------------------------------
@@ -417,47 +559,121 @@ const ACCOUNTS = [
     id: 9087,
     istAktiv: true,
     kontostand: "0.00",
+    bezeichnung: "Konto Nord",
     iban: "DE00000000000000000000",
     bankkontoStatus: 0,
     einrichtungId: 10,
   },
-  { id: 9088, istAktiv: true, kontostand: "25.50", einrichtungId: 10 },
+  { id: 9088, istAktiv: true, kontostand: "25.50", bezeichnung: "Konto Süd", einrichtungId: 10 },
   // Explicitly inactive and unlinked: both reasons keep it out.
   { id: 9089, istAktiv: false, kontostand: "5.00", einrichtungId: 10 },
   // Unlinked: never selected for this profile.
   { id: 9090, istAktiv: true, kontostand: "7.25", einrichtungId: 10 },
 ];
 
-test("kita_get_meal_balance keeps decimal balances and hides bank fields", async (t) => {
-  const { services } = mealHarness({ mealAccounts: ACCOUNTS });
+test("kita_get_meal_balance lists choices without balances, then resolves one account", async (t) => {
+  // Two linked accounts, one linked account KitaPlus does not report, one
+  // explicitly inactive and one unlinked account that must never appear.
+  const missingLink = child(5005, "Nina", 6005, {
+    elternkonto: {
+      id: 300,
+      verpflegungskontoId: 9091,
+      einrichtung: { id: 10, currentStammdaten: { name: "Kita Nord" } },
+    },
+  });
+  const { services, state } = mealHarness({
+    kinder: profile(ANNA, BEN, missingLink),
+    mealAccounts: ACCOUNTS,
+  });
   const client = await connectedClient(t, services);
 
-  const result = await client.callTool({ name: "kita_get_meal_balance", arguments: {} });
-  assert.equal(result.isError, undefined);
-  assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
-  const { accounts } = result.structuredContent;
+  const listed = await client.callTool({ name: "kita_get_meal_balance", arguments: {} });
+  assert.equal(listed.isError, undefined);
+  const { accounts: choices, warnings } = listed.structuredContent;
 
-  // Only the two accounts the parents actually link (via verpflegungskontoId).
+  // Several eligible accounts and no reference: labels and references only.
   assert.deepEqual(
-    accounts.map((account) => account.balance),
-    ["0.00", "25.50"],
+    choices.map((account) => account.childNames),
+    [["Anna"], ["Ben"]],
   );
-  assert.equal(accounts[0].balance, "0.00", "a zero balance is a success");
-  for (const account of accounts) {
-    assert.match(account.meal_account_ref, /^[0-9a-f]{64}$/);
-    assert.equal(account.name, null, "no evidenced name stays null");
-    assert.equal(account.currency, null, "no evidenced currency stays null");
-    assert.equal(account.facilityName, "Kita Nord");
+  for (const choice of choices) {
+    assert.match(choice.meal_account_ref, /^[0-9a-f]{64}$/);
+    assert.equal(choice.balance, null, "no balance before the selection");
+    assert.equal(choice.currency, null, "no evidenced currency stays null");
   }
-  assert.deepEqual(accounts[0].childNames, ["Anna"]);
-  assert.deepEqual(accounts[1].childNames, ["Ben"]);
-  assert.notEqual(accounts[0].meal_account_ref, accounts[1].meal_account_ref);
+  assert.equal(choices[0].name, "Konto Nord", "the name comes from the verified bezeichnung field");
+  const codes = warnings.map((warning) => warning.code);
+  assert.ok(codes.includes("account-selection-required"));
+  assert.ok(codes.includes("meal-account-unavailable"), "the unreported linked account stays unknown");
 
-  const keys = collectKeys(result.structuredContent);
+  // Unlinked and explicitly inactive accounts never appear; bank fields stay out.
+  assert.ok(!JSON.stringify(listed.structuredContent).includes("DE00"));
+  const keys = collectKeys(listed.structuredContent);
   for (const forbidden of ["iban", "bankkontoStatus", "raw", "kontostand", "id", "einrichtungId"]) {
     assert.ok(!keys.has(forbidden), `response must not expose "${forbidden}"`);
   }
-  assert.ok(!JSON.stringify(result.structuredContent).includes("DE00"));
+
+  // Requested selection: exactly that account, a zero balance is a success.
+  const annaRef = choices.find((account) => account.childNames[0] === "Anna").meal_account_ref;
+  const benRef = choices.find((account) => account.childNames[0] === "Ben").meal_account_ref;
+  const selected = await client.callTool({
+    name: "kita_get_meal_balance",
+    arguments: { meal_account_ref: annaRef },
+  });
+  assert.equal(selected.isError, undefined);
+  assert.deepEqual(selected.structuredContent.accounts, [
+    {
+      meal_account_ref: annaRef,
+      name: "Konto Nord",
+      balance: "0.00",
+      currency: null,
+      facilityName: "Kita Nord",
+      childNames: ["Anna"],
+    },
+  ]);
+  const selectedCodes = selected.structuredContent.warnings.map((warning) => warning.code);
+  assert.ok(!selectedCodes.includes("account-selection-required"));
+  assert.ok(selectedCodes.includes("meal-account-unavailable"));
+
+  // Stale reference: Ben's parent link disappears before the call. Anna's
+  // account stays visible, but the stale reference is never resolved to it.
+  state.kinder = profile(ANNA, missingLink);
+  const stale = await client.callTool({
+    name: "kita_get_meal_balance",
+    arguments: { meal_account_ref: benRef },
+  });
+  const staleFailure = assertFailure(stale);
+  assert.equal(staleFailure.code, "not_found");
+  assert.match(staleFailure.message, /stale/i);
+
+  // Linked but explicitly inactive: the reference says the account is gone.
+  state.kinder = profile(ANNA, BEN, missingLink);
+  state.mealAccounts = ACCOUNTS.map((account) => (account.id === 9088 ? { ...account, istAktiv: false } : account));
+  const inactive = await client.callTool({
+    name: "kita_get_meal_balance",
+    arguments: { meal_account_ref: benRef },
+  });
+  const inactiveFailure = assertFailure(inactive);
+  assert.equal(inactiveFailure.code, "not_found");
+  assert.match(inactiveFailure.message, /no longer active/);
+
+  // Linked but missing from the listing: unknown, never read as inactive.
+  state.mealAccounts = ACCOUNTS.filter((account) => account.id !== 9088);
+  const missing = await client.callTool({
+    name: "kita_get_meal_balance",
+    arguments: { meal_account_ref: benRef },
+  });
+  const missingFailure = assertFailure(missing);
+  assert.equal(missingFailure.code, "not_found");
+  assert.match(missingFailure.message, /unknown/);
+
+  // Anna's own reference still resolves after all of that.
+  const still = await client.callTool({
+    name: "kita_get_meal_balance",
+    arguments: { meal_account_ref: annaRef },
+  });
+  assert.equal(still.isError, undefined);
+  assert.equal(still.structuredContent.accounts[0].balance, "0.00");
 });
 
 test("kita_get_meal_balance groups children that share one account", async (t) => {

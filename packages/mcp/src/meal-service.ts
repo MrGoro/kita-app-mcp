@@ -17,17 +17,23 @@
  *   (`isActive === false`) is excluded.
  *
  * Child and meal-account references are opaque HMAC-SHA256 hex digests under a
- * key derived from the private installation key. A reference is only ever
- * resolved by matching against a freshly enumerated authorized set; a valid
- * reference that no longer matches an enabled subject fails closed instead of
- * silently selecting another child or account.
+ * key derived from the private installation key. The child reference binds the
+ * exact tuple of internal and external child id, parent account and facility;
+ * a reference is only ever resolved by matching against a freshly enumerated
+ * authorized set, and an ambiguous duplicate binding is rejected. A reference
+ * that no longer matches an enabled subject fails closed instead of silently
+ * selecting another child or account.
  *
  * Booking evidence is read strictly from the parsed client types: a missing
  * day, a duplicate date or an unknown booking state is never proof of no
- * booking; visible active bookings survive mixed evidence and the day is
- * marked incomplete. The account balance keeps the exact decimal string
- * (zero is a success); currency stays null unless the response actually
- * carries one. Bank fields are never projected.
+ * booking, and a duplicate or unknown day never asserts a negative status;
+ * visible active bookings survive mixed evidence and the day is marked
+ * incomplete. A booking amount is only the exact decimal the booking record
+ * itself carries; the current variant price is not the confirmed amount. The
+ * account balance keeps the exact decimal string (zero is a success) for
+ * exactly one resolved account; currency stays null because the current
+ * contract carries no verified currency field. Bank fields are never
+ * projected.
  */
 
 import { createHmac, hkdfSync } from "node:crypto";
@@ -37,6 +43,7 @@ import type {
   FacilitiesAndChildren,
   KitaPlusClient,
   MealAccount,
+  MealBooking,
   MealDay,
   ParentAccountSummary,
 } from "kitaplus-client";
@@ -90,7 +97,11 @@ export interface ListMealBookingsRequest {
 export interface MealBookingLabel {
   mealType: string | null;
   variant: string | null;
-  /** Exact decimal price as KitaPlus sent it, or null when not evidenced. No currency is inferred. */
+  /**
+   * Exact decimal booking amount (`bestellung.betrag`) as KitaPlus sent it, or
+   * null when the booking does not carry one. The current variant price is not
+   * the confirmed amount, so it is never substituted. No currency is inferred.
+   */
   price: string | null;
 }
 
@@ -137,11 +148,17 @@ export interface GetMealBalanceRequest {
 
 export interface MealBalanceAccount {
   meal_account_ref: string;
-  /** Account name only when the response actually carries one. */
+  /** Account name from the verified PWA field `raw.bezeichnung`, or null. */
   name: string | null;
-  /** Exact decimal balance as sent, `"0.00"` included; null when not evidenced. */
+  /**
+   * Exact decimal balance as sent, `"0.00"` included. Only the resolved
+   * account carries one; while an account selection is required it stays null.
+   */
   balance: string | null;
-  /** Currency only when the response actually claims one; otherwise null. */
+  /**
+   * Null always: the current PWA contract carries no verified currency field,
+   * so no raw key is interpreted as one.
+   */
   currency: string | null;
   facilityName: string | null;
   /** Labels of the profile children that share this account. */
@@ -256,9 +273,9 @@ export class MealService {
       to,
     });
 
-    // A local shared session can change the profile mid-read: the child and
-    // its parent account must still be visible before the answer is released.
-    await this.#assertChildStillVisible(accountId, selected);
+    // A local shared session can change the profile mid-read: the exact child
+    // tuple must still be verified before the answer is released.
+    await this.#revalidateSelectedChild(accountId, selected.ref);
 
     const { reports, warnings, daysReported } = this.#reportDays(order.days, windowDates);
     const complete = warnings.length === 0;
@@ -283,13 +300,15 @@ export class MealService {
   /**
    * Verpflegungskonto balances of the current profile. Accounts are associated
    * through the verified parent `verpflegungskontoId` links, including
-   * multi-child and shared-account cases. Without a reference the tool lists
-   * every linked account with its balance; with a reference it resolves
-   * exactly that account and never falls back to another one.
+   * multi-child and shared-account cases. Exactly one account is resolved: the
+   * requested reference or, when unambiguous, the only eligible account. With
+   * several eligible accounts and no reference the tool lists the choices
+   * without balances. A stale reference is answered explicitly, never by
+   * silently selecting another account.
    */
   async getMealBalance(request: GetMealBalanceRequest = {}): Promise<GetMealBalanceResult> {
     const { accountId, profile } = await this.#authorizedProfile();
-    const links = this.#mealAccountLinks(accountId, profile);
+    const links = this.#mealAccountLinks(profile);
     if (links.size === 0) {
       throw new MealServiceError(
         "module-unavailable",
@@ -306,28 +325,74 @@ export class MealService {
       );
     }
 
-    const accounts = request.mealAccountRef
-      ? [this.#selectAccountByRef(subjects, request.mealAccountRef)]
-      : subjects;
-    const selectedIds = new Set(accounts.map((entry) => entry.account.id));
+    const selected = request.mealAccountRef
+      ? this.#selectAccountByRef(accountId, subjects, links, listed.accounts, request.mealAccountRef)
+      : subjects.length === 1
+        ? (subjects[0] ?? null)
+        : null;
 
-    // The profile can change in a shared local session: every selected account
-    // must still be linked and enabled before the answer is released.
-    await this.#assertAccountsStillLinked(accountId, selectedIds);
+    if (selected) {
+      // The profile can change in a shared local session: the account must
+      // still be linked before the balance is released.
+      await this.#assertAccountStillLinked(accountId, selected.account.id);
+    }
 
     return {
-      accounts: accounts.map((entry) => ({
+      accounts: (selected ? [selected] : subjects).map((entry) => ({
         meal_account_ref: entry.ref,
-        name: optionalString(entry.account.raw.name),
-        balance: entry.account.balance,
-        currency: optionalString(entry.account.raw.waehrung) ?? optionalString(entry.account.raw.currency),
+        name: optionalString(entry.account.raw.bezeichnung),
+        // A balance is only released for the resolved account.
+        balance: selected ? entry.account.balance : null,
+        currency: null,
         facilityName: entry.facilityName,
         childNames: entry.childNames,
       })),
       as_of: new Date(this.#now()).toISOString(),
-      warnings: [],
+      warnings: this.#balanceWarnings(selected, links, listed.accounts),
       next_cursor: null,
     };
+  }
+
+  /**
+   * Linked accounts KitaPlus did not report stay unknown and explicitly
+   * inactive ones stay excluded; both facts are reported without naming ids,
+   * and an unlinked account is never disclosed.
+   */
+  #balanceWarnings(
+    selected: VerifiedAccount | null,
+    links: Map<number, { parent: ParentAccountSummary; childNames: string[] }>,
+    listed: MealAccount[],
+  ): MealWarning[] {
+    const warnings: MealWarning[] = [];
+    if (!selected) {
+      warnings.push({
+        code: "account-selection-required",
+        message: "Several meal accounts are linked; pass one meal_account_ref to read its balance.",
+        action: "Pick one of the listed accounts and call the tool again with its meal_account_ref.",
+      });
+    }
+    let unavailable = 0;
+    let inactive = 0;
+    for (const linkedId of links.keys()) {
+      const account = listed.find((entry) => entry.id === linkedId);
+      if (!account) unavailable += 1;
+      else if (account.isActive === false) inactive += 1;
+    }
+    if (unavailable > 0) {
+      warnings.push({
+        code: "meal-account-unavailable",
+        message: `KitaPlus did not report ${unavailable} linked meal account(s); their state stays unknown.`,
+        action: "A missing account is not proof of inactivity; retry the call or ask KitaPlus.",
+      });
+    }
+    if (inactive > 0) {
+      warnings.push({
+        code: "meal-account-inactive",
+        message: `${inactive} linked meal account(s) are explicitly inactive and stay excluded.`,
+        action: "Check the KitaPlus app for the current status of the account.",
+      });
+    }
+    return warnings;
   }
 
   // -----------------------------------------------------------------------
@@ -343,10 +408,13 @@ export class MealService {
 
   /**
    * Children of the parsed `kinder[]` list with verified non-guest evidence,
-   * an active meal module, a matching parent account and an external id.
-   * PWA gastkinder never appear in this list; an explicit `istGast: true`
-   * and an explicit `vppActive: false` exclude an entry. Unknown flags are
-   * kept: a generic rejection is not inactive.
+   * an active meal module, a matching parent account and an external id. The
+   * reference binds the exact tuple of internal id, external id, parent
+   * account and facility; a child whose tuple is duplicated stays out instead
+   * of offering an ambiguous binding. PWA gastkinder never appear in this
+   * list; an explicit `istGast: true` and an explicit `vppActive: false`
+   * exclude an entry. Unknown flags are kept: a generic rejection is not
+   * inactive.
    */
   #verifiedChildren(accountId: number, profile: FacilitiesAndChildren): VerifiedChild[] {
     const verified: VerifiedChild[] = [];
@@ -355,19 +423,23 @@ export class MealService {
       if (child.vppActive === false) continue;
       const externalId = positiveInteger(child.raw.idExtern);
       if (externalId === null) continue;
-      if (child.parentAccountId === null) continue;
-      const parent = profile.parentAccounts.find((entry) => entry.id === child.parentAccountId);
+      const parentAccountId = child.parentAccountId;
+      if (parentAccountId === null) continue;
+      // The parent link must match the child's facility, not only its id.
+      const parent = profile.parentAccounts.find(
+        (entry) => entry.id === parentAccountId && entry.facilityId === child.facilityId,
+      );
       if (!parent) continue;
       verified.push({
         child,
         externalId,
-        parentAccountId: child.parentAccountId,
-        ref: this.#childRef(accountId, child.id),
+        parentAccountId,
+        ref: this.#childRef(accountId, child, externalId, parentAccountId),
         label: child.firstName,
         facilityName: this.#facilityName(profile, child.facilityId),
       });
     }
-    return verified;
+    return uniqueRefs(verified);
   }
 
   /**
@@ -375,7 +447,6 @@ export class MealService {
    * values, never the parent account ids. Explicit inactive accounts drop out.
    */
   #mealAccountLinks(
-    accountId: number,
     profile: FacilitiesAndChildren,
   ): Map<number, { parent: ParentAccountSummary; childNames: string[] }> {
     const links = new Map<number, { parent: ParentAccountSummary; childNames: string[] }>();
@@ -417,7 +488,9 @@ export class MealService {
         childNames: link.childNames,
       });
     }
-    return subjects;
+    // A duplicated listed id would bind one reference to two accounts; the
+    // ambiguous binding is rejected instead of resolved arbitrarily.
+    return uniqueRefs(subjects);
   }
 
   #facilityName(
@@ -432,8 +505,15 @@ export class MealService {
   // Opaque references: HMAC over domain, account and subject identity
   // -----------------------------------------------------------------------
 
-  #childRef(accountId: number, childId: number): string {
-    return this.#ref(`meal-refs/v1|child|${accountId}|${childId}`);
+  #childRef(
+    accountId: number,
+    child: ChildSummary,
+    externalId: number,
+    parentAccountId: number,
+  ): string {
+    return this.#ref(
+      `meal-refs/v1|child|${accountId}|${child.id}|${externalId}|${parentAccountId}|${child.facilityId ?? "none"}`,
+    );
   }
 
   #accountRef(accountId: number, mealAccountId: number): string {
@@ -466,54 +546,78 @@ export class MealService {
     return match;
   }
 
-  #selectAccountByRef(subjects: VerifiedAccount[], supplied: string): VerifiedAccount {
+  /**
+   * Resolve the referenced account against the current authorized candidates.
+   * A stale reference is classified against the linked ids only — explicitly
+   * inactive, no longer reported or no longer linked — so an unlinked account
+   * is never disclosed and another account is never selected silently.
+   */
+  #selectAccountByRef(
+    accountId: number,
+    subjects: VerifiedAccount[],
+    links: Map<number, { parent: ParentAccountSummary; childNames: string[] }>,
+    listed: MealAccount[],
+    supplied: string,
+  ): VerifiedAccount {
     this.#assertReferenceFormat(supplied, "meal-account");
     const match = subjects.find((entry) => entry.ref === supplied);
-    if (!match) {
+    if (match) return match;
+    for (const linkedId of links.keys()) {
+      if (this.#accountRef(accountId, linkedId) !== supplied) continue;
+      const account = listed.find((entry) => entry.id === linkedId);
+      if (account && account.isActive === false) {
+        throw new MealServiceError(
+          "not-visible",
+          "The referenced meal account is no longer active in this parent profile.",
+        );
+      }
       throw new MealServiceError(
         "not-visible",
-        "The referenced meal account is no longer visible or enabled in this parent profile.",
+        "The referenced meal account is no longer reported by KitaPlus; its state stays unknown.",
       );
     }
-    return match;
+    throw new MealServiceError(
+      "not-visible",
+      "The referenced meal account reference is stale; call the tool again for the current references.",
+    );
   }
 
   // -----------------------------------------------------------------------
   // Response-time verification against a possibly changed local session
   // -----------------------------------------------------------------------
 
-  async #assertChildStillVisible(accountId: number, selected: VerifiedChild): Promise<void> {
+  /**
+   * Re-verify the selected child with the same criteria as the initial
+   * enumeration: the exact tuple bound to the reference must still match one
+   * authorized child. A changed external id, parent, facility, a guest or
+   * VPP-inactive flag, or an ambiguous duplicate binding fails closed.
+   */
+  async #revalidateSelectedChild(accountId: number, ref: string): Promise<void> {
     const current = await this.#client.getAccountId();
-    const profile = await this.#client.getFacilitiesAndChildren();
     if (current.id !== accountId) {
       throw new MealServiceError("profile-changed", "The parent profile changed while the meal data was read.");
     }
-    const child = profile.children.find((entry) => entry.id === selected.child.id);
-    const stillVisible =
-      child !== undefined &&
-      child.raw.istGast !== true &&
-      child.parentAccountId === selected.child.parentAccountId &&
-      positiveInteger(child.raw.idExtern) !== null &&
-      profile.parentAccounts.some((entry) => entry.id === child.parentAccountId);
-    if (!stillVisible) {
-      throw new MealServiceError("profile-changed", "The selected child is no longer visible in this parent profile.");
+    const profile = await this.#client.getFacilitiesAndChildren();
+    const matches = this.#verifiedChildren(accountId, profile).filter((entry) => entry.ref === ref);
+    if (matches.length === 0) {
+      throw new MealServiceError("profile-changed", "The selected child is no longer visible or enabled in this parent profile.");
+    }
+    if (matches.length > 1) {
+      throw new MealServiceError("profile-changed", "The selected child reference is ambiguous in the current profile.");
     }
   }
 
-  async #assertAccountsStillLinked(accountId: number, selectedIds: Set<number>): Promise<void> {
+  async #assertAccountStillLinked(accountId: number, mealAccountId: number): Promise<void> {
     const current = await this.#client.getAccountId();
     if (current.id !== accountId) {
       throw new MealServiceError("profile-changed", "The parent profile changed while the meal data was read.");
     }
     const profile = await this.#client.getFacilitiesAndChildren();
-    const links = this.#mealAccountLinks(accountId, profile);
-    for (const id of selectedIds) {
-      if (!links.has(id)) {
-        throw new MealServiceError(
-          "profile-changed",
-          "A selected meal account is no longer linked to this parent profile.",
-        );
-      }
+    if (!this.#mealAccountLinks(profile).has(mealAccountId)) {
+      throw new MealServiceError(
+        "profile-changed",
+        "The selected meal account is no longer linked to this parent profile.",
+      );
     }
   }
 
@@ -577,15 +681,15 @@ export class MealService {
             variantCount += 1;
             if (variant.bookingState === "booked") {
               if (variant.booking?.isCancelled === false) {
-                // A duplicated day repeats the same evidence; the label is
-                // listed once and the duplicate already marks the day.
-                const key = JSON.stringify([mealType.name, variant.name, variant.price]);
+                // Only fully identical evidence collapses; distinct bookings
+                // with the same label are never collapsed.
+                const key = JSON.stringify([mealType.name, variant.raw]);
                 if (!bookingKeys.has(key)) {
                   bookingKeys.add(key);
                   bookings.push({
                     mealType: mealType.name,
                     variant: variant.name,
-                    price: variant.price,
+                    price: bookingAmount(variant.booking),
                   });
                 }
               } else if (variant.booking?.isCancelled === true) {
@@ -604,8 +708,11 @@ export class MealService {
 
       let status: MealDayStatus;
       if (bookings.length > 0) status = "active";
-      else if (cancelled > 0) status = "cancelled";
-      else if (unknown) status = "unverified";
+      else if (duplicate || unknown) {
+        // Duplicate or unknown evidence keeps positive findings but never
+        // asserts a negative status, not even next to a canceled entry.
+        status = "unverified";
+      } else if (cancelled > 0) status = "cancelled";
       else if (variantCount === 0) status = "no_offer";
       else status = "no_booking";
       // Visible active bookings survive mixed evidence; the day says so.
@@ -648,8 +755,11 @@ export class MealService {
 }
 
 // ---------------------------------------------------------------------------
-// Input window: strict dates, at most 31 inclusive days, no Date.UTC shifting
+// Input window: strict dates, at most 31 inclusive days, UTC date-only
+// arithmetic. A huge rejected range fails on one subtraction, never on a scan.
 // ---------------------------------------------------------------------------
+
+const DAY_MS = 86_400_000;
 
 function strictWindow(from: string, to: string): { from: string; to: string } {
   for (const [name, value] of [
@@ -663,47 +773,42 @@ function strictWindow(from: string, to: string): { from: string; to: string } {
   if (from > to) {
     throw new InvalidInputError("from must not be after to.");
   }
-  if (dayCount(from, to) > MAX_MEAL_WINDOW_DAYS) {
+  if ((utcDayMs(to) - utcDayMs(from)) / DAY_MS + 1 > MAX_MEAL_WINDOW_DAYS) {
     throw new InvalidInputError(`The meal window is limited to ${MAX_MEAL_WINDOW_DAYS} inclusive days.`);
   }
   return { from, to };
 }
 
-function dayCount(from: string, to: string): number {
-  let count = 1;
-  let current: string | null = from;
-  while (current !== null && current !== to) {
-    current = nextDay(current);
-    count += 1;
-  }
-  return count;
+/**
+ * A `YYYY-MM-DD` string as UTC date-only milliseconds. Both endpoints take the
+ * same `setUTCFullYear` path, so years 0001-0099 keep their real year (the
+ * `Date.UTC` constructor would shift them to 1901-1999) and the difference of
+ * two date-only values is an exact multiple of a day, DST-independent.
+ */
+function utcDayMs(date: string): number {
+  const parsed = new Date(0);
+  parsed.setUTCHours(0, 0, 0, 0);
+  parsed.setUTCFullYear(Number(date.slice(0, 4)), Number(date.slice(5, 7)) - 1, Number(date.slice(8, 10)));
+  return parsed.getTime();
+}
+
+function formatUtcDay(ms: number): string {
+  const parsed = new Date(ms);
+  return (
+    `${String(parsed.getUTCFullYear()).padStart(4, "0")}-` +
+    `${String(parsed.getUTCMonth() + 1).padStart(2, "0")}-` +
+    `${String(parsed.getUTCDate()).padStart(2, "0")}`
+  );
 }
 
 function enumerateDays(from: string, to: string): string[] {
+  const start = utcDayMs(from);
+  const count = (utcDayMs(to) - start) / DAY_MS + 1;
   const dates: string[] = [];
-  let current: string | null = from;
-  while (current !== null) {
-    dates.push(current);
-    if (current === to) break;
-    current = nextDay(current);
+  for (let index = 0; index < count; index += 1) {
+    dates.push(formatUtcDay(start + index * DAY_MS));
   }
   return dates;
-}
-
-/** The next calendar day as `YYYY-MM-DD`, or null past 9999-12-31. */
-function nextDay(date: string): string | null {
-  const year = Number(date.slice(0, 4));
-  const month = Number(date.slice(5, 7));
-  const day = Number(date.slice(8, 10));
-  const daysInMonth = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0;
-  if (day < daysInMonth) {
-    return `${date.slice(0, 8)}${String(day + 1).padStart(2, "0")}`;
-  }
-  if (month < 12) {
-    return `${date.slice(0, 5)}${String(month + 1).padStart(2, "0")}01`;
-  }
-  if (year >= 9999) return null;
-  return `${String(year + 1).padStart(4, "0")}-01-01`;
 }
 
 function isLeapYear(year: number): boolean {
@@ -717,6 +822,26 @@ function isExistingCalendarDate(value: string): boolean {
   if (year < 1 || year > 9999 || month < 1 || month > 12) return false;
   const daysInMonth = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
   return day >= 1 && day <= (daysInMonth[month - 1] ?? 0);
+}
+
+/**
+ * Drop entries whose reference is bound to more than one candidate: an
+ * ambiguous binding is rejected instead of resolved arbitrarily.
+ */
+function uniqueRefs<T extends { ref: string }>(entries: T[]): T[] {
+  const counts = new Map<string, number>();
+  for (const entry of entries) {
+    counts.set(entry.ref, (counts.get(entry.ref) ?? 0) + 1);
+  }
+  return entries.filter((entry) => counts.get(entry.ref) === 1);
+}
+
+const DECIMAL_PATTERN = /^-?\d+(?:\.\d+)?$/;
+
+/** The exact decimal booking amount the booking record itself carries, or null. */
+function bookingAmount(booking: MealBooking | null): string | null {
+  const value = booking?.raw?.betrag;
+  return typeof value === "string" && DECIMAL_PATTERN.test(value) ? value : null;
 }
 
 function positiveInteger(value: unknown): number | null {

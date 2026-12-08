@@ -316,7 +316,8 @@ const mealDayStatusSchema = z.enum(["active", "cancelled", "no_booking", "no_off
 const mealBookingLabelSchema = z.object({
   mealType: z.string().nullable(),
   variant: z.string().nullable(),
-  // Exact decimal price as KitaPlus sent it; no currency is inferred.
+  // Exact decimal booking amount the booking itself carries, or null; the
+  // current variant price is not the confirmed amount. No currency is inferred.
   price: z.string().nullable(),
 });
 
@@ -357,11 +358,12 @@ const getMealBalanceOutput = z.object({
   accounts: z.array(
     z.object({
       meal_account_ref: z.string(),
-      // Name only when the response actually carries one.
+      // Name from the verified `bezeichnung` field, or null.
       name: z.string().nullable(),
-      // Exact decimal balance as sent; "0.00" is a success, null stays unknown.
+      // Exact decimal balance of the resolved account; "0.00" is a success.
+      // Null while an account selection is required or no balance is evidenced.
       balance: z.string().nullable(),
-      // Currency only when the response actually claims one.
+      // The current contract carries no verified currency, so this stays null.
       currency: z.string().nullable(),
       facilityName: z.string().nullable(),
       childNames: z.array(z.string()),
@@ -826,10 +828,11 @@ export function createProductionServer(version: string, services: ProductionServ
         "31 einschließbare Tage. Ohne child_ref werden bei mehreren Kindern die Auswahl mit " +
         "Bezeichnung, Einrichtung und unsichtbarer Referenz child_ref gelistet; mit child_ref " +
         "wird genau dieses Kind geprüft. Ein fehlender Tag, eine doppelte Meldung oder ein " +
-        "unbekannter Buchungsstand ist nie der Beweis, dass nichts gebucht ist; sichtbare " +
-        "aktive Buchungen bleiben mit Bezeichnung und Preis erhalten. Rufe dieses Werkzeug bei " +
-        "Fragen nach Mahlzeiten, Buchungen und Storno status auf. Für Guthaben nutze " +
-        "kita_get_meal_balance.",
+        "unbekannter Buchungsstand ist nie der Beweis, dass nichts gebucht ist; doppelte oder " +
+        "unbekannte Tage behaupten niemals einen Negativstatus. Sichtbare aktive Buchungen " +
+        "bleiben mit Bezeichnung erhalten; der Betrag stammt nur aus der Buchung selbst. Rufe " +
+        "dieses Werkzeug bei Fragen nach Mahlzeiten, Buchungen und Storno status auf. Für " +
+        "Guthaben nutze kita_get_meal_balance.",
       inputSchema: listMealBookingsInput,
       outputSchema: listMealBookingsOutput,
       annotations: READ_ANNOTATIONS,
@@ -846,14 +849,15 @@ export function createProductionServer(version: string, services: ProductionServ
     {
       title: "Verpflegungsguthaben abfragen",
       description:
-        "Gibt das Verpflegungsguthaben der mit dem Elternprofil verknüpften Verpflegungskonten " +
-        "als Dezimalbetrag zurück; 0.00 ist ein gültiges Ergebnis. Bankdaten werden nie " +
-        "angedeut, die Währung nur genannt, wenn die Quelle sie tatsächlich angibt. Ohne " +
-        "meal_account_ref werden bei mehreren Konten die Auswahl mit Bezeichnung, Einrichtung " +
-        "und unsichtbarer Referenz meal_account_ref gelistet; mit meal_account_ref wird genau " +
-        "dieses Konto geprüft und nie stillschweigend ein anderes gewählt. Rufe dieses Werkzeug " +
-        "bei Fragen nach Guthaben und Kontoständen auf. Für Buchungen nutze " +
-        "kita_list_meal_bookings.",
+        "Liest das Verpflegungsguthaben genau eines mit dem Elternprofil verknüpften " +
+        "Verpflegungskontos als Dezimalbetrag; 0.00 ist ein gültiges Ergebnis. Ohne " +
+        "meal_account_ref wird bei genau einem verknüpften Konto dessen Guthaben gelesen, " +
+        "sonst werden die Konten nur mit Bezeichnung, Einrichtung und unsichtbarer Referenz " +
+        "meal_account_ref gelistet, ohne Guthaben; mit meal_account_ref wird genau dieses " +
+        "Konto geprüft und nie stillschweigend ein anderes gewählt. Bankdaten werden nie " +
+        "angedeut; die Währung bleibt null, da der aktuelle Vertrag kein verifiziertes " +
+        "Währungsfeld kennt. Rufe dieses Werkzeug bei Fragen nach Guthaben und Kontoständen " +
+        "auf. Für Buchungen nutze kita_list_meal_bookings.",
       inputSchema: getMealBalanceInput,
       outputSchema: getMealBalanceOutput,
       annotations: READ_ANNOTATIONS,
