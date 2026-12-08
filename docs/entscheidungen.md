@@ -1,5 +1,7 @@
 # Designentscheidungen
 
+> **Historisches Entscheidungsprotokoll.** Hält die zum Stand der Dokumentation vereinbarten und festgelegten Entscheidungen. Der umgesetzte Stand steht im [Tool-Vertrag](tool-schnittstelle.md).
+
 Stand 6. Dezember 2026. **Vereinbart** hält Nutzerentscheidungen fest. **Festgelegt** kennzeichnet gewählte technische Standards für die Planung. **Vorschlag** ist der Entwurf für spätere Umsetzung oder Prüfung.
 
 | Nr. | Status | Entscheidung | Begründung und Anlass zur Neubewertung |

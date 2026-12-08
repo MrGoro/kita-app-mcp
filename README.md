@@ -1,10 +1,12 @@
 # KitaPlus MCP
 
-KitaPlus MCP ist ein unabhängiges TypeScript-Projekt für den Zugriff auf Termine, Mitteilungen, Originalanhänge, gebuchte Essenstage und den Kontostand der Verpflegung. Der API-Client und der MCP-Server liegen in zwei npm-Workspaces. Der Server stellt sechs Lesewerkzeuge über Streamable HTTP und stdio bereit. Mit synthetischen PDF- und Word-Dateien lässt sich die Übertragung von Originalen prüfen.
+Ein unabhängiges, in TypeScript geschriebenes Projekt für den Zugriff auf die KitaPlus-Eltern-App: Termine und Schließtage, Schwarzes Brett und persönliches Postfach, Originalanhänge, Verpflegung und Bestellstatus sowie – nur als explizites Opt-in – Abwesenheitsmeldungen und Essensbestellungen. Der API-Client und der MCP-Server liegen in zwei npm-Workspaces; der Server spricht Streamable HTTP und stdio.
+
+**Wichtig:** Dies ist ein inoffizielles Projekt ohne Anbieterbezug. KitaPlus veröffentlicht keine Entwicklerdokumentation für den Eltern-Zugang; der Zugang orientiert sich am öffentlichen App-Client und einer MIT-lizenzierten Home-Assistant-Referenz ([Recherche](docs/recherche.md), [API-Referenz](docs/kitaplus-api.md)). Das Verhalten kann sich ohne Ankündigung ändern. Alle Beispiele in der Dokumentation sind generisch und enthalten keine Familien- oder Kontodaten. Lizenz: [MIT](LICENSE).
 
 ## Einrichten und prüfen
 
-Die Node-Version steht in [`.node-version`](.node-version). Die npm-Version steht unter `packageManager` in [`package.json`](package.json).
+Die Node-Version steht in [`.node-version`](.node-version), die npm-Version unter `packageManager` in [`package.json`](package.json).
 
 ```sh
 npm install --global "$(node -p "require('./package.json').packageManager")"
@@ -13,26 +15,24 @@ npm run typecheck
 npm test
 ```
 
-Der [API-Client](packages/client/README.md) unterstützt Anmeldung, Sitzungsverwaltung, Lesedaten und Originaldownloads. Der fachliche Kalenderdienst wertet Datumsfenster und die Abdeckung der Monatsseiten aus. Den Stand der produktiven Tools zeigt der [Umsetzungsplan](docs/implementierung/02-erste-version.md).
-
-`npm test` kompiliert beide Workspaces und prüft Client, Kalenderdienst und MCP-Transport. Der Terminaltest verwendet `python3`. `npm run verify:originals` prüft beide synthetischen Originale mit dem offiziellen MCP-Client. `npm run verify:originals:large` verwendet zusätzlich `pdfunite` aus Poppler für ein größeres PDF. Den Web- und Mobiltest in ChatGPT beschreibt das [P1/I1-Prüfprotokoll](docs/implementierung/07-p1-i1-pruefprotokoll.md).
+`npm test` kompiliert beide Workspaces und prüft Client, Fachdienste und MCP-Transport mit synthetischen Daten (der Terminaltest verwendet `python3`). Den echten MCP-Client-Test gegen die synthetischen Originaldateien führt `npm run verify:originals` aus; `npm run verify:originals:large` ergänzt ein größeres PDF über `pdfunite` aus Poppler. Fixture- und Live-Abnahme sind bewusst getrennt – dazu [MCP-Betrieb](docs/mcp-betrieb.md#abnahme-fixture-und-live-sind-getrennt).
 
 ## Anmelden und lokal lesen
 
-Alle Befehle laufen über das CLI `packages/mcp/dist/cli.js` (nach `npm ci` und Build verfügbar; im Workspace-Link auch als `kitaplus-mcp`). Der private Zustandsordner liegt plattformüblich unter `~/Library/Application Support/kitaplus-mcp` (macOS) bzw. `$XDG_STATE_HOME/kitaplus-mcp` (Linux) und enthält Sitzung, Installationsschlüssel und Diensttoken. `--state-dir DIR` oder `KITAPLUS_STATE_DIR` legt ihn frei.
+Alle Befehle laufen über das CLI `packages/mcp/dist/cli.js` (nach `npm ci` und Build; im Workspace-Link auch als `kitaplus-mcp`). Der private Zustandsordner liegt plattformüblich unter `~/Library/Application Support/kitaplus-mcp` (macOS) bzw. `$XDG_STATE_HOME/kitaplus-mcp` (Linux, Standard `~/.local/state`) und enthält Sitzung, Installationsschlüssel und Diensttoken. `--state-dir DIR` oder `KITAPLUS_STATE_DIR` legt ihn frei.
 
 ```sh
-node packages/mcp/dist/cli.js login     # E-Mail, Passwort und Einmalcode werden interaktiv und verdeckt abgefragt
+node packages/mcp/dist/cli.js login     # E-Mail, Passwort und Einmalcode interaktiv und verdeckt
 node packages/mcp/dist/cli.js status    # Sitzungsstatus ohne Zugangsdaten
 ```
 
-Passwort und Einmalcode werden nur interaktiv abgefragt, niemals als Argument, Umgebungsvariable oder Ausgabe übergeben. Ohne Terminal bricht `login` ab. Eine abgelaufene oder abgewiesene Sitzung meldet `status`; die erneute Anmeldung erfolgt mit demselben Befehl `login`.
+Passwort und Einmalcode werden nur interaktiv abgefragt, niemals als Argument, Umgebungsvariable oder Ausgabe. Ohne Terminal bricht `login` ab. Eine abgelaufene oder abgewiesene Sitzung meldet `status`; die Erneuerung erfolgt mit demselben Befehl `login`.
 
-Kalender, Mitteilungen und Anhänge kannst du auch über die CLI abrufen.
+Lesen über das CLI (dieselben Dienste und Projektionen wie die MCP-Tools):
 
 ```sh
 node packages/mcp/dist/cli.js events --from 2026-12-01 --to 2026-12-31
-node packages/mcp/dist/cli.js messages --query "Elternabend" --source board --limit 10
+node packages/mcp/dist/cli.js messages --query "<Suchbegriff>" --source all --limit 20
 node packages/mcp/dist/cli.js message --ref <message_ref aus messages>
 node packages/mcp/dist/cli.js attachment download --message-ref <ref> --attachment-ref <ref> --out ~/Downloads/bericht.pdf
 ```
@@ -44,13 +44,9 @@ node packages/mcp/dist/cli.js serve http     # Streamable HTTP auf 127.0.0.1:300
 node packages/mcp/dist/cli.js serve stdio    # derselbe Katalog über stdio
 ```
 
-Jeder `POST /mcp` braucht den Bearer-Token aus `KITAPLUS_MCP_TOKEN_FILE` oder, ohne diese Variable, aus der Datei `mcp-token` im Zustandsordner (wird beim ersten Start erzeugt, Rechte 0600). Der Dienst bindet standardmäßig nur an Loopback; `KITAPLUS_BIND_HOST`, `KITAPLUS_PORT` und `KITAPLUS_MCP_HOSTS` (kommagetrennte erlaubte `Host`-Werte) steuern das. `/healthz` und `/readyz` antworten ohne Token und ohne Kontodaten.
+Der Standardkatalog sind die **sechs Lesewerkzeuge** `kita_list_events`, `kita_find_messages`, `kita_get_message`, `kita_get_attachment`, `kita_list_meal_bookings` und `kita_get_meal_balance`. Jeder `POST /mcp` braucht den Bearer-Token aus `KITAPLUS_MCP_TOKEN_FILE` oder ohne diese Variable aus der Datei `mcp-token` im Zustandsordner (beim ersten Start erzeugt, Rechte 0600). Der Dienst bindet standardmäßig nur an Loopback; `KITAPLUS_BIND_HOST`, `KITAPLUS_PORT` und `KITAPLUS_MCP_HOSTS` (kommagetrennte erlaubte `Host`-Werte) steuern das. `/healthz` und `/readyz` antworten ohne Token und ohne Kontodaten.
 
-`KITAPLUS_ABSENCE_TOOLS=1` (auch `true` oder `on`) schaltet bei `serve http` und `serve stdio` zusätzlich die opt-in-Tools `kita_prepare_absence` und `kita_submit_absence` frei; ohne die Variable bleibt der Katalog die sechs Lese-Tools. Die Variable allein gewährt nie Schreibzugriff: gesendet wird nur eine vorher vorbereitete Meldung, die der private Betreiber mit `kitaplus-mcp approve` im selben Zustandsordner freigegeben hat.
-
-`KITAPLUS_MEAL_BOOKING_TOOLS=1` (auch `true` oder `on`) ist ein unabhängiges Opt-in für die Tools `kita_prepare_meal_booking` und `kita_submit_meal_booking`; sind beide Flags gesetzt, teilen beide Abläufe das eine Freigabe-Register desselben Zustandsordners. Auch hier gewährt die Variable allein nie Schreibzugriff. Details im [Tool-Vertrag](docs/tool-schnittstelle.md).
-
-Beispiel für einen lokalen MCP-Client (HTTP):
+Beispiel für einen lokalen MCP-Client (HTTP, generisch):
 
 ```json
 {
@@ -65,17 +61,33 @@ Beispiel für einen lokalen MCP-Client (HTTP):
 
 Für stdio startet der Client denselben Einstieg mit `command: "node"` und den Argumenten `packages/mcp/dist/cli.js serve stdio`.
 
+## Optionale Schreib-Tools (zwei unabhängige Flags)
+
+Zwei getrennte Opt-ins erweitern den Katalog um jeweils zwei Schreibwerkzeuge; ohne die Flags bleibt es bei den sechs Lesewerkzeugen:
+
+- `KITAPLUS_ABSENCE_TOOLS=1` (auch `true` oder `on`): `kita_prepare_absence` und `kita_submit_absence`.
+- `KITAPLUS_MEAL_BOOKING_TOOLS=1` (gleiche Werte, unabhängiges Opt-in): `kita_prepare_meal_booking` und `kita_submit_meal_booking`.
+
+Sind beide Flags gesetzt, teilen beide Abläufe das eine Freigabe-Register (`approvals.sqlite`) desselben Zustandsordners. Die Variable allein gewährt **nie** Schreibzugriff: `prepare` legt nur einen kurzlebigen Freigabeauftrag an; gesendet wird ausschließlich ein vorher/personell freigegebener Auftrag:
+
+```sh
+node packages/mcp/dist/cli.js approve --ref <action_ref aus prepare>
+```
+
+`approve` verlangt ein echtes Terminal (stdin **und** stdout sind TTY) und denselben privaten Zustandsordner wie der sendende Dienst – im Container denselben Volume (siehe [Docker-Betrieb](docs/docker-betrieb.md)). Nur die explizite Antwort `Ja` gibt frei; `Nein` lehnt ab; alles andere lässt den Auftrag offen. Der vollständige Ablauf, die Regel bei unklarem Ausgang (kein Wiederholen, Übergabe an die Eltern-App) und die Security-Grenzen stehen im [Tool-Vertrag](docs/tool-schnittstelle.md) und in der [Freigabegrenze F2](docs/freigabe-f2.md).
+
 ## Synthetischen MCP-Dienst starten
 
 ```sh
-node packages/mcp/dist/cli.js fixture serve
+node packages/mcp/dist/cli.js fixture serve    # http://127.0.0.1:3000/mcp
+node packages/mcp/dist/cli.js fixture stdio
 ```
 
-Der Dienst ist lokal unter `http://127.0.0.1:3000/mcp` erreichbar. Das Tool `kita_test_get_original` akzeptiert `{"format":"pdf"}` oder `{"format":"docx"}`. Für stdio startet ein MCP-Client denselben Einstieg mit den Argumenten `fixture stdio`.
+Der Fixture-Dienst kennt kein Konto und nur das synthetische Tool `kita_test_get_original` mit `{"format":"pdf"}` oder `{"format":"docx"}`. Er dient der Transport- und Dateiprüfung ohne echte Daten.
 
 ## Mit Docker Compose starten
 
-Der [Compose-Stack](compose.yaml) startet den produktiven Dienst im Compose-Netz unter `http://kitaplus-mcp:3000/mcp` und veröffentlicht standardmäßig keinen Host-Port. Der Bearer-Token kommt aus einer Secret-Datei, der private Zustandsstand (Sitzung, Installationsschlüssel, Sperren) aus einem lokalen Volume unter `/data`, das der Image-Benutzer `node` besitzt und das Containerwechsel überstehen.
+Der [Compose-Stack](compose.yaml) startet den produktiven Dienst im Compose-Netz unter `http://kitaplus-mcp:3000/mcp` und veröffentlicht standardmäßig keinen Host-Port. Der Bearer-Token kommt aus einer Secret-Datei, der private Zustandsstand aus einem lokalen Volume unter `/data`, das der Image-Benutzer `node` besitzt und Containerwechsel übersteht.
 
 ```sh
 mkdir -p .local
@@ -85,29 +97,32 @@ chmod 644 .local/mcp-token
 docker compose up --build --wait
 ```
 
-Das Host-Verzeichnis schützt die Token-Datei; der Containerprozess kann sie lesen. Die Anmeldung erfolgt interaktiv im Container mit demselben Volume:
+Die Anmeldung erfolgt interaktiv im Container mit demselben Volume – dadurch gilt dieselbe Freigabegrenze für Schreib-Tools:
 
 ```sh
 docker compose exec kitaplus-mcp node /app/packages/mcp/dist/cli.js login
 docker compose exec kitaplus-mcp node /app/packages/mcp/dist/cli.js status
+docker compose exec kitaplus-mcp node /app/packages/mcp/dist/cli.js approve --ref <action_ref>
 ```
 
-`docker compose down --volumes` entfernt Container, Netzwerk und Zustandsvolume. Der synthetische Fixture-Dienst bleibt als expliziter Befehl verfügbar: `docker compose run --rm kitaplus-mcp fixture serve`.
+`docker compose down --volumes` entfernt Container, Netzwerk und Zustandsvolume (Sitzung und Auftragsbuch sind dann weg). Der synthetische Fixture-Dienst bleibt ein expliziter Befehl: `docker compose run --rm kitaplus-mcp fixture serve`.
 
 ### Image aus GHCR starten
 
-GitHub Actions baut und testet das Image für `linux/amd64`. Ein erfolgreicher Lauf auf `main` veröffentlicht das geprüfte Image unter `main` und `sha-<vollständiger Commit-SHA>`. Für ein festes Deployment steht der Registry-Digest in der Zusammenfassung des Publish-Jobs. Verwende den untenstehenden Befehl mit der dort angezeigten Image-Referenz. Bei einem privaten Paket melde Docker zuvor mit einem GitHub-Zugang mit `read:packages` an. [GHCR-Anmeldung](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
+GitHub Actions baut und testet das Image für `linux/amd64`. Ein erfolgreicher Lauf auf `main` veröffentlicht das geprüfte Image unter `main` und `sha-<vollständiger Commit-SHA>`; der Registry-Digest steht in der Zusammenfassung des Publish-Jobs. Bei einem privaten Paket meldet Docker zuvor mit einem GitHub-Zugang mit `read:packages` an. [GHCR-Anmeldung](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
 
 ```sh
 KITAPLUS_IMAGE='ghcr.io/owner/repository@sha256:<digest>' docker compose up --no-build --pull always --wait
 ```
 
-Für einen lokalen Entwicklungsbuild steht `docker compose up --build --wait` zur Verfügung. Den eigenständigen Container-Testlauf mit temporärem Token, Loopback-Port und explizitem Fixture-Befehl (das Image startet standardmäßig produktiv) führt `bash scripts/smoke-container.sh` aus; anschließend räumt es Container, Netzwerk und Zustandsvolume auf. Der Lauf baut für `linux/amd64` und prüft Image-Benutzer, Non-Root-Prozess und den HTTP-Schutz; auf macOS läuft er über die Docker-Versionszuordnung. Genau dieser Befehl steht auch im CI-Workflow.
+Den eigenständigen Container-Testlauf mit temporärem Token, Loopback-Port und explizitem Fixture-Befehl führt `bash scripts/smoke-container.sh` aus; anschließend räumt es Container, Netzwerk und Zustandsvolume auf. Genau dieser Befehl steht auch im [CI-Workflow](.github/workflows/ci.yml).
 
-## Projektstand und Planung
+## Weiterführende Dokumentation
 
-- [Architektur und API-Recherche](docs/README.md)
-- [Dateitest und ChatGPT-Abnahme](docs/implementierung/01-machbarkeit.md)
-- [Umsetzung, Infrastruktur und Review](docs/implementierung/README.md)
+- [Dokumentübersicht](docs/README.md) – aktuelle Guides und historische Recherche
+- [Tool-Vertrag und Sicherheit](docs/tool-schnittstelle.md) – Eingaben, Defaults, Status, Fehler und write-Grenzen
+- [MCP-Betrieb](docs/mcp-betrieb.md) – Transporte, Clients, ChatGPT, Fixture- und Live-Abnahme
+- [Docker-Betrieb, Veröffentlichung und Recovery](docs/docker-betrieb.md)
+- [Lokale Freigabegrenze (F2)](docs/freigabe-f2.md)
 
 Dieses Projekt ist unabhängig vom Anbieter der KitaPlus-Eltern-App. [MIT-Lizenz](LICENSE)

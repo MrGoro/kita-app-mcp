@@ -1,5 +1,7 @@
 # Technische Referenz der KitaPlus-Eltern-API
 
+> **Historisches Dokument (Recherche).** Hält den Prüfstand zum Zeitpunkt der Recherche fest und ist keine aktuelle Verhaltensbeschreibung. Der aktuelle Vertrag steht im [Tool-Vertrag](tool-schnittstelle.md), der aktuelle Betrieb in [MCP-Betrieb](mcp-betrieb.md) und [Docker-Betrieb](docker-betrieb.md).
+
 Stand 6. Dezember 2026. Das Frontend [kitaplus eltern](https://eltern.kitaplus.de/) verwendet laut [Laufzeitkonfiguration](https://eltern.kitaplus.de/config.json) die Basis-URL `https://eappbroker.kitaplus.de`.
 
 **PWA** bezeichnet Befunde aus dem öffentlichen App-Client. **HA** bezeichnet tatsächlich im geprüften Home-Assistant-Client verwendete Aufrufe. **Notizen** bezeichnet ergänzende Angaben aus der Community-Dokumentation. Konkrete Antworten des eigenen Elternkontos stehen aus. [Öffentlicher App-Client](https://eltern.kitaplus.de/app.js) · [HA-Client](https://github.com/dbl-mm/ha-kitaplus/blob/2b6e47fdf048384211e6327dc857bed808534cbd/custom_components/kitaplus/api/client.py) · [API-Notizen des HA-Projekts](https://github.com/dbl-mm/ha-kitaplus/blob/2b6e47fdf048384211e6327dc857bed808534cbd/docs/api.md)

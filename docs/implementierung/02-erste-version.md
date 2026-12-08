@@ -50,7 +50,7 @@ Für eine separate Umsetzung bündelt [der Client-Arbeitsauftrag](05-api-client.
 
 ## P5 – Container und CI
 
-- **Umsetzen.** Ein Dockerfile für `linux/amd64`, minimale Build-Kontext-Dateien, generisches Compose-Beispiel und Health-Endpunkte. Lauf als unprivilegierter Benutzer und persistenter Sitzungszustand in einem Volume. PR-Prüfungen führen reproduzierbaren Installationsschritt, Build, Typprüfung, Tests und einen Image-Smoketest mit künstlichen Daten aus. [Docker-Abnahme](../docker-betrieb.md#abnahme-vor-dem-tag)
+- **Umsetzen.** Ein Dockerfile für `linux/amd64`, minimale Build-Kontext-Dateien, generisches Compose-Beispiel und Health-Endpunkte. Lauf als unprivilegierter Benutzer und persistenter Sitzungszustand in einem Volume. PR-Prüfungen führen reproduzierbaren Installationsschritt, Build, Typprüfung, Tests und einen Image-Smoketest mit künstlichen Daten aus. [Docker-Betrieb](../docker-betrieb.md#prüfpflicht-vor-der-veröffentlichung)
 - **Review.** Aus einem frischen Checkout bauen. Architektur, Bindings und Dateirechte prüfen. Bei Neustart bzw. Containerwechsel bleiben nur die vorgesehenen Sitzungsdaten erhalten. Mithilfe einer künstlichen Sitzung zeigen, dass abgelaufener Zustand verständlich gemeldet wird. Produkttokens und private Konfiguration sind für Build und Tests entbehrlich.
 - **Ergebnis.** Verifizierter Compose-Start und ein geprüftes Entwicklungsimage aus GHCR. Der öffentliche Release und das private Deployment folgen in P6.
 

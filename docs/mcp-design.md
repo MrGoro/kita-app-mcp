@@ -1,5 +1,7 @@
 # Design des KitaPlus-MCP-Servers
 
+> **Historischer Entwurf (Planungsstand).** Dieser Entwurf beschreibt die Ausgangslage der Planung, nicht den umgesetzten Stand. Der umgesetzte Vertrag steht im [Tool-Vertrag](tool-schnittstelle.md), Entscheidungen und Umsetzungshistorie in [Designentscheidungen](entscheidungen.md) und [Implementierungsplänen](implementierung/README.md).
+
 Diskussionsentwurf vom 6. Dezember 2026. Der vereinbarte MVP umfasst Kalender, Schwarzes Brett, persönliches Postfach und vollständige Originalanhänge im normalen ChatGPT-Chat auf Web und Mobilgeräten. Dieser Entwurf konkretisiert, wie ein Assistent damit arbeitet.
 
 ## Was die Recherche für KitaPlus ergibt

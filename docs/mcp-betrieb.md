@@ -1,51 +1,79 @@
-# MCP-Transporte und ChatGPT
+# MCP-Betrieb, Transporte und Abnahme
 
-Stand 6. Dezember 2026.
+Aktuelle Betriebsbeschreibung des Dienstes; der Werkzeugvertrag steht im [Tool-Vertrag](tool-schnittstelle.md), Container und Veröffentlichung in [Docker-Betrieb](docker-betrieb.md). Stand des lokal prüfbaren Verhaltens: Dezember 2026; die offene Live-Abnahme in ChatGPT ist unten ausdrücklich ausgewiesen.
 
-## Standard und SDK
+## Transporte
 
-- **Streamable HTTP** ist der Haupttransport. Ein dauerhaft laufender Prozess bedient einen Endpunkt wie `/mcp`. Die KitaPlus-Sitzung bleibt vom MCP-Transport getrennt. Die MCP-Revision `2026-07-28` arbeitet ohne protokolleigene Sessions und separaten GET-Stream. Das offizielle TypeScript SDK v2 kann über `createMcpHandler` auch ältere 2025er-Clients bedienen. [MCP-Spezifikation](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) · [TypeScript SDK über HTTP](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/serving/http.md)
-- **stdio** ist weiterhin ein Standardtransport und wird von Codex unterstützt. Der Host startet den Server als Kindprozess. Für einen schnellen lokalen Versuch ist das bequem. Derselbe Tool-Katalog kann mit dem offiziellen SDK beide Transporte nutzen. Sinnvoll als optionaler Modus, wenn Registrierung, Sitzungsspeicher und Tests gemeinsam bleiben. Die Cloud-Abnahme hängt an Streamable HTTP. [MCP-Transporte](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports) · [Codex MCP-Dokumentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
-- Vorgesehen ist die aktuelle stabile Linie des offiziellen TypeScript SDK. Das Projekt veröffentlicht v2 über `@modelcontextprotocol/server` und optionale Adapter wie `@modelcontextprotocol/node`. Das Paket `@modelcontextprotocol/sdk` gehört zur gepflegten v1-Linie. Der Versionssatz wird beim ersten Implementierungsschritt frisch geprüft und mit Inspector, Codex und ChatGPT getestet. [Abhängigkeiten und Basis-Image](implementierung/README.md#abhängigkeiten-und-basis-image) · [Offizielles TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)
+- **Streamable HTTP** ist der Haupttransport: ein dauerhaft laufender Prozess bedient `POST /mcp` (MCP-Revision `2026-07-28`, ohne protokolleigene Sessions und GET-Stream). Die KitaPlus-Sitzung bleibt vom MCP-Transport getrennt. [MCP-Spezifikation](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)
+- **stdio** ist derselbe Katalog über einen Kindprozess des Hosts – bequem für lokale Clients wie Codex oder den Inspector, ohne eigenen Port. Beide Transporte nutzen dieselbe Dienstschicht (`createProductionServices`), damit CLI, HTTP und stdio für gleiche Daten übereinstimmen.
+- Verwendet wird die stabile Linie des offiziellen TypeScript-SDK (`@modelcontextprotocol/server`, Adapter `@modelcontextprotocol/node`); das Paket `@modelcontextprotocol/sdk` gehört zur älteren v1-Linie. Der versionsgeprüfte Stand steht in den Paketmanifesten und im [Implementierungsplan](implementierung/README.md#abhängigkeiten-und-basis-image).
 
-## Betriebsvarianten
+## HTTP-Schutz im Detail
+
+Der produktive Endpunkt (`serveProduction` in `packages/mcp/src/production-runtime.ts`) härtet den Fixture-Pfad für den Betrieb:
+
+| Schutz | Verhalten |
+|---|---|
+| Bearer-Token | Pflicht auf jedem `/mcp`-Aufruf, auch auf Loopback; Quelle `KITAPLUS_MCP_TOKEN_FILE` oder `mcp-token` im Zustandsordner (beim ersten Start erzeugt, 0600); Vergleich per `timingSafeEqual`, bei Fehlschlag `401` mit `WWW-Authenticate: Bearer`. |
+| Host-Prüfung | Erlaubt: `localhost`, `127.0.0.1`, `[::1]` plus die kommagetrennten Werte von `KITAPLUS_MCP_HOSTS` (im Compose-Netz z. B. `kitaplus-mcp`). |
+| Origin-Prüfung | Browser-Origins werden pauschal abgelehnt; der Dienst ist Server-zu-Server. |
+| Methode und Pfad | Nur `POST /mcp`; andere Methoden `405`, andere Pfade `404`. |
+| Anforderungsgröße | JSON-RPC-Request-Body maximal 64 KiB (`MAX_MCP_REQUEST_BYTES`); Anfragen tragen nur Filter, Cursor und Referenzen. |
+| Gesundheit | `GET /healthz` und `GET /readyz` antworten ohne Token und ohne Kontodaten (`{"status":"ok","mode":"production"}`). |
+| Diagnose | Rotagiert: kein Request-Inhalt, keine Kontodaten, keine Secrets im Log. |
+
+Bindung und Port: `KITAPLUS_BIND_HOST` (Standard `127.0.0.1`) und `KITAPLUS_PORT` (Standard `3000`). Der Zustandsordner ist plattformüblich (`~/Library/Application Support/kitaplus-mcp` bzw. `$XDG_STATE_HOME/kitaplus-mcp`) oder über `KITAPLUS_STATE_DIR`/`--state-dir` gesetzt; seine Inhalte (Sitzung, Installationsschlüssel, Token, bei Schreib-Opt-in das Auftragsbuch) sind owner-only.
+
+## Client-Einbindung (generische Beispiele)
+
+Lokaler HTTP-Client:
+
+```json
+{
+  "mcpServers": {
+    "kitaplus": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": { "Authorization": "Bearer <Token aus der mcp-token-Datei>" }
+    }
+  }
+}
+```
+
+stdio-Client: `command: "node"`, Argumente `packages/mcp/dist/cli.js serve stdio` (bzw. im Container denselben Pfad unter `/app/...`). Ein statischer Bearer-Header passt zu einem privaten Einzeldienst; für öffentlich erreichbare Instanzen gilt die Alternative unten.
+
+## Betriebsvarianten für ChatGPT
 
 | Variante | Verbindung | Empfehlung |
 |---|---|---|
-| Codex auf dem Mac | Lokaler Dienst per Streamable HTTP an `127.0.0.1`, expliziter Port und `/mcp`. Alternativ startet Codex den Prozess via stdio. | Lokal denselben HTTP-Pfad wie später nutzen. Host- und Origin-Prüfung sowie einen lokalen Zugriffsschutz vorsehen, wenn echte Postfachdaten bereitstehen. |
-| Privates ChatGPT-Plugin | Der Dienst läuft auf einem selbst betriebenen Server. Ein `tunnel-client` erreicht ihn intern per HTTP und baut ausgehend HTTPS zu OpenAI auf. In ChatGPT Web wird der Tunnel als benutzerdefinierter MCP-Server hinzugefügt und als privates Plugin installiert. | Bevorzugt. Der KitaPlus-Dienst braucht keinen öffentlichen Port. Ein separater Tunnel und eigenes Service-Secret begrenzen den Zugriff auf diesen Dienst. |
-| Öffentliche HTTPS-URL mit Auth | TLS-Reverse-Proxy auf `/mcp`, MCP-kompatible OAuth-2.1-Anmeldung für Nutzer. Serverseitig Zugriffstoken, Zielgruppe, Scope und Zuordnung zum Elternprofil prüfen. | Alternative bei fehlender Tunnel-Verfügbarkeit oder Bedarf an anderen Clients. ChatGPT unterstützt für benutzerspezifische Daten OAuth, einschließlich dokumentierter Discovery und PKCE. Ein beliebiger statischer API-Key, den ChatGPT als eigenen Header senden soll, ist kein portabler Ersatz. |
+| Lokaler Client (Codex, Inspector) | Streamable HTTP an `127.0.0.1:3000/mcp` oder stdio | Erste lokale Inbetriebnahme mit Fixture- oder echtem Dienst |
+| Privates ChatGPT-Plugin | Selbstbetriebener Dienst ohne öffentlichen Port; `tunnel-client` baut ausgehend HTTPS zu OpenAI; in ChatGPT Web als benutzerdefinierter MCP-Server registriert | Bevorzugt für private Nutzung: kein eingehender Port, eigener Tunnel-Schlüssel, Zugriff auf den Dienst nur im Zielkonto |
+| Öffentliche HTTPS-URL mit Auth | TLS-Reverse-Proxy auf `/mcp`, MCP-kompatible OAuth-2.1-Anmeldung mit serverseitiger Prüfung von Token, Zielgruppe, Scope und Elternprofil-Zuordnung | Nur bei Bedarf anderer Clients; ein beliebiger statischer Header-Key ist kein portabler Ersatz für Nutzer-OAuth |
 
-[ChatGPT-Plugin verbinden](https://developers.openai.com/plugins/deploy/connect-chatgpt) · [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [ChatGPT-Authentifizierung](https://developers.openai.com/plugins/build/auth) · [MCP-Autorisierung](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+Der optionale Tunnel-Client liegt als generische Beispielkonfiguration in [`examples/tunnel-client.fixture.yaml`](../examples/tunnel-client.fixture.yaml) (Platzhalter, keine echten IDs). Der Tunnel schützt den Netzpfad (dokumentiert: 10 MiB pro serialisierter Nachricht inklusive Hülle, 120 Sekunden bis zur Antwort); die Zuordnung zum Elternprofil hängt von der zugelassenen Plugin-Identität ab. [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [ChatGPT-Plugin verbinden](https://developers.openai.com/plugins/deploy/connect-chatgpt) · [ChatGPT-Authentifizierung](https://developers.openai.com/plugins/build/auth)
 
-## Private Container-Verbindung
+Für Deep Research und Company Knowledge dokumentiert OpenAI einen eigenen Kompatibilitätsvertrag (`search`/`fetch`); dieser Dienst zielt auf normale Chats. [MCP-Server für ChatGPT erstellen](https://developers.openai.com/api/docs/mcp)
 
-Der MCP-Dienst und der optionale `tunnel-client` laufen in einem eigenen Compose-Netz ohne veröffentlichte Ports. Der Tunnel nutzt einen internen MCP-Endpunkt und einen eigenen Laufzeitschlüssel. Der MCP-Dienst erhält nur die für KitaPlus und seine Zugriffskontrolle vorgesehenen Secrets. Host-Port, Reverse-Proxy und Ziel-Workspace sind lokale Betreiberkonfiguration.
+## Abnahme: Fixture und Live sind getrennt
 
-Der Tunnel schützt den Netzpfad. Die Zuordnung zum Elternprofil hängt von der zugelassenen Plugin-Identität ab. Für einen privaten Einzelnutzer kommt interne Dienstauthentifizierung infrage, wenn der Zugriff im Zielkonto nachweislich auf diesen Nutzer beschränkt ist. Bei öffentlichem HTTPS oder geteiltem Zugriff ist Nutzer-OAuth mit serverseitiger Zuordnung zum Elternprofil vorgesehen. [Custom-MCP-Verbindungsoptionen](https://developers.openai.com/api/docs/guides/custom-mcp-server) · [Tunnel und OAuth-Discovery](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels#oauth)
+Zwei Nachweise werden konsequent nicht verwechselt:
 
-## Abnahme auf den Zieloberflächen
+1. **Fixture-Verifikation (lokal, ohne Konto, bestätigt).** Der Fixture-Dienst (`fixture serve|stdio`) liefert nur synthetische PDF- und DOCX-Dateien aus `packages/mcp/fixtures` über `kita_test_get_original`. `npm run verify:originals` prüft beide Dateien bytegenau über stdio und Streamable HTTP mit dem offiziellen MCP-Client (SHA-256-Vergleich, genau eine Binärressource, vollständige Antwortgröße); `npm run verify:originals:large` ergänzt ein ~5,8-MiB-PDF. Die Messwerte und der Prüfpfad stehen im [P1/I1-Prüfprotokoll](implementierung/07-p1-i1-pruefprotokoll.md) und [Integrationsreview](implementierung/08-integrationsreview.md). `bash scripts/smoke-container.sh` prüft zusätzlich das gebaute Image (Non-Root, `linux/amd64`, HTTP-Schutz) mit dem Fixture-Endpunkt.
+2. **Live-Abnahme (echtes Konto, ChatGPT Web und mobil – offen).** Ob ChatGPT die Originaldateien im laufenden Chat tatsächlich vollständig nutzt, ist **nicht** nachgewiesen und wird auch in dieser Dokumentation nicht als erfolgt behauptet. Voraussetzung ist ein autorisierter Testtunnel und ein privates Plugin; der geplante Ablauf und die Bewertungskriterien stehen im [P1/I1-Prüfprotokoll](implementierung/07-p1-i1-pruefprotokoll.md) und in den [Abnahmekriterien der Roadmap](roadmap.md#abnahmekriterien). Ein sichtbarer Anhang, eine Vorschau oder ein Download belegt dabei noch nicht die Verwendung der Datei durch das Modell.
 
-OpenAI dokumentiert mobile Nutzung für Plugins, die dem jeweiligen Konto zur Verfügung stehen. Einrichtung und Installation des benutzerdefinierten Servers erfolgen laut Anleitung im Web. Zur Abnahme in einem neuen mobilen Chat einen persönlichen Postfachtext und einen vollständigen Anhang über das Plugin abrufen. Konto- und Workspace-Regeln sowie tatsächliche Verfügbarkeit des privaten Plugins bleiben bis dahin offen. [ChatGPT Plugin-Nutzung](https://learn.chatgpt.com/docs/plugins) · [Custom MCP in ChatGPT](https://developers.openai.com/api/docs/guides/custom-mcp-server)
-
-## Opt-in-Abwesenheitstools
-
-`KITAPLUS_ABSENCE_TOOLS=1` (auch `true` oder `on`) registriert bei `serve http` und `serve stdio` zusätzlich `kita_prepare_absence` und `kita_submit_absence`; ohne die Variable bleibt der Katalog die sechs Lese-Tools und der Freigabespeicher wird nicht geöffnet. Die Flag allein gewährt keinen Schreibzugriff: `kita_submit_absence` sendet nur eine vorher vorbereitete Meldung, die der private Betreiber mit `kitaplus-mcp approve` im selben Zustandsordner persönlich freigegeben hat, und sendet genau einmal. Der Vertrag der beiden Tools steht im [Tool-Vertrag](tool-schnittstelle.md).
-
-## Opt-in-Mahlzeiten-Tools
-
-`KITAPLUS_MEAL_BOOKING_TOOLS=1` (auch `true` oder `on`) ist ein unabhängiges Opt-in: es registriert zusätzlich `kita_prepare_meal_booking` und `kita_submit_meal_booking` und öffnet den Freigabespeicher auch ohne das Abwesenheit-Flag. Sind beide Flags gesetzt, teilen beide Abläufe das eine Register desselben Zustandsordners. Wie beim Abwesenheit-Opt-in gewährt die Flag allein keinen Schreibzugriff: `kita_submit_meal_booking` sendet nur eine vorher vorbereitete Bestellung, die der private Betreiber mit `kitaplus-mcp approve` im selben Zustandsordner persönlich freigegeben hat, und sendet genau einmal. Der Vertrag der beiden Tools steht im [Tool-Vertrag](tool-schnittstelle.md).
-
-Der geplante Umfang gilt für normale Chats. Für Deep Research und Company Knowledge dokumentiert OpenAI einen eigenen Kompatibilitätsvertrag mit den Tools `search` und `fetch`. [MCP-Server für ChatGPT erstellen](https://developers.openai.com/api/docs/mcp)
+Für die Live-Prüfung gilt: synthetische Dateien verwenden, keine Familieninhalte in Tests einbringen, und Befunde als Befund protokollieren – keine Ergebnisse nicht erfinden.
 
 ## Vollständige Anhänge in ChatGPT
 
-Der Aufruf für einen bestimmten Anhang liefert die unveränderte Datei als Eingabe für den Assistenten im laufenden Chat. Die bytegetreue Übergabe zum Host und die Verwendung im Modell werden getrennt geprüft. Das Projekt übernimmt keine eigene Vorverarbeitung für die erste Probe. Wie ChatGPT die Originaldatei intern für das gewählte Modell aufbereitet, ist Teil des Host-Verhaltens.
+Der Aufruf für einen bestimmten Anhang liefert die unveränderte Datei als Eingabe für den Assistenten im laufenden Chat. Die bytegetreue Übergabe zum Host und die Verwendung im Modell werden getrennt geprüft; das Projekt übernimmt keine eigene Vorverarbeitung.
 
 | Reihenfolge | Übergabe | Was der Test zeigen muss |
 |---|---|---|
-| 1. MCP-Tool-Ergebnis | `content` enthält eine eingebettete Ressource mit den Originalbytes als `blob`, MIME-Typ und Ressourcenreferenz. | ChatGPT Web und mobil nutzen eine Angabe, die ausschließlich in der Datei steht. Die am Host verifizierbaren Bytes stimmen mit der Quelldatei überein. |
-| 2. MCP-App-Kontext | Falls der direkte Pfad scheitert, übergibt eine kleine App dieselbe eingebettete Ressource über `ui/update-model-context` in den Gesprächskontext. | ChatGPT unterstützt den Blocktyp zur Laufzeit, und der Assistent kann die Inhalte im folgenden Turn verwenden. OpenAI dokumentiert eingebettete Ressourcen für diese Brücke. Das konkrete Verhalten für PDF und Word bleibt zu testen. |
-| Danach anhand des Befunds entscheiden | Format-, Größen- oder Hostgrenzen protokollieren und eine gezielte Anpassung für die betroffene Datei prüfen. | Eine Vorschau, ein Download oder eine separate API-Inferenz messen etwas anderes als die Verwendung der Datei im laufenden Chat. Sie erfüllen allein die Abnahme für diesen Chat nicht. |
+| 1. MCP-Tool-Ergebnis | `content` enthält eine eingebettete Ressource mit den Originalbytes als `blob`, MIME-Typ und Ressourcenreferenz. | Web und mobil nutzen eine Angabe, die ausschließlich in der Datei steht; die bytes stimmen mit der Quelldatei überein. |
+| 2. MCP-App-Kontext | Falls der direkte Pfad nachweislich scheitert, übergibt eine kleine App dieselbe Ressource über `ui/update-model-context`. | Der Blocktyp wird vom Host unterstützt und der Assistent kann die Inhalte im folgenden Turn verwenden. |
+| Danach anhand des Befunds entscheiden | Format-, Größen- oder Hostgrenzen protokollieren. | Eine reproduzierbare Grenze führt zu einer gezielten Anpassung, nicht zu Vorverarbeitung „auf Verdacht“. |
 
-Der Tunnel dokumentiert 10 MiB pro serialisierter Nachricht inklusive Hülle und 120 Sekunden bis zur Antwort. Die Base64-Kodierung der binären Ressource braucht zusätzlichen Platz. Der Abgleich erfolgt gegen die fertige Antwort und die tatsächlich gemessenen Host-Grenzen. Bei einer Größenüberschreitung wird der Anhang als solcher gemeldet. Die Datei wird nicht still gekürzt. [MCP-Ressourcenformate](https://modelcontextprotocol.io/specification/2026-07-28/server/resources) · [Modellsichtbare ChatGPT-Tool-Ausgaben](https://developers.openai.com/plugins/reference#tool-results) · [OpenAI-Spezifikation zur MCP-App-Brücke](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#uiupdate-model-context-extensions) · [Tunnel-Grenzen](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+[MCP-Ressourcenformate](https://modelcontextprotocol.io/specification/2026-07-28/server/resources) · [Modellsichtbare Tool-Ausgaben](https://developers.openai.com/plugins/reference#tool-results) · [OpenAI-MCP-Erweiterung](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#uiupdate-model-context-extensions)
+
+## Opt-in-Schreib-Tools im Betrieb
+
+`KITAPLUS_ABSENCE_TOOLS` und `KITAPLUS_MEAL_BOOKING_TOOLS` (Werte `1`, `true` oder `on`) registrieren bei `serve http` und `serve stdio` jeweils nur ihr Toolpaar; ohne die Flags bleibt der Katalog die sechs Lesewerkzeuge und das Freigabe-Register wird nicht geöffnet. Flags und Freigabeantwort gelten pro Zustandsordner; im Container bedeutet das: Flag als Umgebung des Dienstes, Freigabe per `docker compose exec ... approve` im selben Volume. Vollständiger Ablauf und Sicherheit: [Tool-Vertrag](tool-schnittstelle.md#optionale-schreibwerkzeuge-zwei-unabhängige-flags) und [Freigabegrenze F2](freigabe-f2.md).

@@ -1,5 +1,7 @@
 # Recherche zur kitaplus Eltern-App
 
+> **Historisches Dokument (Recherche).** Hält den Prüfstand zum Zeitpunkt der Recherche fest und ist keine aktuelle Verhaltensbeschreibung. Der aktuelle Vertrag steht im [Tool-Vertrag](tool-schnittstelle.md), der aktuelle Betrieb in [MCP-Betrieb](mcp-betrieb.md) und [Docker-Betrieb](docker-betrieb.md).
+
 Stand 6. Dezember 2026. Untersucht wurde die PWA unter `eltern.kitaplus.de` und der Zugriff mit einem Elternkonto.
 
 ## Anbieter

@@ -1,5 +1,7 @@
 # Folgefunktionen für Abwesenheiten und Verpflegung
 
+> **Historisches Design- und Arbeitsdokument.** Designbegründungen und Abnahmegeschichte für Abwesenheiten und Verpflegung. Der umgesetzte Vertrag beider Funktionen steht im [Tool-Vertrag](tool-schnittstelle.md), die Freigabemeschanik in der [Freigabegrenze F2](freigabe-f2.md).
+
 Designentwurf für die Zeit nach dem lesenden MVP. Die folgenden Verträge leiten sich aus konkreten Elternfragen ab. Toolnamen und Freigabeoberfläche sind Vorschläge. Der [MCP-Entwurf](mcp-design.md) beschreibt die gemeinsamen Prinzipien.
 
 ## Ein Elternkonto und mehrere Kinder

@@ -1,5 +1,7 @@
 # Architekturentwurf
 
+> **Historischer Entwurf (Planungsstand).** Dieser Entwurf beschreibt die Ausgangslage der Planung, nicht den umgesetzten Stand. Der umgesetzte Vertrag steht im [Tool-Vertrag](tool-schnittstelle.md), Entscheidungen und Umsetzungshistorie in [Designentscheidungen](entscheidungen.md) und [Implementierungsplänen](implementierung/README.md).
+
 Geplant ist ein gemeinsames TypeScript-Repository mit zwei Paketen. Für Entwicklung und Container ist die jeweils aktuell überprüfte Node.js-LTS-Version vorgesehen. KitaPlus-Aufrufe können mit Node-`fetch` und typgeprüften DTOs auskommen. Der Python-Client der Home-Assistant-Integration bleibt Referenz für das Verhalten von KitaPlus. [Abhängigkeiten und Basis-Image](implementierung/README.md#abhängigkeiten-und-basis-image) · [Node.js-Versionen](https://nodejs.org/en/about/previous-releases) · [HA-API-Client](https://github.com/dbl-mm/ha-kitaplus/blob/2b6e47fdf048384211e6327dc857bed808534cbd/custom_components/kitaplus/api/client.py)
 
 ```mermaid

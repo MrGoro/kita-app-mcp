@@ -1,5 +1,7 @@
 # MVP und Ausbaustufen
 
+> **Historischer Entwurf (Planungsstand).** Dieser Entwurf beschreibt die Ausgangslage der Planung, nicht den umgesetzten Stand. Der umgesetzte Vertrag steht im [Tool-Vertrag](tool-schnittstelle.md), Entscheidungen und Umsetzungshistorie in [Designentscheidungen](entscheidungen.md) und [Implementierungsplänen](implementierung/README.md).
+
 ## Vereinbarter erster nutzbarer Umfang
 
 Termine und Schließtage, Schwarzes Brett und persönliches Postfach mit Volltext. ChatGPT erhält PDF- und Word-Anhänge als unveränderte Dateien zur eigenen Verarbeitung. Codex und der MCP Inspector eignen sich für den frühen lokalen Test. Die Abnahme der ersten Version schließt ChatGPT mobil und das generische Docker-Image ein. Der erste reale Test nutzt ein Elternkonto mit einem Kind.

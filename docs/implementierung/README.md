@@ -1,5 +1,7 @@
 # Implementierungspläne
 
+> **Historische Arbeitspläne (Auftrags- und Prüfprotokolldokumentation).** Diese Unterlagen dokumentieren die Arbeitspakete und Prüfungsläufe; sie sind keine aktuelle Betriebs- oder Vertragsbeschreibung.
+
 Hier liegen die Arbeitspläne für die [erste Version und ihre Ausbaustufen](../roadmap.md).
 
 - [01 – Machbarkeit für Originaldateien und Eltern-Zugang](01-machbarkeit.md)

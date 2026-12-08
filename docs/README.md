@@ -1,24 +1,30 @@
-# KitaPlus als Tool und MCP-Server
+# Dokumentation
 
-Planungsstand vom 6. Dezember 2026.
+Geordnet in **aktuelle Dokumentation** (gilt für den aktuellen Stand) und **historische Recherche und Arbeitsstände** (Beleg- und Planungshistorie, nicht Gegenwartsbeschreibung). Im Zweifel gilt das aktuelle Dokument; die historischen Dokumente erklären Herkunft und Begründung.
 
-Geplant sind ein quelloffener TypeScript-API-Client, ein darauf aufbauender MCP-Server und ein Docker-Image für `linux/amd64` zum Selbstbetrieb. Pro Installation wird zunächst ein Elternkonto unterstützt. Der erste brauchbare Stand umfasst Termine und Schließtage, Schwarzes Brett und persönliches Postfach. Ausgewählte PDF- und Word-Anhänge gelangen als unveränderte Originaldateien in den ChatGPT-Modellkontext, auch mobil. Codex eignet sich für den frühen lokalen Test.
+Dies ist ein inoffizielles Projekt: KitaPlus veröffentlicht keine Entwicklerdokumentation für den Eltern-Zugang. Der Zugang stützt sich auf den öffentlichen PWA-Client und die MIT-lizenzierte Home-Assistant-Integration [`dbl-mm/ha-kitaplus`](https://github.com/dbl-mm/ha-kitaplus) als Referenz; beide Quellen sind in der [Recherche](recherche.md) und [API-Referenz](kitaplus-api.md) mit geprüftem Stand dokumentiert. Es wird kein Quellcode der Referenz übernommen; Repository, Tests und Beispiele enthalten ausschließlich synthetische Daten. Lizenz: [MIT](../LICENSE).
 
-## Dokumente
+## Aktuelle Dokumentation
 
 | Dokument | Inhalt |
 |---|---|
-| [Recherche](recherche.md) | Anbieterquellen, Home Assistant, Kalenderexport, alternative Zugänge und Aussagekraft der Quellen |
-| [KitaPlus-API](kitaplus-api.md) | Backend, Anmeldung, Lese-Endpunkte, Datenformate und offene Prüfungen |
-| [Architektur](architektur.md) | Bausteine für Datenzugriff, lokale CLI, MCP, Sitzungsverwaltung und Betrieb |
-| [MCP-Design](mcp-design.md) | Recherche, Elternfragen, Zusammenspiel der Tools, Dateikontext und Modell-Review |
-| [Tool-Schnittstelle](tool-schnittstelle.md) | Entwurf für CLI und MCP mit Eingaben, Ergebnissen und Fehlern |
-| [MCP-Transporte und ChatGPT](mcp-betrieb.md) | Aktueller Standard, lokaler Einstieg, privater Tunnel und öffentliche HTTPS-Variante |
-| [Docker und Veröffentlichung](docker-betrieb.md) | Generisches Image, Sitzungsdaten, Konfiguration, Netzwerk und Release-Abnahme |
-| [MVP und Ausbaustufen](roadmap.md) | Alltagsfragen, Reihenfolge, Abnahme und offene Produktentscheidungen |
-| [Abwesenheiten und Verpflegung](folgefunktionen.md) | Erkenntnisse aus der PWA und Plan für Kindwahl, Bestellstatus und spätere Schreibvorgänge |
-| [Lokale Freigabegrenze](freigabe-f2.md) | F2: lokales Auftragsbuch und interaktive CLI-Freigabe mit engem Vertrauensmodell |
-| [Designentscheidungen](entscheidungen.md) | Begründete Vorschläge, Alternativen und Auslöser für eine Neubewertung |
-| [Implementierungspläne](implementierung/README.md) | Arbeitspakete, Infrastruktur, Prüfung der Originaldateien und unabhängiges Review |
+| [Quickstart](../README.md) | Installation, Anmeldung, CLI-Lesen, Dienststart, Opt-in-Flags, Docker und GHCR |
+| [Tool-Vertrag und Sicherheit](tool-schnittstelle.md) | Lesekatalog mit Defaults und Datumsfenstern, Mahlzeiten-Übersicht, Kind- und Kontoauswahl, prepare/approve/submit-Ablauf, Konflikte, unklarer Ausgang, Dateiübergabe, Fehlercodes |
+| [MCP-Betrieb und Abnahme](mcp-betrieb.md) | Streamable HTTP und stdio, Client-Beispiele, HTTP-Schutz, ChatGPT-Varianten, Fixture- vs. Live-Abnahme |
+| [Docker-Betrieb, Veröffentlichung und Recovery](docker-betrieb.md) | Image, Compose, GHCR-Publish, Release-Prüfpflicht, Sitzung, Wiederanmeldung, Volume- und Auftrags Recovery |
+| [Lokale Freigabegrenze (F2)](freigabe-f2.md) | Auftragsbuch, Vertrauensmodell, TTY-Freigabe, Sperr- und Blockiersemantik |
 
-Die öffentlichen App-Dateien und der Code der Home-Assistant-Integration sind geprüft. Offen sind Konto- und Modultests sowie die Ende-zu-Ende-Prüfung der nativen Dateiübergabe in ChatGPT. Die erste Version bleibt fachlich lesend. Abwesenheitsmeldungen sowie Essensdaten und Buchungen sind Folgefunktionen.
+## Historische Recherche und Arbeitsstände
+
+Diese Dokumente halten prüfbare Befunde und Planungsstände fest. Sie sind nicht die aktuelle Beschreibung; widersprechende Angaben in ihnen sind absichtlich historisch.
+
+| Dokument | Rolle |
+|---|---|
+| [Recherche](recherche.md) | Anbieterquellen, PWA-Prüfung, Home-Assistant-Referenz, Zugangsentscheidung (Stand 6.12.2026) |
+| [KitaPlus-API](kitaplus-api.md) | Technische API-Referenz aus PWA-, HA- und Fixture-Befunden (Stand 6.12.2026) |
+| [Architektur](architektur.md) | Bausteinentwurf für Client, Fachlogik, MCP und Betrieb |
+| [MCP-Design](mcp-design.md) | Tool-Design-Entwurf, Elternfragen, Modell-Review-Grundlagen |
+| [Folgefunktionen](folgefunktionen.md) | Design- und Abnahmehistorie für Abwesenheiten und Verpflegung; der umgesetzte Vertrag steht im [Tool-Vertrag](tool-schnittstelle.md) |
+| [Roadmap](roadmap.md) | Ursprünglicher MVP-Umfang, Reihenfolge und Abnahmekriterien |
+| [Designentscheidungen](entscheidungen.md) | Vereinbarte und festgelegte Entscheidungen mit Neubewertungsanlässen |
+| [Implementierungspläne](implementierung/README.md) | Arbeitspakete, Review- und Prüfprotokolle, Auftragsbriefe (Arbeitsstände) |
