@@ -32,6 +32,8 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Install and test the npm tarballs
+        run: bash scripts/check-npm-packages.sh "$RUNNER_TEMP/npm-packages"
       - name: Build linux/amd64 image
         run: |
           docker build --platform linux/amd64 --provenance=false \

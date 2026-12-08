@@ -102,6 +102,7 @@ Für einen lokalen Entwicklungsbuild steht `docker compose up --build --wait` zu
 
 ## Projektstand und Planung
 
+- [Veröffentlichung auf npm und GHCR](docs/docker-betrieb.md#release-auf-ghcr-und-npm)
 - [Architektur und API-Recherche](docs/README.md)
 - [Dateitest und ChatGPT-Abnahme](docs/implementierung/01-machbarkeit.md)
 - [Umsetzung, Infrastruktur und Review](docs/implementierung/README.md)

@@ -1,9 +1,17 @@
 {
   "name": "kitaplus-client",
   "version": "0.1.0",
-  "private": true,
   "description": "TypeScript client for the KitaPlus parent app",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MrGoro/kita-app-mcp.git",
+    "directory": "packages/client"
+  },
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": "^26.14.0"
