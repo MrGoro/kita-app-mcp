@@ -132,8 +132,8 @@ async function stop(server) {
 }
 
 /** One raw JSON-RPC POST against /mcp. */
-async function rpc(port, token, body, headers = {}) {
-  const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+async function rpc(port, token, body, headers = {}, path = "/mcp") {
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -206,10 +206,69 @@ test("the production form endpoint requires its separate private host credential
     assert.deepEqual(names, [
       "kita_book_meal", "kita_cancel_meal", "kita_find_messages", "kita_get_attachment",
       "kita_get_meal_balance", "kita_get_message", "kita_list_events", "kita_list_meal_bookings", "kita_report_absence",
+      "kita_test_chat_confirmation",
     ]);
   } finally {
     await client.close();
   }
+
+  const probe = "kita_test_chat_confirmation";
+  const version = "2026-07-28";
+  const openai = "openai/elicitation";
+  async function invokeProbe(capabilities, continuation = {}) {
+    const response = await rpc(server.address().port, hostToken, {
+      jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: {
+        name: probe,
+        arguments: { surface: "web" },
+        _meta: {
+          "io.modelcontextprotocol/protocolVersion": version,
+          "io.modelcontextprotocol/clientInfo": { name: "synthetic-client", version: "1.0.0" },
+          "io.modelcontextprotocol/clientCapabilities": capabilities,
+        },
+        ...continuation,
+      },
+    }, { "MCP-Protocol-Version": version, "Mcp-Method": "tools/call", "Mcp-Name": probe }, "/mcp/confirmation");
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.equal(response.body.error, undefined);
+    return response.body.result;
+  }
+
+  // This production runtime has no saved KitaPlus session.
+  const withoutForm = await invokeProbe({ elicitation: { url: {} }, extensions: { [openai]: { form: {} } } });
+  assert.deepEqual(withoutForm.structuredContent, { status: "form-not-supported", simulation: true });
+
+  const standard = { elicitation: {} };
+  const standardResult = await invokeProbe(standard);
+  assert.equal(standardResult.resultType, "input_required", JSON.stringify(standardResult));
+  assert.equal(standardResult.inputRequests.confirm.params.requestedSchema.properties.confirm.type, "boolean");
+
+  const extended = { elicitation: { form: {} }, extensions: { [openai]: { form: {} } } };
+  const pending = await invokeProbe(extended);
+  assert.equal(pending.resultType, "input_required", JSON.stringify(pending));
+  const form = pending.inputRequests.confirm.params;
+  assert.match(form.message, /Lea Beispiel.*15\. Dezember 2026.*3,85 €/);
+  assert.deepEqual(form.requestedSchema, { type: "object", properties: {} });
+  assert.equal(form._meta[openai].requestedSchema.properties.confirm.type, "boolean");
+  const continuation = {
+    requestState: pending.requestState,
+    inputResponses: { confirm: { action: "accept", content: { confirm: true } } },
+  };
+  const results = await Promise.all([invokeProbe(extended, continuation), invokeProbe(extended, continuation)]);
+  assert.deepEqual(results.map((result) => result.structuredContent.status).sort(), [
+    "expired-or-replayed", "simulated-confirmed",
+  ]);
+  const declined = await invokeProbe(standard, {
+    requestState: standardResult.requestState,
+    inputResponses: { confirm: { action: "decline" } },
+  });
+  assert.equal(declined.structuredContent.status, "decline");
+  const fresh = await invokeProbe(standard);
+  const cancelled = await invokeProbe(standard, {
+    requestState: fresh.requestState,
+    inputResponses: { confirm: { action: "cancel" } },
+  });
+  assert.equal(cancelled.structuredContent.status, "cancel");
 });
 
 function spawnCli(args, { stdin } = {}) {

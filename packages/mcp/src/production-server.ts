@@ -151,6 +151,7 @@ export interface TrustedConfirmationServices {
    * ledger `decide` re-checks the proposal `expiresAt` independently.
    */
   codec: RequestStateCodec<Continuation>;
+  registerProbe?(server: McpServer): void;
 }
 
 export interface ProductionServerServices {
@@ -1341,6 +1342,7 @@ export function createProductionServer(version: string, services: ProductionServ
     { name: "kitaplus-mcp", version },
     trust ? { requestState: { verify: (state, ctx) => trust.codec.verify(state, ctx) } } : undefined,
   );
+  trust?.registerProbe?.(server);
 
   server.registerTool(
     "kita_list_events",

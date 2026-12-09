@@ -31,6 +31,7 @@ import { AbsenceService } from "./absence-service.js";
 import { openApprovalLedger, type ApprovalLedger } from "./approvals.js";
 import { MealBookingService } from "./meal-booking-service.js";
 import { CalendarService } from "./calendar-service.js";
+import { createConfirmationProbe } from "./confirmation-probe.js";
 import { MealService } from "./meal-service.js";
 import { MessageService } from "./message-service.js";
 import { CliError } from "./errors.js";
@@ -243,8 +244,9 @@ export async function serveProduction(
     const key = createHmac("sha256", installationKey).update("kitaplus-native-confirmation/v1\0").update(hostToken).digest();
     const codec = createRequestStateCodec<Continuation>({ key, ttlSeconds: 300 });
     const hostId = createHash("sha256").update(hostToken).digest("hex");
+    const registerProbe = createConfirmationProbe(codec);
     nativeHandler = toNodeHandler(createMcpHandler(
-      () => createProductionServer(version, { ...toolServices, trustedConfirmation: { hostId, codec, ledger } }),
+      () => createProductionServer(version, { ...toolServices, trustedConfirmation: { hostId, codec, ledger, registerProbe } }),
       { legacy: "reject", maxRequestBodySize: MAX_MCP_REQUEST_BYTES },
     ), { onerror: () => {} });
   }
