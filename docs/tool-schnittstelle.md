@@ -52,16 +52,17 @@ Jedes Ergebnis enthält zusätzlich die kompakte Übersicht `summary` mit gezäh
 
 `view=detail` (Standard) liefert zusätzlich die Tagesdetails `days`; `view=summary` liefert nur die Übersicht (`days: null`). Solange eine Kindwahl nötig ist, sind `days` und `summary` `null`. Genannt werden nur Buchungs- und Angebotsfakten für genau ein Kind – nie ob das Kind an einem Tag Betreuung oder Essen braucht, und nie über Kinder hinweg zusammengefasst. So beantwortet ein einzelner Aufruf Fragen wie „Muss ich bis … noch Essen buchen?“ mit den genau dafür nötigen Daten.
 
-## Optionale Schreibwerkzeuge: zwei unabhängige Flags
+## Optionale Schreibwerkzeuge
 
-Zwei getrennte Opt-in-Variablen, jeweils mit den gültigen Werten `1`, `true` oder `on` (jeder andere Wert ist ein Startfehler):
+Die getrennten Opt-in-Variablen akzeptieren jeweils `1`, `true` oder `on`.
 
-| Flag | Registriert zusätzlich |
-|---|---|
-| `KITAPLUS_ABSENCE_TOOLS` | `kita_prepare_absence`, `kita_submit_absence` |
-| `KITAPLUS_MEAL_BOOKING_TOOLS` | `kita_prepare_meal_booking`, `kita_submit_meal_booking` |
+| Flag | Lokale Freigabe über `/mcp` und stdio | Chat-Freigabe über `/mcp/confirmation` |
+|---|---|---|
+| `KITAPLUS_ABSENCE_TOOLS` | `kita_prepare_absence`, `kita_submit_absence` | `kita_report_absence` |
+| `KITAPLUS_MEAL_BOOKING_TOOLS` | `kita_prepare_meal_booking`, `kita_submit_meal_booking` | `kita_book_meal` |
+| `KITAPLUS_MEAL_CANCELLATION_TOOLS` | `kita_prepare_meal_cancellation`, `kita_submit_meal_cancellation` | `kita_cancel_meal` |
 
-Beide Flags gelten für `serve http` **und** `serve stdio` und sind unabhängig: ist nur eines gesetzt, existiert nur dieses Toolpaar. Sind beide gesetzt, teilen beide Abläufe das **eine** Freigabe-Register (`approvals.sqlite`) desselben Zustandsordners; nur ein ausdrücklich aktivierter Pfad öffnet diese Storage überhaupt – die rein lesenden Dienste berühren sie nie. Die Flags deklarieren die Schreibtools mit `readOnlyHint: false` (prepare) bzw. `destructiveHint: true` (submit).
+Die aktivierten Abläufe teilen sich `approvals.sqlite` im selben Zustandsordner. Die Chat-Werkzeuge verwenden ein serverseitig erzeugtes Formular und setzen einen getrennt authentifizierten Host-Zugang voraus. [MCP-Betrieb](mcp-betrieb.md#native-chat-freigabe)
 
 **Die Flag allein gewährt nie Schreibzugriff.** Es gibt keinen Pfad, der ohne vorbereiteten und persönlich freigegebenen Auftrag schreibt.
 
@@ -75,7 +76,8 @@ Beide Flags gelten für `serve http` **und** `serve stdio` und sind unabhängig:
 
 - **Abwesenheit:** ganztägig, genau ein Kind, heute oder später, höchstens **28 einschließbare Tage**; `reason` mit `illness`, `vacation` oder `other` (bei `other` ist `reason_text` Pflicht, je höchstens 200 Zeichen; `comment` optional, höchstens 200 Zeichen). Die Wirkung auf das Essen ist nur belegt: entweder nachweislich kein Verpflegungsmodul (`no_meal_module`) oder jeder Tag belegt ohne aktive Buchungen (`no_active_bookings`). **Aktive Buchungen, unklare Nachweise und überlappende bestehende Meldungen werden vor der Vorbereitung abgelehnt** – fehlende oder unklare Nachweise sind nie der Beweis, dass nichts gemeldet oder gebucht ist. Ein exakt bereits abgedeckter Zeitraum ist `already-reported`.
 - **Bestellung:** genau eine Mahlzeit für genau einen Tag, heute oder später. Eine bestehende aktive Buchung des Tages ist `already-booked` und wird nie überschrieben. **Eine Abwesenheit, unklare Buchungsstände, unklare Angebotslagen, ein Tag ohne bestellbare Angebote und unbekannte Varianten werden vor der Vorbereitung abgelehnt.**
-- **Absenz/Essen-Konflikt in beide Richtungen:** Beim Senden einer Bestellung blockiert eine (neu erschienene oder nicht verifizierbare) Abwesenheit für den Tag den Auftrag (`absence-blocked`, Ergebnis `business_conflict`, nichts gesendet). Umgekehrt blockiert eine aktive Essensbestellung die Abwesenheitsmeldung; die Lösung liegt in der Eltern-App – der Dienst storniert nie selbst (`business_conflict` mit dem Hinweis, die Abwesenheit erst in der KitaPlus-Eltern-App zu verwalten). Überlappende `submitting`- oder unklare Aufträge für dasselbe Kind schließen sich über das gemeinsame Register aus.
+- **Abbestellung:** ein konkreter Tag, ein Kind und eine nachweislich abbestellbare Einzelbuchung. `cancelled` erfordert die Rücklesung derselben Bestell-ID als storniert. `credit` enthält den Betrag einer eindeutig neuen, zugeordneten Kontobewegung oder `null`, wenn der Nachweis fehlt. `already-cancelled` löst keinen neuen Versand aus. Bei fehlender Freigabe von KitaPlus oder PIN-Pflicht führt der Ablauf in die Eltern-App.
+- **Absenz/Essen-Konflikt in beide Richtungen:** Eine Abwesenheit blockiert die Bestellung und eine aktive Essensbestellung blockiert die Abwesenheitsmeldung. Wer beides erledigen will, gibt zuerst die separate Abbestellung frei. Erst nach bestätigter Rücklesung kann die Abwesenheit vorbereitet werden. Überlappende `submitting`- oder unklare Aufträge für dasselbe Kind blockieren über das gemeinsame Register.
 
 ### Unklarer Ausgang: keine Wiederholung, Übergabe an die Eltern-App
 

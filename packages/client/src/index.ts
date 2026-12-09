@@ -1,5 +1,5 @@
 export { KitaPlusClient } from "./client.js";
-export { MealOrderPreview } from "./meal-order.js";
+export { MealOrderPreview, activeMealOnDay } from "./meal-order.js";
 export { FetchTransport } from "./transport.js";
 export type { HttpRequest, HttpResponse, HttpTransport } from "./transport.js";
 export {

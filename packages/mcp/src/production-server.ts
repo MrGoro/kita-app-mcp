@@ -46,11 +46,13 @@ import type { AbsenceService, PrepareAbsenceResult, SubmitAbsenceResult } from "
 import type { CalendarService, ListCalendarEventsResult } from "./calendar-service.js";
 import { MealServiceError } from "./meal-service.js";
 import type { GetMealBalanceResult, ListMealBookingsResult, MealService } from "./meal-service.js";
-import { MealBookingServiceError } from "./meal-booking-service.js";
+import { MEAL_CANCELLATION_OPERATION, MealBookingServiceError } from "./meal-booking-service.js";
 import type {
   MealBookingService,
   PrepareMealBookingResult,
+  PrepareMealCancellationResult,
   SubmitMealBookingResult,
+  SubmitMealCancellationResult,
 } from "./meal-booking-service.js";
 import type {
   MessageService,
@@ -135,9 +137,8 @@ export interface Continuation {
 
 /**
  * The injected, transport-verified confirmation seam. It exists only when the
- * transport has already authenticated the host and can attest it; the default
- * production runtime never supplies it, so the native confirmation tools stay
- * unregistered and the legacy local-approval flow is the only write path.
+ * transport has already authenticated the host. Normal HTTP and stdio leave
+ * it unset and keep their local-approval flow.
  */
 export interface TrustedConfirmationServices {
   /** The authenticated host identity the continuation is bound to. */
@@ -173,11 +174,11 @@ export interface ProductionServerServices {
    * directory.
    */
   mealBooking?: MealBookingToolServices;
+  mealCancellation?: MealBookingToolServices;
   /**
    * The native confirmation tools are registered only when this is provided,
    * which happens only through a transport that has authenticated the host.
-   * The default production runtime never injects it; the CLI approval flow
-   * (`kitaplus-mcp approve`) then stays the one write path.
+   * Without it, writes go through the CLI approval flow.
    */
   trustedConfirmation?: TrustedConfirmationServices;
 }
@@ -272,6 +273,8 @@ const submitMealBookingInput = z
     action_ref: z.string().min(1),
   })
   .strict();
+
+const prepareMealCancellationInput = prepareMealBookingInput.omit({ variant_ref: true });
 
 // ---------------------------------------------------------------------------
 // Output schemas: the documented success shape of each tool
@@ -1159,6 +1162,41 @@ function failureResult(failure: ToolFailure) {
 }
 
 /** Compact JSON text block for compatibility; the fields match structuredContent. */
+function projectPrepareMealCancellation(result: PrepareMealCancellationResult, includeReference = true) {
+  switch (result.kind) {
+    case "prepared":
+      return {
+        status: result.kind, expiresAt: result.expiresAt, preview: result.preview,
+        ...(includeReference ? { actionRef: result.actionRef } : {}),
+      };
+    case "child-choice-required":
+      return { status: result.kind, children: result.children };
+    default:
+      return {
+        status: result.kind, date: result.date,
+        ...(result.kind === "parent-app-required" ? { action: "Abbestellung in der Eltern-App prüfen." } : {}),
+      };
+  }
+}
+
+function projectSubmitMealCancellation(result: SubmitMealCancellationResult) {
+  switch (result.kind) {
+    case "cancelled":
+      return {
+        status: result.kind, credit: result.credit,
+        summary: result.credit === null
+          ? "Abbestellt. Höhe der Gutschrift bisher nicht bestätigt."
+          : `Abbestellt. Gutschrift bestätigt (${result.credit.replace(".", ",")} €).`,
+      };
+    case "parent-app-required":
+      return { status: result.kind, requirement: result.requirement, action: "Abbestellung in der Eltern-App prüfen." };
+    case "uncertain":
+      return { status: result.kind, action: "Buchung zuerst in der Eltern-App prüfen. Diesen Auftrag nicht erneut senden." };
+    default:
+      return { status: result.kind };
+  }
+}
+
 function successResult(structuredContent: Record<string, unknown>) {
   return {
     structuredContent,
@@ -1209,7 +1247,7 @@ type NativeOperation<Prepared extends { kind: string; actionRef?: string }> = {
 /**
  * The shared native confirmation flow behind `kita_book_meal` and
  * `kita_report_absence`. It only runs when the transport injected a trusted
- * confirmation seam; the default production runtime never does.
+ * confirmation seam.
  *
  * First call: prepare, load the fresh ledger row, re-check account, operation
  * and `proposed` status, render the exact preview from the persisted effect,
@@ -1633,8 +1671,7 @@ export function createProductionServer(version: string, services: ProductionServ
   }
 
   // The native confirmation tools exist only when a transport injected the
-  // trusted confirmation seam; the default production runtime never does, so
-  // the legacy local-approval flow stays the only write path there. They
+  // trusted confirmation seam. The ordinary endpoint retains local approval. They
   // prepare, show the exact preview and send only after an explicit
   // confirmed answer in the host; the service still re-proves the account
   // and claims before the one and only send.
@@ -1741,6 +1778,51 @@ export function createProductionServer(version: string, services: ProductionServ
           ctx.mcpReq.inputResponses,
         ),
     );
+  }
+
+  const cancellation = services.mealCancellation;
+  if (cancellation) {
+    const prepare = ({ date, child_ref }: z.infer<typeof prepareMealCancellationInput>) =>
+      cancellation.service.prepareMealCancellation({ date, ...(child_ref == null ? {} : { childRef: child_ref }) });
+    const submit = async (actionRef: string, accountId: number) =>
+      projectSubmitMealCancellation(await cancellation.service.submitMealCancellation({ actionRef, accountId }));
+    if (trust) {
+      server.registerTool(
+        "kita_cancel_meal",
+        {
+          title: "Mahlzeit abbestellen",
+          description: "Bestellt eine vorhandene, eindeutig abbestellbare Einzelmahlzeit für ein Kind und einen konkreten Tag ab. Zeigt die Wirkung vor der Bestätigung. Pauschalen und unklare Fälle bleiben in der Eltern-App.",
+          inputSchema: prepareMealCancellationInput,
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+        },
+        (args, ctx) => runNativeConfirmation(trust, {
+          tool: "kita_cancel_meal", operation: MEAL_CANCELLATION_OPERATION,
+          accountId: () => cancellation.authenticatedAccountId(), prepare: () => prepare(args),
+          projectPrepared: (result) => projectPrepareMealCancellation(result, false), submit,
+        }, args, ctx.mcpReq.requestState<Continuation>(), ctx.mcpReq.inputResponses),
+      );
+    } else {
+      server.registerTool(
+        "kita_prepare_meal_cancellation",
+        {
+          title: "Essens-Abbestellung vorbereiten",
+          description: "Prüft eine vorhandene Einzelmahlzeit für einen Tag und bereitet ihre Abbestellung zur lokalen Freigabe mit kitaplus-mcp approve vor.",
+          inputSchema: prepareMealCancellationInput,
+          annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        },
+        (args) => respond(() => prepare(args), (result) => projectPrepareMealCancellation(result)),
+      );
+      server.registerTool(
+        "kita_submit_meal_cancellation",
+        {
+          title: "Freigegebene Mahlzeit abbestellen",
+          description: "Sendet eine vorbereitete Essens-Abbestellung nach lokaler Freigabe mit kitaplus-mcp approve höchstens einmal. Meldet eine Gutschrift nur bei einer nachgewiesenen Kontobewegung.",
+          inputSchema: submitMealBookingInput,
+          annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+        },
+        ({ action_ref }) => respond(async () => submit(action_ref, await cancellation.authenticatedAccountId()), (result) => result),
+      );
+    }
   }
 
   return server;

@@ -133,6 +133,7 @@ function mealHarness(spec = {}) {
     mealData: spec.mealData ?? mealRows(kinder, spec.mealMode ?? "free"),
     sends: [],
     sendResponse: spec.sendResponse ?? { success: true },
+    credits: [],
   };
   const transport = new FakeTransport((request) => {
     const url = new URL(request.url);
@@ -165,23 +166,36 @@ function mealHarness(spec = {}) {
         data: state.mealData.filter((row) => row.kindId === childId),
       });
     }
+    if (url.pathname === "/vpp/buchungen") {
+      assert.equal(url.searchParams.get("vppKontoId"), String(MEAL_ACCOUNT));
+      return jsonResponse({ data: state.credits, total: state.credits.length });
+    }
     if (url.pathname === SEND_PATH) {
       const form = new URLSearchParams(request.body);
       state.sends.push(form.toString());
+      const [order] = JSON.parse(form.get("bestellungen"));
+      if (state.sendResponse.success !== true) return jsonResponse(state.sendResponse);
       // The accepted write is visible to the proving readback: the ordered
-      // variant now carries an active, provably not-cancelled order.
-      const ordered = Number(JSON.parse(form.get("bestellungen"))[0].varianteId);
+      // variant now carries the accepted booking or cancellation.
+      if (order.istAbbestellt && spec.creditAmount) {
+        state.credits.push({ id: 821, betrag: spec.creditAmount, bestellung: { id: order.id, istAbbestellt: true } });
+      }
       state.mealData = state.mealData.map((row) => ({
         ...row,
-        tage: row.tage.map((day) => ({
+        tage: row.tage.map((day) => day.datum.slice(0, 10) === order.datum ? ({
           ...day,
           mahlzeitArten: day.mahlzeitArten.map((meal) => ({
             ...meal,
             varianten: meal.varianten.map((entry) =>
-              entry.id === ordered ? { ...entry, bestellung: { istAbbestellt: false } } : entry,
+              entry.id === order.varianteId ? {
+                ...entry, bestellung: {
+                  ...entry.bestellung, istAbbestellt: order.istAbbestellt,
+                  ...(order.istAbbestellt && spec.wrongCancellationReadback ? { id: order.id + 1 } : {}),
+                },
+              } : entry,
             ),
           })),
-        })),
+        }) : day),
       }));
       return jsonResponse(state.sendResponse);
     }
@@ -214,6 +228,7 @@ async function harness(t, spec = {}) {
       authenticatedAccountId: async () => (await client.getAccountId()).id,
     },
   };
+  if (spec.cancellation) services.mealCancellation = services.mealBooking;
   return { dir, state, transport, services, ledger };
 }
 
@@ -229,6 +244,99 @@ async function connectedClient(t, services) {
   await client.connect(clientTransport);
   return client;
 }
+
+function cancellationRows() {
+  const rows = mealRows({ kinder: [MILA] }, "booked");
+  const meal = rows[0].tage[0].mahlzeitArten[0];
+  meal.abrechnungsart = 0;
+  meal.istAbbestellbar = true;
+  Object.assign(meal.varianten[0], {
+    istAbbestellbar: true,
+    istBestellbar: false,
+    bestellung: { id: 741, istAbbestellt: false, betrag: "3.50" },
+  });
+  return rows;
+}
+
+test("native cancellation names the original amount and confirms only the new linked credit", async (t) => {
+  const h = await harness(t, { cancellation: true, mealData: cancellationRows(), creditAmount: "3.25" });
+  const fixture = await nativeConfirmationFixture(t, h);
+  const { client, prompts } = await fixture.connect({ respond: () => ({ action: "accept", content: { confirm: true } }) });
+  const call = () => client.callTool({ name: "kita_cancel_meal", arguments: { date: DAY } });
+  const result = await call();
+  assert.equal(result.structuredContent?.status, "cancelled", JSON.stringify(result));
+  assert.equal(result.structuredContent.credit, "3.25");
+  assert.match(prompts[0].message, /Mila.*abbestellen/);
+  assert.match(prompts[0].message, /Ursprünglich gebuchter Betrag 3,50 €/);
+  const [form] = h.state.sends;
+  const [item] = JSON.parse(new URLSearchParams(form).get("bestellungen"));
+  assert.equal(item.id, 741);
+  assert.equal(item.istAbbestellt, true);
+  assert.equal(item.benutzerId, null);
+  assert.equal(item.abbestellerId, VPP_USER);
+  assert.equal(item.betrag, 3.85);
+  assert.equal((await call()).structuredContent.status, "already-cancelled");
+  assert.equal(h.state.sends.length, 1);
+  assert.equal(prompts.length, 1);
+});
+
+test("local cancellation approval works and leaves unmatched credit unconfirmed", async (t) => {
+  const h = await harness(t, { cancellation: true, mealData: cancellationRows() });
+  const client = await connectedClient(t, h.services);
+  const prepared = await client.callTool({ name: "kita_prepare_meal_cancellation", arguments: { date: DAY } });
+  const { status, actionRef } = prepared.structuredContent;
+  assert.equal(status, "prepared");
+  const submit = () => client.callTool({ name: "kita_submit_meal_cancellation", arguments: { action_ref: actionRef } });
+  assert.equal((await submit()).isError, true);
+  assert.equal(h.state.sends.length, 0);
+  h.ledger.decide(actionRef, "approve");
+  const result = await submit();
+  assert.equal(result.structuredContent.status, "cancelled");
+  assert.equal(result.structuredContent.credit, null);
+  assert.equal((await submit()).structuredContent.status, "cancelled");
+  assert.equal(h.state.sends.length, 1);
+});
+
+test("a changed booking ID or a closed cancellation deadline cannot send a cancellation", async (t) => {
+  for (const change of [(variant) => { variant.bestellung.id += 1; }, (variant) => { variant.istAbbestellbar = false; }]) {
+    const h = await harness(t, { cancellation: true, mealData: cancellationRows() });
+    const fixture = await nativeConfirmationFixture(t, h);
+    const { client } = await fixture.connect({ respond: () => {
+      change(h.state.mealData[0].tage[0].mahlzeitArten[0].varianten[0]);
+      return { action: "accept", content: { confirm: true } };
+    } });
+    const result = await client.callTool({ name: "kita_cancel_meal", arguments: { date: DAY } });
+    assert.equal(result.structuredContent?.status, "parent-app-required", JSON.stringify(result));
+    assert.equal(h.state.sends.length, 0);
+  }
+});
+
+test("a prepaid meal plan, a PIN handoff and a mismatched readback stay distinct", async (t) => {
+  const packageRows = cancellationRows();
+  packageRows[0].tage[0].mahlzeitArten[0].abrechnungsart = 1;
+  const unsupported = await harness(t, { cancellation: true, mealData: packageRows });
+  const direct = await connectedClient(t, unsupported.services);
+  const preflight = await direct.callTool({ name: "kita_prepare_meal_cancellation", arguments: { date: DAY } });
+  assert.equal(preflight.structuredContent.status, "parent-app-required");
+  assert.equal(unsupported.state.sends.length, 0);
+
+  for (const [spec, status] of [
+    [{ sendResponse: { pinRequired: true } }, "parent-app-required"],
+    [{ wrongCancellationReadback: true }, "uncertain"],
+  ]) {
+    const h = await harness(t, { ...spec, cancellation: true, mealData: cancellationRows() });
+    const client = await connectedClient(t, h.services);
+    const prepared = await client.callTool({ name: "kita_prepare_meal_cancellation", arguments: { date: DAY } });
+    const ref = prepared.structuredContent.actionRef;
+    h.ledger.decide(ref, "approve");
+    const submit = () => client.callTool({ name: "kita_submit_meal_cancellation", arguments: { action_ref: ref } });
+    const result = await submit();
+    assert.equal(result.structuredContent.status, status);
+    if (status === "parent-app-required") assert.equal(result.structuredContent.requirement, "pin");
+    assert.equal((await submit()).isError, true);
+    assert.equal(h.state.sends.length, 1);
+  }
+});
 
 test("native meal confirmation presents the verified offer and asks again after a decline", async (t) => {
   const h = await harness(t);

@@ -10,7 +10,7 @@ Das Docker-Image enthält den TypeScript-API-Client und den MCP-Dienst aus demse
 | Prozess | Startet produktiv `serve http` als unprivilegierter Benutzer `node` (`init: true`, kontrollierte Beendigung per SIGTERM). Dasselbe CLI steht im Image für Diagnose und interaktive Anmeldung bereit; der Fixture-Dienst bleibt ein expliziter Befehl (`fixture serve`) |
 | Netzwerk | Der [Compose-Stack](../compose.yaml) startet den Dienst auf Streamable HTTP unter `/mcp` im privaten Compose-Netz und veröffentlicht **keinen** Host-Port. Ein lokaler Test kann einen Loopback-Port gezielt in einer Override-Datei veröffentlichen; der Smoketest macht genau das temporär |
 | Härtung | `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`; Bindung im Container über `KITAPLUS_BIND_HOST=0.0.0.0`, erlaubter Host-Wert `KITAPLUS_MCP_HOSTS=kitaplus-mcp` |
-| Konfiguration | `KITAPLUS_BIND_HOST`, `KITAPLUS_PORT`, `KITAPLUS_STATE_DIR` (im Image `/data`), `KITAPLUS_MCP_HOSTS`, `KITAPLUS_MCP_TOKEN_FILE`, `KITAPLUS_INSTALLATION_KEY_FILE`, `KITAPLUS_ABSENCE_TOOLS` und `KITAPLUS_MEAL_BOOKING_TOOLS` (jeweils `1`, `true` oder `on`, unabhängige Opt-ins; Details im [Tool-Vertrag](tool-schnittstelle.md#optionale-schreibwerkzeuge-zwei-unabhängige-flags)) |
+| Konfiguration | `KITAPLUS_BIND_HOST`, `KITAPLUS_PORT`, `KITAPLUS_STATE_DIR` (im Image `/data`), `KITAPLUS_MCP_HOSTS`, `KITAPLUS_MCP_TOKEN_FILE`, `KITAPLUS_INSTALLATION_KEY_FILE`, optional `KITAPLUS_MCP_CONFIRMATION_TOKEN_FILE`; Schreib-Opt-ins unter [Tool-Vertrag](tool-schnittstelle.md#optionale-schreibwerkzeuge) |
 | Sitzung | Ein privates Volume unter `/data` enthält Sitzung, Installationsschlüssel und Sperrdaten; es gehört dem Image-Benutzer `node` (0700) und übersteht einen Containerwechsel |
 | Secrets | Der Bearer-Token kommt aus einer Compose-Secret-Datei (`KITAPLUS_MCP_TOKEN_FILE`, Standard `.local/mcp-token`); Registry-Zugang, Tunnel-ID, Eltern-Zugang und Sitzungstoken werden außerhalb des Quellstands konfiguriert |
 | Gesundheit | `GET /healthz` ist der Container-HEALTHCHECK; `/readyz` antwortet ohne Token und ohne Kontodaten |
@@ -38,8 +38,10 @@ Ohne TTY schlägt `login` und `approve` fehl (siehe [Freigabegrenze F2](freigabe
 Die Standard-Compose-Umgebung setzt nur Bindung, Host-Allowlist und Token-Datei. Schreib-Flags schaltet eine Compose-Override-Datei oder ein einzelner Lauf explizit zu – sie ändern nichts am Freigabezwang:
 
 ```sh
-KITAPLUS_ABSENCE_TOOLS=1 docker compose run --rm kitaplus-mcp node /app/packages/mcp/dist/cli.js serve stdio
+docker compose run --rm -e KITAPLUS_ABSENCE_TOOLS=1 kitaplus-mcp serve stdio
 ```
+
+Für die native Chat-Freigabe mountet der Dienst zusätzlich die private Datei des Host-Tokens als Compose-Secret und setzt `KITAPLUS_MCP_CONFIRMATION_TOKEN_FILE` auf ihren Containerpfad. Die Upstream-Konfiguration des vertrauenswürdigen Gateways verwendet denselben Host-Token und den Pfad `/mcp/confirmation`. [Konfiguration des Chat-Zugangs](mcp-betrieb.md#native-chat-freigabe)
 
 ### Image aus GHCR starten
 

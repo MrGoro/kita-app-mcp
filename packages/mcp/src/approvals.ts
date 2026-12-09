@@ -535,6 +535,7 @@ export function renderOperationPreview(proposal: ApprovalProposal): string | nul
   const effect = proposal.effect;
   if (effect === null || typeof effect !== "object" || Array.isArray(effect)) return null;
   if (proposal.operation === "meal-booking") return mealPreview(proposal, effect);
+  if (proposal.operation === "meal-cancellation") return cancellationPreview(proposal, effect);
   if (proposal.operation === "absence") return absencePreview(proposal, effect);
   return null;
 }
@@ -614,15 +615,34 @@ function mealPreview(proposal: ApprovalProposal, effect: Record<string, unknown>
   if (price === null) return null;
   const type = typeof effect.mealTypeName === "string" ? effect.mealTypeName : null;
   const variant = typeof effect.variantName === "string" ? effect.variantName : null;
+  const child = previewChild(proposal, effect);
   const subject =
     type === null && variant === null
-      ? `Eine Essensbestellung für ${safeText(proposal.childName)}`
-      : `${safeText(type ?? "Essen")}${variant === null ? "" : ` · ${safeText(variant)}`} für ${safeText(proposal.childName)}`;
+      ? `Eine Essensbestellung für ${child}`
+      : `${safeText(type ?? "Essen")}${variant === null ? "" : ` · ${safeText(variant)}`} für ${child}`;
   const reorder =
     effect.bookingEvidence === "cancelled-prior"
       ? " Für diesen Tag wurde die frühere Bestellung bereits storniert."
       : "";
   return `${subject} am ${date} buchen. Preis laut KitaPlus: ${safeText(price)}.${reorder}`;
+}
+
+function cancellationPreview(proposal: ApprovalProposal, effect: Record<string, unknown>): string | null {
+  if (effect.kind !== "meal-cancellation" || !isValidDay(effect.date) ||
+      typeof effect.bookingId !== "number" || !Number.isSafeInteger(effect.bookingId) || effect.bookingId <= 0) return null;
+  const date = germanDate(effect.date);
+  if (date === null) return null;
+  const meal = typeof effect.mealTypeName === "string" ? safeText(effect.mealTypeName) : "Essen";
+  const variant = typeof effect.variantName === "string" ? ` · ${safeText(effect.variantName)}` : "";
+  const amount = priceDisplay(effect.originalAmount);
+  return `${meal}${variant} für ${previewChild(proposal, effect)} am ${date} abbestellen.` +
+    (amount === null ? "" : ` Ursprünglich gebuchter Betrag ${amount}.`) +
+    " Die Höhe einer Gutschrift steht erst nach der Abbestellung fest.";
+}
+
+function previewChild(proposal: ApprovalProposal, effect: Record<string, unknown>): string {
+  const facility = typeof effect.facilityName === "string" ? ` (${safeText(effect.facilityName)})` : "";
+  return `${safeText(proposal.childName)}${facility}`;
 }
 
 const ABSENCE_REASON_PHRASES: Readonly<Record<string, string>> = {
@@ -642,7 +662,7 @@ function absencePreview(proposal: ApprovalProposal, effect: Record<string, unkno
   if (typeof reason !== "string" || !Object.hasOwn(ABSENCE_REASON_PHRASES, reason) ||
       !isValidDay(effect.startDate) || !isValidDay(effect.endDate)) return null;
   const phrase = ABSENCE_REASON_PHRASES[reason];
-  const child = safeText(proposal.childName);
+  const child = previewChild(proposal, effect);
   let range: string;
   if (effect.startDate === effect.endDate) {
     const date = germanDate(effect.startDate);

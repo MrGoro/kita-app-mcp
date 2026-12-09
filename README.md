@@ -1,6 +1,6 @@
 # KitaPlus MCP
 
-Ein unabhängiges, in TypeScript geschriebenes Projekt für den Zugriff auf die KitaPlus-Eltern-App: Termine und Schließtage, Schwarzes Brett und persönliches Postfach, Originalanhänge, Verpflegung und Bestellstatus sowie – nur als explizites Opt-in – Abwesenheitsmeldungen und Essensbestellungen. Der API-Client und der MCP-Server liegen in zwei npm-Workspaces; der Server spricht Streamable HTTP und stdio.
+Ein unabhängiges TypeScript-Projekt für die KitaPlus-Eltern-App. Es liest Termine, Schließtage, Postfach, Schwarzes Brett, Originalanhänge, Essensbuchungen und Guthaben. Optional kannst du Abwesenheiten melden sowie einzelne Mahlzeiten buchen oder abbestellen. API-Client und MCP-Server liegen in zwei npm-Workspaces. Der Server unterstützt Streamable HTTP und stdio.
 
 **Wichtig:** Dies ist ein inoffizielles Projekt ohne Anbieterbezug. KitaPlus veröffentlicht keine Entwicklerdokumentation für den Eltern-Zugang; der Zugang orientiert sich am öffentlichen App-Client und einer MIT-lizenzierten Home-Assistant-Referenz ([Recherche](docs/recherche.md), [API-Referenz](docs/kitaplus-api.md)). Das Verhalten kann sich ohne Ankündigung ändern. Alle Beispiele in der Dokumentation sind generisch und enthalten keine Familien- oder Kontodaten. Lizenz: [MIT](LICENSE).
 
@@ -61,20 +61,24 @@ Beispiel für einen lokalen MCP-Client (HTTP, generisch):
 
 Für stdio startet der Client denselben Einstieg mit `command: "node"` und den Argumenten `packages/mcp/dist/cli.js serve stdio`.
 
-## Optionale Schreib-Tools (zwei unabhängige Flags)
+## Optionale Schreib-Tools
 
-Zwei getrennte Opt-ins erweitern den Katalog um jeweils zwei Schreibwerkzeuge; ohne die Flags bleibt es bei den sechs Lesewerkzeugen:
+Die folgenden Opt-ins aktivieren jeweils einen Schreibablauf. Ohne die Flags bleiben sechs Lesewerkzeuge verfügbar.
 
 - `KITAPLUS_ABSENCE_TOOLS=1` (auch `true` oder `on`): `kita_prepare_absence` und `kita_submit_absence`.
 - `KITAPLUS_MEAL_BOOKING_TOOLS=1` (gleiche Werte, unabhängiges Opt-in): `kita_prepare_meal_booking` und `kita_submit_meal_booking`.
 
-Sind beide Flags gesetzt, teilen beide Abläufe das eine Freigabe-Register (`approvals.sqlite`) desselben Zustandsordners. Die Variable allein gewährt **nie** Schreibzugriff: `prepare` legt nur einen kurzlebigen Freigabeauftrag an; gesendet wird ausschließlich ein vorher/personell freigegebener Auftrag:
+- `KITAPLUS_MEAL_CANCELLATION_TOOLS=1` schaltet die Vorbereitung und Ausführung einer Einzel-Abbestellung frei.
+
+Die Abläufe verwenden dasselbe Freigaberegister (`approvals.sqlite`). Bei `/mcp` und stdio wird ein vorbereiteter Auftrag lokal freigegeben.
 
 ```sh
 node packages/mcp/dist/cli.js approve --ref <action_ref aus prepare>
 ```
 
 `approve` verlangt ein echtes Terminal (stdin **und** stdout sind TTY) und denselben privaten Zustandsordner wie der sendende Dienst – im Container denselben Volume (siehe [Docker-Betrieb](docs/docker-betrieb.md)). Nur die explizite Antwort `Ja` gibt frei; `Nein` lehnt ab; alles andere lässt den Auftrag offen. Der vollständige Ablauf, die Regel bei unklarem Ausgang (kein Wiederholen, Übergabe an die Eltern-App) und die Security-Grenzen stehen im [Tool-Vertrag](docs/tool-schnittstelle.md) und in der [Freigabegrenze F2](docs/freigabe-f2.md).
+
+Für die Freigabe direkt im Chat gibt es den separaten HTTP-Endpunkt `/mcp/confirmation`. Er verwendet ein MCP-Formular und einen eigenen, nur dem vertrauenswürdigen Host zugänglichen Schlüssel. [Chat-Zugang konfigurieren](docs/mcp-betrieb.md#native-chat-freigabe)
 
 ## Synthetischen MCP-Dienst starten
 

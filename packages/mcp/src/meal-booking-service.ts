@@ -29,7 +29,7 @@
  */
 
 import { createHash, createHmac, hkdfSync } from "node:crypto";
-import { InvalidInputError, KitaPlusConfigError, MealOrderChangedError, ReauthRequiredError } from "kitaplus-client";
+import { activeMealOnDay, InvalidInputError, KitaPlusConfigError, MealOrderChangedError, ReauthRequiredError, UnexpectedResponseError } from "kitaplus-client";
 import type {
   AbsenceReport,
   ChildSummary,
@@ -50,6 +50,7 @@ import { deriveMealReferenceKey, mealReadChildReference } from "./meal-reference
 export const MEAL_BOOKING_TIMEZONE = "Europe/Berlin";
 /** The ledger operation kind of this workflow. */
 export const MEAL_BOOKING_OPERATION = "meal-booking";
+export const MEAL_CANCELLATION_OPERATION = "meal-cancellation";
 
 /** Failures of the meal-booking operations. Messages never name raw ids or upstream text. */
 export class MealBookingServiceError extends Error {
@@ -104,6 +105,38 @@ export interface MealBookingVariantChoice {
   mealTypeName: string | null;
   /** Exact price as the decimal string KitaPlus sent, e.g. `"3.85"`. No currency is inferred. */
   price: string;
+}
+
+export type PrepareMealCancellationResult =
+  | { kind: "child-choice-required"; children: MealBookingChildChoice[] }
+  | { kind: "already-cancelled" | "no-booking" | "parent-app-required"; date: string }
+  | { kind: "prepared"; actionRef: string; expiresAt: number; preview: MealCancellationPreview };
+
+interface MealCancellationPreview {
+  childLabel: string | null;
+  facilityName: string | null;
+  date: string;
+  mealTypeName: string | null;
+  variantName: string | null;
+  originalAmount: string | null;
+}
+
+export type SubmitMealCancellationResult =
+  | { kind: "cancelled"; credit: string | null }
+  | { kind: "parent-app-required"; requirement: "pin" | "unavailable" }
+  | { kind: "rejected" | "uncertain" | "blocked" };
+
+interface MealCancellationEffect extends MealCancellationPreview {
+  kind: typeof MEAL_CANCELLATION_OPERATION;
+  childId: number;
+  externalId: number;
+  parentAccountId: number;
+  mealAccountId: number;
+  variantId: number;
+  mealTypeId: number;
+  bookingId: number | null;
+  bookingVersion: string | null;
+  offeredPrice: string;
 }
 
 export interface MealBookingPreview {
@@ -189,6 +222,7 @@ interface MealBookingEffect {
   kind: typeof MEAL_BOOKING_OPERATION;
   childId: number;
   facilityId: number | null;
+  facilityName?: string | null;
   parentAccountId: number;
   date: string;
   mealTypeId: number | null;
@@ -400,6 +434,7 @@ export class MealBookingService {
       kind: MEAL_BOOKING_OPERATION,
       childId: selected.child.id,
       facilityId: selected.child.facilityId,
+      facilityName: selected.facilityName,
       parentAccountId: selected.parentAccountId,
       date,
       mealTypeId: verified.mealTypeId,
@@ -407,7 +442,7 @@ export class MealBookingService {
       variantId: offer.variantId,
       variantName: verified.variantName,
       price: verified.price,
-      bookingEvidence: offer.variant.bookingState === "booked" ? "cancelled-prior" : "first",
+      bookingEvidence: verified.priorBookingId === null ? "first" : "cancelled-prior",
       priorBookingId: verified.priorBookingId,
     };
     const basis = this.#basisHash(accountId, selected, effect);
@@ -597,6 +632,146 @@ export class MealBookingService {
     }
 
     return this.#dispatchOnce(claimed.proposal, effect, rechecked.selected, account.id);
+  }
+
+  // -----------------------------------------------------------------------
+  // Cancellation uses the same child scope and durable approval ledger.
+  // -----------------------------------------------------------------------
+
+  async prepareMealCancellation(request: Pick<PrepareMealBookingRequest, "date" | "childRef">): Promise<PrepareMealCancellationResult> {
+    const date = this.#strictDate(request.date);
+    const { accountId, profile } = await this.#authorizedProfile();
+    const children = this.#verifiedChildren(accountId, profile).filter((child) => child.bookable);
+    if (request.childRef === undefined && children.length > 1) {
+      return {
+        kind: "child-choice-required",
+        children: children.map((child) => ({
+          child_ref: child.readRef, label: child.label, facilityName: child.facilityName,
+        })),
+      };
+    }
+    const selected = request.childRef === undefined ? children[0] : this.#selectChild(children, request.childRef);
+    if (!selected) return { kind: "parent-app-required", date };
+    const scope = {
+      childId: selected.child.id, childExternalId: selected.externalId, parentAccountId: selected.parentAccountId,
+    };
+    const target = activeMealOnDay(await this.#client.getMealOrderData({ ...scope, from: date, to: date }), date);
+    if (target.status === "none") return { kind: "no-booking", date };
+    if (target.status === "already-cancelled") return { kind: "already-cancelled", date };
+    if (target.status !== "cancellable" || target.variant.id === null) return { kind: "parent-app-required", date };
+
+    const verified = await this.#client.prepareMealCancellation({ ...scope, date, variantId: target.variant.id })
+      .catch(cancellationPreflightFailure);
+    if (!verified || verified.authenticatedAccountId !== accountId || verified.priorBookingId !== target.bookingId) {
+      return { kind: "parent-app-required", date };
+    }
+    const { preview, effect } = this.#cancellationEffect(selected, verified);
+    const proposal = this.#ledger.prepare({
+      accountId, childRef: selected.ledgerRef, childName: selected.label ?? "Kind",
+      operation: MEAL_CANCELLATION_OPERATION, fromDay: date, toDay: date,
+      effect: { ...effect }, effectBasisHash: cancellationBasis(effect),
+    });
+    return { kind: "prepared", actionRef: proposal.ref, expiresAt: proposal.expiresAt, preview };
+  }
+
+  async submitMealCancellation(request: SubmitMealBookingRequest): Promise<SubmitMealCancellationResult> {
+    const { accountId, profile } = await this.#authorizedProfile();
+    const proposal = this.#ledger.get(request.actionRef);
+    if (accountId !== request.accountId || proposal?.operation !== MEAL_CANCELLATION_OPERATION ||
+        proposal.accountId !== String(accountId)) throw this.#blocked("Der Abbestellauftrag ist nicht verfügbar.");
+    const effect = cancellationEffect(proposal);
+    if (proposal.status === "confirmed") {
+      try {
+        if (await this.#readCancellation(effect, accountId)) return { kind: "cancelled", credit: null };
+      } catch {
+        return { kind: "uncertain" };
+      }
+      return { kind: "uncertain" };
+    }
+    if (proposal.status !== "approved") throw this.#blocked("Der Abbestellauftrag ist nicht freigegeben oder wurde bereits verarbeitet.");
+    const selected = this.#verifiedChildren(accountId, profile).find((child) => child.bookable && child.ledgerRef === proposal.childRef);
+    if (!selected || effect.date < localToday(this.#now())) return { kind: "parent-app-required", requirement: "unavailable" };
+
+    const checked = await this.#client.prepareMealCancellation({
+      childId: selected.child.id, childExternalId: selected.externalId, parentAccountId: selected.parentAccountId,
+      date: effect.date, variantId: effect.variantId,
+    }).catch(cancellationPreflightFailure);
+    if (!checked) return { kind: "parent-app-required", requirement: "unavailable" };
+    const basis = cancellationBasis(this.#cancellationEffect(selected, checked).effect);
+    if (checked.authenticatedAccountId !== accountId || basis !== proposal.effectBasisHash) {
+      return { kind: "parent-app-required", requirement: "unavailable" };
+    }
+    let claimed;
+    try {
+      claimed = this.#ledger.claim(proposal.ref, { accountId, effectBasisHash: basis });
+    } catch (error) {
+      throw this.#wrapApproval(error);
+    }
+    if (claimed.outcome === "in-progress") return { kind: "blocked" };
+    if (this.#ledger.hasNewerConfirmedOverlap(claimed.proposal)) {
+      this.#ledger.finalize(proposal.ref, "rejected");
+      return { kind: "rejected" };
+    }
+
+    const previousCredits = await this.#client.listMealCancellationCredits(checked).catch(() => null);
+    let result: MealOrderSendResult;
+    try {
+      result = await this.#client.sendMealCancellation(checked);
+    } catch (error) {
+      if (error instanceof InvalidInputError || error instanceof ReauthRequiredError) {
+        this.#ledger.finalize(proposal.ref, "rejected");
+        return { kind: "parent-app-required", requirement: "unavailable" };
+      }
+      this.#ledger.finalize(proposal.ref, "uncertain");
+      return { kind: "uncertain" };
+    }
+    if (result.outcome !== "accepted") {
+      this.#ledger.finalize(proposal.ref, "rejected");
+      return result.outcome === "pin-needed" ? { kind: "parent-app-required", requirement: "pin" } : { kind: "rejected" };
+    }
+    if (!(await this.#readCancellation(effect, accountId).catch(() => false))) {
+      this.#ledger.finalize(proposal.ref, "uncertain");
+      return { kind: "uncertain" };
+    }
+    this.#ledger.finalize(proposal.ref, "confirmed");
+    if (previousCredits === null) return { kind: "cancelled", credit: null };
+    const currentCredits = await this.#client.listMealCancellationCredits(checked).catch(() => null);
+    const previousIds = new Set(previousCredits.map((entry) => entry.id));
+    const added = currentCredits?.filter((entry) => entry.cancelled && !previousIds.has(entry.id));
+    return { kind: "cancelled", credit: added?.length === 1 ? added[0]?.amount ?? null : null };
+  }
+
+  #cancellationEffect(selected: MealBookingChild, order: MealOrderPreview) {
+    const preview: MealCancellationPreview = {
+      childLabel: selected.label, facilityName: selected.facilityName, date: order.date,
+      mealTypeName: order.mealTypeName, variantName: order.variantName, originalAmount: order.originalAmount,
+    };
+    const effect: MealCancellationEffect = {
+      ...preview, kind: MEAL_CANCELLATION_OPERATION, childId: order.childId, externalId: order.childExternalId,
+      parentAccountId: order.parentAccountId, mealAccountId: order.mealAccountId,
+      variantId: order.variantId, mealTypeId: order.mealTypeId, bookingId: order.priorBookingId,
+      bookingVersion: order.bookingVersion, offeredPrice: order.price,
+    };
+    return { preview, effect };
+  }
+
+  async #readCancellation(effect: MealCancellationEffect, accountId: number): Promise<boolean> {
+    const order = await this.#client.getMealOrderData({
+      childId: effect.childId, childExternalId: effect.externalId, parentAccountId: effect.parentAccountId,
+      from: effect.date, to: effect.date,
+    });
+    if ((await this.#client.getAccountId()).id !== accountId) return false;
+    const mealAccount = order.row?.verpflegungskonto;
+    if (typeof mealAccount !== "object" || mealAccount === null || !("id" in mealAccount) ||
+        mealAccount.id !== effect.mealAccountId) return false;
+    const days = order.days.filter((day) => day.date === effect.date);
+    const types = days.length === 1 ? days[0]?.mealTypes : null;
+    if (!types || types.some((type) => type.variants === null)) return false;
+    const matches = types.flatMap((type) => (type.variants ?? [])
+      .filter((variant) => variant.id === effect.variantId).map((variant) => ({ type, variant })));
+    const match = matches.length === 1 ? matches[0] : undefined;
+    const booking = match?.type.id === effect.mealTypeId ? match.variant.booking : null;
+    return booking?.isCancelled === true && booking.raw.id === effect.bookingId;
   }
 
   // -----------------------------------------------------------------------
@@ -890,7 +1065,9 @@ export class MealBookingService {
       );
     }
     const evidence = offer.variant.bookingState === "booked" ? "cancelled-prior" : "first";
-    if (evidence !== effect.bookingEvidence || offer.price !== effect.price) {
+    if (evidence !== effect.bookingEvidence || offer.price !== effect.price ||
+        proposal.childName !== (selected.label ?? "Kind") ||
+        (effect.facilityName !== undefined && effect.facilityName !== selected.facilityName)) {
       throw new MealBookingServiceError(
         "effect-changed",
         "The offer changed since the proposal; prepare the booking again.",
@@ -1200,6 +1377,26 @@ function mealBookingEffect(proposal: ApprovalProposal): MealBookingEffect {
     throw new MealBookingServiceError("effect-changed", "The stored effect is not a valid meal-booking effect.");
   }
   return effect as MealBookingEffect;
+}
+
+function cancellationBasis(effect: MealCancellationEffect): string {
+  return createHash("sha256").update(canonicalJson(effect), "utf8").digest("hex");
+}
+
+function cancellationPreflightFailure(error: unknown): null {
+  if (error instanceof UnexpectedResponseError) return null;
+  throw error;
+}
+
+function cancellationEffect(proposal: ApprovalProposal): MealCancellationEffect {
+  const effect = proposal.effect as Partial<MealCancellationEffect>;
+  if (effect.kind !== MEAL_CANCELLATION_OPERATION || effect.date !== proposal.fromDay ||
+      effect.date !== proposal.toDay ||
+      [effect.childId, effect.externalId, effect.parentAccountId, effect.mealAccountId,
+        effect.variantId, effect.mealTypeId, effect.bookingId].some((id) => !Number.isSafeInteger(id) || Number(id) <= 0)) {
+    throw new MealBookingServiceError("effect-changed", "Der Abbestellauftrag enthält keine verifizierte Buchung.");
+  }
+  return effect as MealCancellationEffect;
 }
 
 function summaryText(selected: MealBookingChild, effect: MealBookingEffect): string {

@@ -33,6 +33,8 @@ import {
   createProductionServices,
   absenceToolsEnabled,
   mealBookingToolsEnabled,
+  mealCancellationToolsEnabled,
+  productionToolServices,
   serveProduction,
 } from "./production-runtime.js";
 import { sessionPath } from "./state.js";
@@ -288,22 +290,8 @@ export async function runServeStdio(context: CommandContext, version: string): P
     ...context,
     absence: absenceToolsEnabled(),
     mealBooking: mealBookingToolsEnabled(),
+    mealCancellation: mealCancellationToolsEnabled(),
   });
-  const server = createProductionServer(version, {
-    calendar: services.calendar,
-    messages: services.messages,
-    meals: services.meals,
-    ...(services.absence
-      ? { absence: { service: services.absence, authenticatedAccountId: () => services.authenticatedAccountId!() } }
-      : {}),
-    ...(services.mealBooking
-      ? {
-          mealBooking: {
-            service: services.mealBooking,
-            authenticatedAccountId: () => services.authenticatedAccountId!(),
-          },
-        }
-      : {}),
-  });
+  const server = createProductionServer(version, productionToolServices(services));
   await server.connect(new StdioServerTransport());
 }

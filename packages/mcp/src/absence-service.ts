@@ -160,6 +160,7 @@ interface AbsenceEffect {
   kind: "absence";
   childId: number;
   facilityId: number | null;
+  facilityName?: string | null;
   parentAccountId: number;
   reason: AbsenceReason;
   startDate: string;
@@ -280,6 +281,7 @@ export class AbsenceService {
       kind: OPERATION,
       childId: selected.child.id,
       facilityId: selected.child.facilityId,
+      facilityName: selected.facilityName,
       parentAccountId: selected.parentAccountId,
       reason: request.reason,
       startDate: from,
@@ -411,7 +413,9 @@ export class AbsenceService {
       effect.startDate !== proposal.fromDay ||
       effect.endDate !== proposal.toDay ||
       effect.childId !== selected.child.id ||
-      effect.parentAccountId !== selected.parentAccountId
+      effect.parentAccountId !== selected.parentAccountId ||
+      (effect.facilityName !== undefined && effect.facilityName !== selected.facilityName) ||
+      proposal.childName !== (selected.label ?? "Kind")
     ) {
       throw new AbsenceServiceError(
         "effect-changed",

@@ -1,10 +1,10 @@
-# Lokale Freigabegrenze (F2)
+# Freigabegrenze (F2)
 
-Diese Freigabegrenze ist die Sicherheitsbasis der beiden optionalen Schreibwerkzeuge (`kita_prepare_absence`/`kita_submit_absence` hinter `KITAPLUS_ABSENCE_TOOLS`, `kita_prepare_meal_booking`/`kita_submit_meal_booking` hinter `KITAPLUS_MEAL_BOOKING_TOOLS`; Details im [Tool-Vertrag](tool-schnittstelle.md)). `packages/mcp/src/approvals.ts` (Auftragsbuch) und der CLI-Befehl `kitaplus-mcp approve --ref REF` bilden sie ab. Der reine Lesebetrieb registriert keine Schreibwerkzeuge und öffnet den Freigabespeicher nie. Weder eine Auftragsreferenz, noch ein Modell-Boolean, noch ein Token in HTTP- oder Tool-Signatur gibt eine Freigabe; Umgebungs-Flags allein gewähren ebenfalls keinen Schreibzugriff.
+Abwesenheit, Essensbuchung und Abbestellung verwenden dasselbe Auftragsbuch. Zur Ausführung gehören eine gebundene Vorschau, eine ausdrückliche Entscheidung und ein atomarer Claim. Der reine Lesebetrieb öffnet das Auftragsbuch nicht. [Tool-Vertrag](tool-schnittstelle.md#optionale-schreibwerkzeuge)
 
 ## Vertrauensmodell
 
-Freigeben kann nur eine vertrauenswürdige Person auf dem Host oder in der Docker-Konsole mit Dateizugriff auf den privaten Zustandsordner. Der CLI-Befehl verlangt ein echtes Terminal; ein TTY erzwingt nur den interaktiven Ablauf und belegt keine echte Person, wenn ein Agent dieselbe Host-Identität kontrolliert und selbst ein PTY starten kann. Die Bestätigung über den nativen ChatGPT-Freigabepfad ist **nicht verifiziert** und bleibt offen.
+Über den Standardzugang entscheidet eine Person mit `kitaplus-mcp approve` am interaktiven Terminal. Die Durchsetzung hängt dort am privaten Zustandsordner und am Vertrauen in die Host-Identität. Der separate Chat-Zugang authentifiziert den Host über einen eigenen, nur dem vertrauenswürdigen Gateway zugänglichen Schlüssel. Der Host verantwortet den Nutzerklick. Der Server verlangt dessen Formularantwort zum gebundenen Auftrag und prüft das verifizierte Elternkonto, Werkzeug, Wirkung, Ablauf sowie den Host-Kontext. Die serverseitige Grenze ist lokal geprüft. Das Verhalten in ChatGPT Web und iOS ist noch nicht beobachtet. [Chat-Zugang konfigurieren](mcp-betrieb.md#native-chat-freigabe)
 
 ## Auftragsbuch
 

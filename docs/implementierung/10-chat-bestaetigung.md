@@ -1,6 +1,6 @@
 # Schreibaktionen im Chat bestätigen
 
-Planungsstand vom 8. Dezember 2026 auf Basis von `origin/main` bei `aad51d4`. Ziel ist eine Bestätigung am Handy pro konkretem Auftrag. Als Erstes die ChatGPT-Verbindung mit einem simulierten Tool prüfen. Bestellung und Abwesenheit verwenden anschließend denselben Freigabepfad. Das Abbestellen bekommt einen eigenen Auftrag nach Prüfung des KitaPlus-Vertrags. [Qwen-Auftrag](auftrag-chat-bestaetigung.txt)
+Der Server bietet einen gemeinsamen Freigabepfad für Essensbuchung, Abwesenheit und Einzel-Abbestellung. Die folgende Dokumentation hält Quelle, Verhalten und Abnahmestand fest. [Ursprünglicher Bauauftrag](auftrag-mcp-umbau.txt)
 
 ## Welche Angaben die Quellen tragen
 
@@ -23,16 +23,16 @@ Die aktuelle PWA packt mehrere Warenkorbpositionen in `bestellungen`. Der vorhan
 
 KitaPlus dokumentiert kostenfreies Abbestellen bis zur Frist und automatische Anpassung des **Verpflegungsguthabens**. Die Einrichtung legt die Frist fest. Der Produktflyer beschreibt außerdem Zuschüsse und Pauschalmodelle. Daraus folgen weder ein garantierter Erstattungsbetrag für eine einzelne Buchung noch eine Rücküberweisung für jedes Storno. Konkrete Frist und Bedingungen der eigenen Einrichtung stehen im Hilfebereich der Eltern-App. [FAQ für Eltern](https://kitaplus.de/produkte/fuer-eltern/) · [KitaPlus-Produktflyer, S. 9–11](https://kitaplus.de/wp-content/uploads/2025/01/Flyer_kitaplus_Verpflegungsportal.pdf#page=11)
 
-Der öffentlich sichtbare PWA-Client prüft für den Einzelfall u. a. `istAbbestellbar`, vorhandene Bestellung und Abrechnungsart. Verbindliche Pauschalen haben einen eigenen UI-Pfad. Für Tagesbestellungen verwendet die PWA `POST /vpp/bestellungen` auch zum Abbestellen, mit der vorhandenen Bestell-ID, `istAbbestellt: true`, `abbestellerId` und `benutzerId: null`. Das ist ein Befund zum PWA-Client. Der Repository-Client unterstützt aktuell nur den neuen Bestellpfad und Wiederbestellung einer bereits stornierten Position.
+Der öffentlich sichtbare PWA-Client prüft `istAbbestellbar`, vorhandene Bestellung und Abrechnungsart. Der API-Client verwendet denselben `POST /vpp/bestellungen` für eine Einzel-Abbestellung mit der vorhandenen Bestell-ID, `istAbbestellt: true`, `abbestellerId` und `benutzerId: null`.
 
-Die PWA ordnet der Einzelabrechnung `mahlzeitArt.abrechnungsart = 0` zu. Die Werte `1` und `2` stehen für verbindliche und buchbare Pauschalen. Für den ersten Storno bleibt zu prüfen, ob der passende Tagesdatensatz den Abrechnungstyp und die Abbestellbarkeit eindeutig liefert und ob die konkrete bestehende Bestell-ID nach dem POST als storniert zurückkommt. Der neue Build enthält noch kein Storno-Werkzeug. [Ausgelieferter PWA-Code](https://eltern.kitaplus.de/app.js)
+Die Einzelabrechnung ist `mahlzeitArt.abrechnungsart = 0`. Die Werte `1` und `2` stehen für verbindliche und buchbare Pauschalen. Der Dienst verlangt das bestätigte Kennzeichen der Einzelabrechnung und die Abbestellbarkeit der Variante. Bei fehlenden Angaben führt der Ablauf in die Eltern-App. [Ausgelieferter PWA-Code](https://eltern.kitaplus.de/app.js)
 
 Der Vergleich mit der ausgelieferten PWA belegt für eine Einzelbestellung `betrag` als JSON-Zahl sowie `kindKitaPlusId` und `verpflegungskontoId` in der Position. `kindId` stammt in Formular und Position aus dem Kindprofil. Der Client bildet diese Felder für den unterstützten Pfad nach. Der Angebotsbetrag bleibt in der Vorschau exakt als Dezimalstring und wird erst für den POST in die von der PWA verwendete Darstellung überführt. Synthetische Tests prüfen das Formular, getrennte ID-Werte und die Betragsdarstellung. Ob das Backend die Buchung mit einem echten Konto übernimmt, bleibt bis zur abgestimmten Einzelbuchung offen. [Ausgelieferter PWA-Code](https://eltern.kitaplus.de/app.js)
 
 Für den Storno-Dialog sind Kind, Datum, Variante, ursprünglicher gebuchter Betrag (falls vorhanden) und „Verpflegung abbestellen“ belastbar formulierbar. Den ursprünglichen Betrag getrennt von einer erwarteten Gutschrift anzeigen. Die PWA zeigt bei ihrem einfachen Warenkorb-Storno einen positiven Betrag an, der aus dem Variantenpreis der übermittelten Position stammt. Das belegt keine tatsächlich verbuchte Gutschrift in dieser Höhe. Für eine belastbare Erfolgsmeldung gelten zwei getrennte Nachweise:
 
 - **Abbestellt** erst nach Rücklesung derselben Buchungs-ID als eindeutig storniert.
-- **Gutschrift verbucht** mit Betrag nur bei einer eindeutig zugeordneten Buchungsbewegung. Die PWA nutzt `GET /vpp/buchungen` für Kontobewegungen, deren sichere Zuordnung zum Storno noch geprüft werden muss. Die Differenz von zwei Kontoständen allein ist kein Beleg. Bis dahin lautet der Status etwa „Abbestellt. Höhe der Gutschrift bisher nicht bestätigt.“
+- **Gutschrift verbucht** mit Betrag nur bei einer neuen positiven Kontobewegung in `GET /vpp/buchungen`. Sie muss die gleiche Bestell-ID und die Stornokennzeichnung tragen. Der Server vergleicht die vollständigen Antworten vor und nach dem Versand. Bei fehlender oder mehrdeutiger Evidenz lautet die Rückmeldung „Abbestellt. Höhe der Gutschrift bisher nicht bestätigt.“
 
 Storno-Abnahme: Eine eindeutige aktive Einzelbuchung muss frisch als abbestellbar belegt sein. Eine belegte abgelaufene Frist, fehlende oder negative Stornofreigabe, nicht unterstützte Abrechnungsart, fehlende ID, abweichende Buchung oder PIN führen ohne erneuten Versand in die Eltern-App. Ein konkreter Fristzeitpunkt ist optional, wenn die Abbestellbarkeit für diese Buchung ausdrücklich feststeht. Bereits storniert führt zu einem Status ohne neuen Versand. Abwesenheit und Abbestellen bleiben eigenständige Aufträge. Unklarer Ausgang bleibt blockierend.
 
@@ -53,20 +53,14 @@ Wenn Form Elicitation auf einer Zieloberfläche fehlt, die Vorschau abschneidet 
 
 ## Arbeitspakete und Abnahme
 
-Der [gebündelte OpenCode-Auftrag](auftrag-mcp-umbau.txt) setzt Vorschau, verbleibende Fachlogik und den nativen Adapter als einen lokalen Bauauftrag um. Der Adapter kann vor der Host-Abnahme mit synthetischen Daten und dem echten Auftragsbuch getestet werden. Die Host-Abnahme bleibt Voraussetzung für eine Freischaltung echter Chat-Buchungen. Storno gehört mit der unten beschriebenen Quellenprüfung in denselben Auftrag.
+| Paket | Stand |
+|---|---|
+| A · Host-Probe | Der Referenzclient belegt den Formularaustausch. Die Darstellung in ChatGPT Web und iOS steht separat aus. |
+| B · Fachvertrag | Buchung und Abwesenheit verwenden unveränderliche Vorschauen und prüfen die Wirkung vor Dispatch und per Rücklesung. Die Integrationstests verwenden simulierte Antworten und das echte Auftragsbuch. |
+| C · MCP-Adapter | `/mcp/confirmation` ist mit separatem Host-Token konfigurierbar. Der Standardzugang verwendet die lokale Freigabe. Die Tests prüfen getrennte Zugangsdaten, Abbruch, fremde und parallele Fortsetzungen. |
+| D · Einzelstorno | Storno und Rücklesung derselben Buchung sind implementiert. Die Gutschrift wird über eine eindeutig zugeordnete Kontobewegung geprüft. Tests decken unter anderem PIN, Pauschalen, geänderte Buchung, geschlossene Frist und unklare Rücklesung ab. |
 
-| Paket | Startbedingung | Ergebnis |
-|---|---|---|
-| A · Host-Probe | Gesondert beauftragt | Isoliertes Dummy-Werkzeug mit synthetischen Daten. Reproduzierbar mit Referenzclient. In der tatsächlichen ChatGPT-Verbindung Web und iOS separat prüfen. Genau eine explizite Bestätigung pro Auftrag, lesbare serverseitige Details, Ablehnen/Abbrechen ohne Zähleränderung, neue Anfrage verlangt neue Freigabe. Ein fehlender Test ist offen. Dokumentieren, wie der vertrauenswürdige Host technisch vom übrigen Zugang unterschieden werden kann. |
-| B · Fachvertrag und Regressionen | Lokal unabhängig vom Host-Test | Ablauf und Vorschautexte aus bestehender Fachlogik. PWA-/Client-Wire-Abgleich fürs Essen separat prüfen. Reproduzierbare Tests für Preis/Bezeichnung/Bestell-ID-Wechsel, Pflichtdaten, Abwesenheitstexte, Konflikte, Versandzahl und Rücklesung. |
-| C · MCP-Adapter | Nach B lokal, Freischaltung nach Host-Abnahme | Vorschau, Bestätigung und Rückmeldung über die moderne MCP-Schnittstelle. Lokale Integrationstests mit bestehender Fachlogik, Auftragsbuch und synthetischer API prüfen Ablehnen, manipulierte und parallele Fortsetzungen sowie Rücklesung. Danach Probe mit tatsächlich gewünschter Aktion und Eltern-App-Abgleich vor Aktivierung im Alltag. |
-| D · Storno als eigener Fachvertrag | Nach B und belegtem Vertrag für den unterstützten Einzelstorno | Abbestellbarkeit, Abrechnungsart, Storno-POST, Rücklesung und Gutschrift prüfen. Den belegten Fall mit synthetischen Antworten implementieren. Fehlende Belege bleiben als offene Abnahmepunkte dokumentiert. |
-
-Wenn A auf dem Handy scheitert oder der Herkunftsnachweis offen bleibt, erst den konkreten Befund bewerten. Die Schreibgarantien und der Terminalpfad bleiben bis zu einem belegten Ersatz erhalten.
-
-Die laufende Runde verwendet nur lokale Tests. Die synthetische Probe weist dabei das Form-Protokoll und die Ausführung nach der Entscheidung im Referenzclient nach. Darstellung und Freigabeverhalten in ChatGPT Web und iOS bleiben eigene spätere Abnahmepunkte. Der Test benötigt keinen neuen Tunnel im Home-Lab.
-
-Der native Adapter bietet `kita_book_meal` und `kita_report_absence`, wenn der Transport einen unabhängig authentifizierten Host-Kontext übergibt. Der produktive Standardtransport übergibt diesen Kontext derzeit nicht. In Docker und stdio werden Schreibaufträge weiterhin über die bestehende lokale Freigabe bestätigt. Die nativen Integrationstests verwenden die echten Dienste und das SQLite-Auftragsbuch mit einer simulierten KitaPlus-API. Sie prüfen sichtbare Vorschauen, neue Freigaben, Abbruch, geänderten Preis sowie fremde und parallele Fortsetzungen.
+Die Implementierung wurde ohne vorherigen Live-Test abgeschlossen. Für die spätere Produktabnahme sind die Dialogdarstellung und eine abgestimmte echte Aktion weiterhin getrennte Nachweise. [Konfiguration des Chat-Zugangs](../mcp-betrieb.md#native-chat-freigabe)
 
 ```sh
 npm run build

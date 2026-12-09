@@ -203,19 +203,7 @@ export async function loadOrCreateBearerToken(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
   const configured = env.KITAPLUS_MCP_TOKEN_FILE?.trim();
-  if (configured) {
-    let raw: string;
-    try {
-      raw = await readFile(configured, "utf8");
-    } catch {
-      throw new CliError("The configured token file could not be read.");
-    }
-    const token = raw.trim();
-    if (!TOKEN_PATTERN.test(token)) {
-      throw new CliError("The token file must contain at least 32 base64url characters.");
-    }
-    return token;
-  }
+  if (configured) return readConfiguredBearerToken(configured);
   await ensurePrivateDirectory(stateDir);
   const path = bearerTokenPath(stateDir, env);
   try {
@@ -233,4 +221,17 @@ export async function loadOrCreateBearerToken(
     throw new CliError("The token file must contain at least 32 base64url characters.");
   }
   return winner;
+}
+
+export async function readConfiguredBearerToken(path: string): Promise<string> {
+  let token: string;
+  try {
+    token = (await readFile(path, "utf8")).trim();
+  } catch {
+    throw new CliError("The configured token file could not be read.");
+  }
+  if (!TOKEN_PATTERN.test(token)) {
+    throw new CliError("The token file must contain at least 32 base64url characters.");
+  }
+  return token;
 }

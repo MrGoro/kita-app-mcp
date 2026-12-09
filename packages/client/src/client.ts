@@ -9,6 +9,7 @@ import {
   safeDiagnostic,
   LoginRejectedError,
   MaintenanceError,
+  MealOrderChangedError,
   RateLimitedError,
   ReauthRequiredError,
   ResponseTooLargeError,
@@ -32,7 +33,7 @@ import {
   parseMealAccounts,
   parseMealOrderData,
 } from "./parse.js";
-import { buildMealOrderSendForm, deriveMealOrder, MealOrderPreview } from "./meal-order.js";
+import { buildMealOrderSendForm, deriveMealOrder, mealAmount, MealOrderPreview } from "./meal-order.js";
 import { MemorySessionStore } from "./session.js";
 import type {
   AccountIdentity,
@@ -430,24 +431,26 @@ export class KitaPlusClient {
    * are never part of the preview; they are rebuilt from the latest read at send time.
    */
   async prepareMealOrder(request: MealOrderPreviewRequest): Promise<MealOrderPreview> {
-    const normalized = this.#validatedMealOrderPreviewRequest(request);
+    return (await this.#deriveMealAction(this.#validatedMealOrderPreviewRequest(request), "book")).preview;
+  }
+
+  async prepareMealCancellation(request: MealOrderPreviewRequest): Promise<MealOrderPreview> {
+    return (await this.#deriveMealAction(this.#validatedMealOrderPreviewRequest(request), "cancel")).preview;
+  }
+
+  async #deriveMealAction(request: MealOrderPreviewRequest, intent: MealOrderPreview["intent"]) {
     const profile = await this.getFacilitiesAndChildren();
     const mealOrder = await this.getMealOrderData({
-      childId: normalized.childId,
-      childExternalId: normalized.childExternalId,
-      parentAccountId: normalized.parentAccountId,
-      from: normalized.date,
-      to: normalized.date,
+      childId: request.childId,
+      childExternalId: request.childExternalId,
+      parentAccountId: request.parentAccountId,
+      from: request.date,
+      to: request.date,
     });
     const path = "/benutzer/get_own";
     const { body } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
     const account = parseAccount(body, { endpoint: path, status: 200 });
-    return deriveMealOrder({
-      request: normalized,
-      children: profile.children,
-      mealOrder,
-      account,
-    }).preview;
+    return deriveMealOrder({ request, children: profile.children, mealOrder, account }, intent);
   }
 
   /**
@@ -473,11 +476,22 @@ export class KitaPlusClient {
    * consumed-instance guard cannot protect across those boundaries and is out of scope here.
    */
   async sendMealOrder(preview: MealOrderPreview): Promise<MealOrderSendResult> {
-    if (!(preview instanceof MealOrderPreview)) {
+    if (!(preview instanceof MealOrderPreview) || preview.intent !== "book") {
       throw new KitaPlusConfigError(
         "sendMealOrder requires the preview instance returned by prepareMealOrder.",
       );
     }
+    return this.#sendMealAction(preview);
+  }
+
+  async sendMealCancellation(preview: MealOrderPreview): Promise<MealOrderSendResult> {
+    if (!(preview instanceof MealOrderPreview) || preview.intent !== "cancel") {
+      throw new KitaPlusConfigError("sendMealCancellation requires a verified cancellation preview.");
+    }
+    return this.#sendMealAction(preview);
+  }
+
+  async #sendMealAction(preview: MealOrderPreview): Promise<MealOrderSendResult> {
     const request: MealOrderPreviewRequest = {
       childId: preview.childId,
       childExternalId: preview.childExternalId,
@@ -485,18 +499,12 @@ export class KitaPlusClient {
       date: preview.date,
       variantId: preview.variantId,
     };
-    const profile = await this.getFacilitiesAndChildren();
-    const mealOrder = await this.getMealOrderData({
-      childId: preview.childId,
-      childExternalId: preview.childExternalId,
-      parentAccountId: preview.parentAccountId,
-      from: preview.date,
-      to: preview.date,
+    const fresh = await this.#deriveMealAction(request, preview.intent).catch((error: unknown) => {
+      if (preview.intent === "cancel" && error instanceof UnexpectedResponseError) {
+        throw new MealOrderChangedError(["cancellation"]);
+      }
+      throw error;
     });
-    const ownPath = "/benutzer/get_own";
-    const { body } = await this.#authorizedJson(ownPath, {}, this.#maxJsonResponseBytes);
-    const account = parseAccount(body, { endpoint: ownPath, status: 200 });
-    const fresh = deriveMealOrder({ request, children: profile.children, mealOrder, account });
     const form = buildMealOrderSendForm(preview, fresh);
 
     const path = "/vpp/bestellungen";
@@ -513,6 +521,40 @@ export class KitaPlusClient {
         to: preview.date,
       },
     };
+  }
+
+  /** Complete, order-linked positive movements for the two possible accounting months. */
+  async listMealCancellationCredits(preview: MealOrderPreview) {
+    if (!(preview instanceof MealOrderPreview) || preview.intent !== "cancel" || preview.priorBookingId === null) {
+      throw new KitaPlusConfigError("A cancellation preview is required to read linked credit movements.");
+    }
+    const nowMonth = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: "Europe/Berlin", year: "numeric", month: "2-digit",
+    }).format(this.#now());
+    const months = new Set([preview.date.slice(0, 7), nowMonth]);
+    const credits = new Map<number, { id: number; amount: string; cancelled: boolean }>();
+    const path = "/vpp/buchungen";
+    for (const month of months) {
+      const start = `${month}-01`;
+      const [year, monthNumber] = month.split("-").map(Number) as [number, number];
+      const last = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+      const { body } = await this.#authorizedJson(path, {
+        elternkontoId: preview.parentAccountId, vppKontoId: preview.mealAccountId,
+        startdatum: start, enddatum: `${month}-${last}`, page: 1, start: 0, limit: 100,
+      }, this.#maxJsonResponseBytes);
+      if (!isRecord(body) || !Array.isArray(body.data) || body.total !== body.data.length) return null;
+      for (const row of body.data) {
+        if (!isRecord(row) || !isRecord(row.bestellung) || row.bestellung.id !== preview.priorBookingId) continue;
+        const amount = mealAmount(row.betrag);
+        if (amount === null || typeof row.id !== "number" || !Number.isSafeInteger(row.id) || row.id <= 0) return null;
+        if (amount.startsWith("-") || !/[1-9]/.test(amount)) continue;
+        const entry = { id: row.id, amount, cancelled: row.bestellung.istAbbestellt === true };
+        const earlier = credits.get(entry.id);
+        if (earlier && (earlier.amount !== entry.amount || earlier.cancelled !== entry.cancelled)) return null;
+        credits.set(entry.id, entry);
+      }
+    }
+    return [...credits.values()];
   }
 
   #validatedMealOrderPreviewRequest(request: MealOrderPreviewRequest): MealOrderPreviewRequest {

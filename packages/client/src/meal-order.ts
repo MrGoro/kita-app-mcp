@@ -13,6 +13,11 @@ const OWN_PATH = "/benutzer/get_own";
  * latest order-data read. Instances only come from `KitaPlusClient.prepareMealOrder`.
  */
 export class MealOrderPreview {
+  readonly intent: "book" | "cancel";
+  /** Amount on the existing booking, independent of the current menu price or any credit. */
+  readonly originalAmount: string | null;
+  /** Existing booking timestamp when exposed, to distinguish a later order reusing the same ID. */
+  readonly bookingVersion: string | null;
   /** KitaPlus child id, the `kindId` namespace of the order-data query and the send form. */
   readonly childId: number;
   /**
@@ -32,7 +37,7 @@ export class MealOrderPreview {
   readonly variantName: string | null;
   /** Exact price as the decimal string KitaPlus sent, for example `"3.85"`. No currency is inferred. */
   readonly price: string;
-  /** Prior booking id for a cancelled-then-reordered variant, or null for a first booking. */
+  /** Existing booking ID for cancellation or reorder, or null for a first booking. */
   readonly priorBookingId: number | null;
   /** The authenticated `/benutzer/get_own` `data.id`; proven again with the sending bearer. */
   readonly authenticatedAccountId: number;
@@ -45,6 +50,9 @@ export class MealOrderPreview {
   readonly orderKindId: number;
 
   constructor(facts: {
+    intent?: "book" | "cancel";
+    originalAmount?: string | null;
+    bookingVersion?: string | null;
     childId: number;
     childExternalId: number;
     parentAccountId: number;
@@ -60,6 +68,9 @@ export class MealOrderPreview {
     vppBenutzerId: number;
     orderKindId: number;
   }) {
+    this.intent = facts.intent ?? "book";
+    this.originalAmount = facts.originalAmount ?? null;
+    this.bookingVersion = facts.bookingVersion ?? null;
     this.childId = facts.childId;
     this.childExternalId = facts.childExternalId;
     this.parentAccountId = facts.parentAccountId;
@@ -104,6 +115,44 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function positiveInteger(value: unknown): number | null {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/** Amounts may arrive as JSON numbers or as the decimal strings KitaPlus uses for prices. */
+export function mealAmount(value: unknown): string | null {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const amount = String(value);
+  return /^-?\d+(?:\.\d+)?$/.test(amount) ? amount : null;
+}
+
+export function activeMealOnDay(order: MealOrderData, date: string) {
+  const days = order.days.filter((day) => day.date === date);
+  const active: { mealType: MealType; variant: MealVariant }[] = [];
+  let cancelled = false;
+  const types = days.length === 1 ? days[0]?.mealTypes : null;
+  if (!types) return { status: "unclear" } as const;
+  for (const mealType of types) {
+    if (mealType.variants === null) return { status: "unclear" } as const;
+    for (const variant of mealType.variants) {
+      if (variant.bookingState === "unknown" ||
+          (variant.bookingState === "booked" && typeof variant.booking?.isCancelled !== "boolean")) {
+        return { status: "unclear" } as const;
+      }
+      if (variant.booking?.isCancelled === false) active.push({ mealType, variant });
+      if (variant.booking?.isCancelled === true) cancelled = true;
+    }
+  }
+  const target = active[0];
+  if (active.length > 1) return { status: "unclear" } as const;
+  if (!target) return { status: cancelled ? "already-cancelled" : "none" } as const;
+  const { mealType, variant } = target;
+  const bookingId = positiveInteger(variant.booking?.raw.id);
+  if (bookingId === null || positiveInteger(variant.id) === null) return { status: "unclear" } as const;
+  const billing = mealType.raw.abrechnungsart;
+  if ((billing !== 0 && billing !== "0") ||
+      variant.isCancellable !== true || mealType.isCancellable === false) {
+    return { status: "parent-app-required" } as const;
+  }
+  return { status: "cancellable", mealType, variant, bookingId } as const;
 }
 
 /**
@@ -172,7 +221,7 @@ function unsupported(endpoint: string, reason: string): UnexpectedResponseError 
  * reason. An omitted `bestellung` only counts as unbooked where the read proves a complete,
  * orderable variant; incomplete replies stay unsupported.
  */
-export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDerivation {
+export function deriveMealOrder(input: MealOrderDerivationInput, intent: "book" | "cancel" = "book"): MealOrderDerivation {
   const { request } = input;
 
   const childMatches = input.children.filter((child) => child.id === request.childId);
@@ -256,13 +305,13 @@ export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDeriv
   }
   const found = findVariant(day.mealTypes, request.variantId, MEAL_PATH);
 
-  if (found.mealType.isOrderable !== true) {
+  if (intent === "book" && found.mealType.isOrderable !== true) {
     throw unsupported(
       MEAL_PATH,
       "the meal type is not explicitly orderable; a missing availability field is not permission.",
     );
   }
-  if (found.variant.isOrderable !== true) {
+  if (intent === "book" && found.variant.isOrderable !== true) {
     throw unsupported(
       MEAL_PATH,
       "the variant is not explicitly orderable; a missing availability field is not permission.",
@@ -275,14 +324,19 @@ export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDeriv
   // fail here too: no proposal may be approved for an unrepresentable betrag.
   wireBetrag(found.variant.price);
 
-  let priorBookingId: number | null = null;
+  const cancellation = intent === "cancel" ? activeMealOnDay(input.mealOrder, request.date) : null;
+  if (cancellation && (child.raw.istGast === true || cancellation.status !== "cancellable" ||
+      cancellation.variant.id !== request.variantId)) {
+    throw unsupported(MEAL_PATH, "the selected single meal has no explicit, verified cancellation permission.");
+  }
+  let priorBookingId: number | null = cancellation?.status === "cancellable" ? cancellation.bookingId : null;
   if (found.variant.bookingState === "unknown") {
     throw unsupported(
       MEAL_PATH,
       "the variant's booking state is unknown; an unknown state is not permission to order.",
     );
   }
-  if (found.variant.bookingState === "booked") {
+  if (!cancellation && found.variant.bookingState === "booked") {
     const booking = found.variant.booking;
     if (!booking || booking.isCancelled !== true) {
       throw unsupported(
@@ -368,6 +422,11 @@ export function deriveMealOrder(input: MealOrderDerivationInput): MealOrderDeriv
   }
 
   const facts = {
+    intent,
+    originalAmount: cancellation ? mealAmount(found.variant.booking?.raw.betrag) : null,
+    bookingVersion: cancellation && typeof found.variant.booking?.raw.bestellDatum === "string"
+      ? found.variant.booking.raw.bestellDatum
+      : null,
     childId: request.childId,
     childExternalId: request.childExternalId,
     parentAccountId: request.parentAccountId,
@@ -446,6 +505,9 @@ export function buildMealOrderSendForm(
 ): URLSearchParams {
   const changed: string[] = [];
   const pairs: Array<[string, unknown, unknown]> = [
+    ["intent", fresh.preview.intent, preview.intent],
+    ["originalAmount", fresh.preview.originalAmount, preview.originalAmount],
+    ["bookingVersion", fresh.preview.bookingVersion, preview.bookingVersion],
     ["childId", fresh.preview.childId, preview.childId],
     ["childExternalId", fresh.preview.childExternalId, preview.childExternalId],
     ["parentAccountId", fresh.preview.parentAccountId, preview.parentAccountId],
@@ -471,7 +533,7 @@ export function buildMealOrderSendForm(
   const order = {
     id: fresh.preview.priorBookingId,
     datum: fresh.preview.date,
-    istAbbestellt: false,
+    istAbbestellt: fresh.preview.intent === "cancel",
     istGast: false,
     kindId: fresh.preview.childId,
     kindKitaPlusId: fresh.preview.childExternalId,
@@ -480,8 +542,8 @@ export function buildMealOrderSendForm(
     bezeichnung: fresh.preview.variantName,
     betrag: wireBetrag(fresh.preview.price),
     varianteId: fresh.preview.variantId,
-    benutzerId: fresh.technical.vppBenutzerId,
-    abbestellerId: null,
+    benutzerId: fresh.preview.intent === "book" ? fresh.technical.vppBenutzerId : null,
+    abbestellerId: fresh.preview.intent === "cancel" ? fresh.technical.vppBenutzerId : null,
     vppTechInfos: fresh.technical.vppTechInfos,
     vppTechInfosSign: fresh.technical.vppTechInfosSign,
   };
