@@ -35,6 +35,7 @@ import {
 } from "@modelcontextprotocol/server";
 import { KitaPlusError } from "kitaplus-client";
 import { createHash } from "node:crypto";
+import { ACTION_CARD_URI, type createActionCards } from "./action-card.js";
 import { renderOperationPreview, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
 import { z } from "zod/v4";
 import {
@@ -151,6 +152,7 @@ export interface TrustedConfirmationServices {
    * ledger `decide` re-checks the proposal `expiresAt` independently.
    */
   codec: RequestStateCodec<Continuation>;
+  cards?: ReturnType<typeof createActionCards>;
   registerProbe?(server: McpServer): void;
 }
 
@@ -276,6 +278,10 @@ const submitMealBookingInput = z
   .strict();
 
 const prepareMealCancellationInput = prepareMealBookingInput.omit({ variant_ref: true });
+const mealDaysInput = z.strictObject({
+  child_ref: z.string().min(1).nullish(),
+  days: z.array(prepareMealBookingInput.omit({ child_ref: true })).min(1).max(7),
+});
 
 // ---------------------------------------------------------------------------
 // Output schemas: the documented success shape of each tool
@@ -1282,6 +1288,9 @@ async function runNativeConfirmation<Prepared extends { kind: string; actionRef?
   responses: Parameters<typeof inputResponse>[0],
 ) {
   try {
+    if (trust.cards && state !== undefined) {
+      return failureResult(toolFailure("invalid_input", "Verwende die aktuelle Freigabekarte.", null));
+    }
     const accountId = await operation.accountId();
     const ref = state?.ref;
     const prepared = ref === undefined ? await operation.prepare() : null;
@@ -1297,6 +1306,30 @@ async function runNativeConfirmation<Prepared extends { kind: string; actionRef?
     const preview = renderOperationPreview(proposal);
     if (!preview) {
       return failureResult(toolFailure("business_conflict", "Die Vorschau kann nicht eindeutig erstellt werden.", null));
+    }
+    if (trust.cards) {
+      return trust.cards.show(preview, async (decision) => {
+        if (await operation.accountId() !== accountId) {
+          return { status: "blocked", summary: "Das KitaPlus-Konto hat sich geändert. Der Auftrag wurde nicht gesendet." };
+        }
+        try {
+          trust.ledger.decide(proposal.ref, decision === "confirm" ? "approve" : "deny");
+        } catch {
+          return { status: "blocked", summary: "Der Auftrag ist abgelaufen oder wurde bereits entschieden." };
+        }
+        if (decision === "decline") return { status: "decline", summary: "Auftrag abgelehnt." };
+        try {
+          const outcome = await operation.submit(proposal.ref, accountId);
+          return {
+            ...outcome,
+            summary: outcome.summary ?? outcome.action ?? CARD_SUMMARIES[String(outcome.status)] ??
+              "KitaPlus hat den Auftrag nicht eindeutig bestätigt. Bitte den Stand in der Eltern-App prüfen.",
+          };
+        } catch (error) {
+          const failure = mapToolError(error, "chat");
+          return { status: "blocked", summary: failure.message };
+        }
+      });
     }
     const keyOrder = Object.keys(args).sort();
     const binding = createHash("sha256").update(JSON.stringify([
@@ -1329,6 +1362,124 @@ async function runNativeConfirmation<Prepared extends { kind: string; actionRef?
   }
 }
 
+const CARD_SUMMARIES: Record<string, string> = {
+  "already-booked": "Dieses Essen ist bereits gebucht.",
+  "already-cancelled": "Dieses Essen ist bereits abbestellt.",
+  "already-reported": "Diese Abwesenheit ist bereits gemeldet.",
+  "parent-app-required": "Bitte den Vorgang in der KitaPlus-Eltern-App abschließen.",
+  uncertain: "Der Ausgang ist unklar. Bitte in KitaPlus prüfen und den Auftrag nicht erneut senden.",
+  rejected: "KitaPlus hat den Auftrag abgelehnt.",
+  blocked: "Der Auftrag ist blockiert.",
+};
+
+function decimalCents(cost: string | null): bigint | null {
+  const match = /^(\d+)(?:\.(\d{1,2})0*)?$/.exec(cost ?? "");
+  return match ? BigInt(match[1]!) * 100n + BigInt((match[2] ?? "").padEnd(2, "0")) : null;
+}
+
+async function prepareMealDays(
+  trust: TrustedConfirmationServices & { cards: NonNullable<TrustedConfirmationServices["cards"]> },
+  booking: MealBookingToolServices,
+  args: z.infer<typeof mealDaysInput>,
+) {
+  if (new Set(args.days.map(({ date }) => date)).size !== args.days.length) {
+    return failureResult(toolFailure("invalid_input", "Jeder Buchungstag darf nur einmal vorkommen.", null));
+  }
+  const accountId = await booking.authenticatedAccountId();
+  const proposals: ApprovalProposal[] = [];
+  const lines: string[] = [];
+  const skipped: string[] = [];
+  const choices: Record<string, unknown>[] = [];
+  let total = 0n;
+  for (const { date, variant_ref } of [...args.days].sort((a, b) => a.date.localeCompare(b.date))) {
+    try {
+      const prepared = await booking.service.prepareMealBooking({
+        date,
+        ...(args.child_ref == null ? {} : { childRef: args.child_ref }),
+        ...(variant_ref == null ? {} : { variantRef: variant_ref }),
+      });
+      if (prepared.kind === "child-choice-required") return successResult(projectPrepareMealBooking(prepared));
+      if (prepared.kind === "variant-choice-required") {
+        choices.push({ ...projectPrepareMealBooking(prepared), date });
+        continue;
+      }
+      if (prepared.kind === "already-booked") {
+        skipped.push(`${date}: bereits gebucht`);
+        continue;
+      }
+      const proposal = trust.ledger.get(prepared.actionRef);
+      if (!proposal || proposal.accountId !== String(accountId) || proposal.status !== "proposed" ||
+          proposal.operation !== "meal-booking" || proposal.fromDay !== date ||
+          (proposals[0] && proposal.childRef !== proposals[0].childRef)) {
+        return failureResult(toolFailure("business_conflict", "Kind oder Konto ist für den Auftrag nicht eindeutig.", null));
+      }
+      const cents = decimalCents(proposal.cost);
+      const preview = renderOperationPreview(proposal);
+      if (cents === null || !preview) {
+        return failureResult(toolFailure("business_conflict", "Der Preis kann nicht eindeutig bestätigt werden.", null));
+      }
+      total += cents;
+      proposals.push(proposal);
+      lines.push(preview);
+    } catch (error) {
+      if (error instanceof MealBookingServiceError && (error.reason === "closed" || error.reason === "no-offer")) {
+        skipped.push(`${date}: ${error.reason === "closed" ? "Bestellung gesperrt" : "kein bestellbares Angebot"}`);
+      } else {
+        const failure = mapToolError(error, "chat");
+        return failureResult({ ...failure, message: `${date}: ${failure.message}` });
+      }
+    }
+  }
+  if (choices.length) return successResult({ status: "variant-choice-required", choices, skipped });
+  if (!proposals.length) return successResult({ status: "no-new-orders", skipped });
+  const price = `${total / 100n},${String(total % 100n).padStart(2, "0")} €`;
+  const message = [...lines, `Gesamt: ${price}`, ...skipped.map((day) => `Ausgelassen: ${day}`)].join("\n");
+
+  return trust.cards.show(message, async (decision) => {
+    const refs = proposals.map(({ ref }) => ref);
+    try {
+      if (await booking.authenticatedAccountId() !== accountId) {
+        return { status: "blocked", summary: "Das KitaPlus-Konto hat sich geändert." };
+      }
+      if (decision === "confirm") {
+        for (const proposal of proposals) await booking.service.validatePreparedMealBooking(proposal, accountId);
+      }
+      trust.ledger.decideMany(refs, decision === "confirm" ? "approve" : "deny");
+    } catch (error) {
+      return { status: "blocked", summary: `Kein Tag wurde gesendet. ${mapToolError(error, "chat").message}` };
+    }
+    if (decision === "decline") return { status: "decline", summary: "Auftrag abgelehnt." };
+
+    const days = [];
+    let halted = false;
+    for (const { fromDay: date, ref } of proposals) {
+      if (halted) {
+        days.push({ date, status: "not-attempted" });
+        continue;
+      }
+      try {
+        const submitted = await booking.service.submitMealBooking({ actionRef: ref, accountId });
+        days.push({ date, ...projectSubmitMealBooking(submitted) });
+        halted = submitted.kind !== "submitted" && submitted.kind !== "already-booked";
+      } catch (error) {
+        days.push({ date, status: "blocked", summary: mapToolError(error, "chat").message });
+        halted = true;
+      }
+    }
+    const labels: Record<string, string> = {
+      submitted: "Buchung bestätigt", "already-booked": "bereits gebucht",
+      uncertain: "Ausgang unklar, bitte in KitaPlus prüfen", "not-attempted": "nicht gesendet",
+      rejected: "abgelehnt", blocked: "blockiert", "parent-app-required": "in KitaPlus abschließen",
+    };
+    return {
+      status: halted ? "needs-review" : "completed",
+      days,
+      skipped,
+      summary: [...days.map(({ date, status }) => `${date}: ${labels[status] ?? status}`), ...skipped].join("\n"),
+    };
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Server factory
 // ---------------------------------------------------------------------------
@@ -1343,6 +1494,8 @@ export function createProductionServer(version: string, services: ProductionServ
     trust ? { requestState: { verify: (state, ctx) => trust.codec.verify(state, ctx) } } : undefined,
   );
   trust?.registerProbe?.(server);
+  trust?.cards?.register(server);
+  const actionCardMeta = trust?.cards ? { _meta: { ui: { resourceUri: ACTION_CARD_URI } } } : {};
 
   server.registerTool(
     "kita_list_events",
@@ -1706,6 +1859,7 @@ export function createProductionServer(version: string, services: ProductionServ
           "werden abgelehnt; ein exakt bereits abgedeckter Zeitraum wird als already-reported " +
           "ausgewiesen. Rufe dieses Werkzeug auf, wenn gemeldet werden soll, dass ein Kind fehlt.",
         inputSchema: prepareAbsenceInput,
+        ...actionCardMeta,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
       },
       (args, ctx) =>
@@ -1744,6 +1898,22 @@ export function createProductionServer(version: string, services: ProductionServ
   }
 
   if (trust && mealBooking) {
+    const cards = trust.cards;
+    if (cards) {
+      server.registerTool("kita_book_meals", {
+        title: "Essen für mehrere Tage buchen",
+        description: "Bereitet bis zu sieben konkrete Kalendertage für ein Kind gemeinsam vor. Für Wochenbuchungen dieses Werkzeug aufrufen. Die Karte zeigt die Tage, Einzelpreise, Gesamtsumme und ausgelassene Tage. Bei Variantenwahl die variant_ref für den jeweiligen Tag ergänzen und erneut vorbereiten.",
+        inputSchema: mealDaysInput,
+        ...actionCardMeta,
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      }, async (args) => {
+        try {
+          return await prepareMealDays({ ...trust, cards }, mealBooking, args);
+        } catch (error) {
+          return failureResult(mapToolError(error, "chat"));
+        }
+      });
+    }
     server.registerTool(
       "kita_book_meal",
       {
@@ -1761,6 +1931,7 @@ export function createProductionServer(version: string, services: ProductionServ
           "und unklare Buchungs- oder Angebotslagen werden abgelehnt. Rufe dieses Werkzeug " +
           "auf, wenn eine Mahlzeit bestellt werden soll.",
         inputSchema: prepareMealBookingInput,
+        ...actionCardMeta,
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
       },
       (args, ctx) =>
@@ -1808,6 +1979,7 @@ export function createProductionServer(version: string, services: ProductionServ
           title: "Mahlzeit abbestellen",
           description: "Bestellt eine vorhandene, eindeutig abbestellbare Einzelmahlzeit für ein Kind und einen konkreten Tag ab. Zeigt die Wirkung vor der Bestätigung. Pauschalen und unklare Fälle bleiben in der Eltern-App.",
           inputSchema: prepareMealCancellationInput,
+          ...actionCardMeta,
           annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
         },
         (args, ctx) => runNativeConfirmation(trust, {

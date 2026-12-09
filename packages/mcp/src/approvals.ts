@@ -271,23 +271,29 @@ export class ApprovalLedger {
    * can never be reversed or repeated.
    */
   decide(ref: string, decision: "approve" | "deny"): ApprovalProposal {
+    this.decideMany([ref], decision);
+    return this.#requireProposal(ref);
+  }
+
+  /** One decision for every proposal on the same confirmation card. */
+  decideMany(refs: readonly string[], decision: "approve" | "deny"): void {
     if (decision !== "approve" && decision !== "deny") {
       throw new ApprovalError("invalid", "Die Freigabeentscheidung ist ungültig.");
     }
     this.#transaction(() => {
-      const row = this.#requireRow(ref);
-      const proposal = rowToProposal(row);
-      if (proposal.status !== "proposed") {
-        throw new ApprovalError("already-decided", "Über diesen Auftrag ist bereits entschieden.");
+      const now = this.#now();
+      const update = this.#db.prepare("UPDATE approval_proposals SET status = ?, decided_at = ? WHERE ref = ? AND status = 'proposed'");
+      for (const ref of refs) {
+        const proposal = rowToProposal(this.#requireRow(ref));
+        if (proposal.status !== "proposed") {
+          throw new ApprovalError("already-decided", "Über diesen Auftrag ist bereits entschieden.");
+        }
+        if (proposal.expiresAt <= now) {
+          throw new ApprovalError("expired", "Der Freigabeauftrag ist abgelaufen; bitte neu vorbereiten.");
+        }
+        update.run(decision === "approve" ? "approved" : "denied", now, ref);
       }
-      if (proposal.expiresAt <= this.#now()) {
-        throw new ApprovalError("expired", "Der Freigabeauftrag ist abgelaufen; bitte neu vorbereiten.");
-      }
-      this.#db
-        .prepare("UPDATE approval_proposals SET status = ?, decided_at = ? WHERE ref = ? AND status = 'proposed'")
-        .run(decision === "approve" ? "approved" : "denied", this.#now(), ref);
     });
-    return this.#requireProposal(ref);
   }
 
   /**

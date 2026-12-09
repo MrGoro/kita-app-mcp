@@ -206,7 +206,7 @@ test("the production form endpoint requires its separate private host credential
     const { tools } = await client.listTools();
     const names = tools.map(({ name }) => name).sort();
     assert.deepEqual(names, [
-      "kita_book_meal", "kita_cancel_meal", "kita_decide_confirmation_card_test", "kita_find_messages", "kita_get_attachment",
+      "kita_book_meal", "kita_book_meals", "kita_cancel_meal", "kita_decide_action_card", "kita_decide_confirmation_card_test", "kita_find_messages", "kita_get_attachment",
       "kita_get_meal_balance", "kita_get_message", "kita_list_events", "kita_list_meal_bookings", "kita_report_absence",
       "kita_test_chat_confirmation", "kita_test_confirmation_card",
     ]);

@@ -60,10 +60,12 @@ Die getrennten Opt-in-Variablen akzeptieren jeweils `1`, `true` oder `on`.
 | Flag | Lokale Freigabe über `/mcp` und stdio | Chat-Freigabe über `/mcp/confirmation` |
 |---|---|---|
 | `KITAPLUS_ABSENCE_TOOLS` | `kita_prepare_absence`, `kita_submit_absence` | `kita_report_absence` |
-| `KITAPLUS_MEAL_BOOKING_TOOLS` | `kita_prepare_meal_booking`, `kita_submit_meal_booking` | `kita_book_meal` |
+| `KITAPLUS_MEAL_BOOKING_TOOLS` | `kita_prepare_meal_booking`, `kita_submit_meal_booking` | `kita_book_meal`, `kita_book_meals` |
 | `KITAPLUS_MEAL_CANCELLATION_TOOLS` | `kita_prepare_meal_cancellation`, `kita_submit_meal_cancellation` | `kita_cancel_meal` |
 
-Die aktivierten Abläufe teilen sich `approvals.sqlite` im selben Zustandsordner. Die Chat-Werkzeuge verwenden ein serverseitig erzeugtes Formular und setzen einen getrennt authentifizierten Host-Zugang voraus. [MCP-Betrieb](mcp-betrieb.md#native-chat-freigabe)
+Die aktivierten Abläufe teilen sich `approvals.sqlite` im selben Zustandsordner. Die Chat-Werkzeuge verwenden eine Bestätigungskarte und setzen einen getrennt authentifizierten Host-Zugang voraus. [MCP-Betrieb](mcp-betrieb.md#native-chat-freigabe)
+
+`kita_book_meals` nimmt bis zu sieben konkrete Kalendertage für ein Kind in einem Auftrag an. Die Karte zeigt die bestellbaren Tage mit Einzelpreisen, die exakte Summe und ausgelassene Tage. Bei mehreren Varianten meldet der Server die Auswahl pro Tag. Alle Buchungstage werden vor dem ersten Versand erneut geprüft. Anschließend versendet und bestätigt der Server jede Bestellung einzeln. Bei einem blockierten, abgelehnten oder unklaren Ausgang hält der Ablauf an und meldet das Ergebnis für jeden vorgesehenen Tag. Bereits bestätigte Buchungen bleiben bestehen.
 
 **Die Flag allein gewährt nie Schreibzugriff.** Es gibt keinen Pfad, der ohne vorbereiteten und persönlich freigegebenen Auftrag schreibt.
 

@@ -499,6 +499,18 @@ export class MealBookingService {
    * uncertain and blocking; no second attempt is ever made while an uncertain
    * operation could have applied.
    */
+  async validatePreparedMealBooking(proposal: ApprovalProposal, accountId: number): Promise<void> {
+    if (proposal.operation !== MEAL_BOOKING_OPERATION || proposal.accountId !== String(accountId) ||
+        proposal.status !== "proposed" || (await this.#client.getAccountId()).id !== accountId) {
+      throw this.#blocked("Der Essensauftrag gehört nicht zur aktuellen Freigabe.");
+    }
+    const effect = mealBookingEffect(proposal);
+    const checked = await this.#preClaimRecheck(proposal, effect, accountId);
+    if (checked.kind !== "clear" || checked.basis !== proposal.effectBasisHash) {
+      throw new MealBookingServiceError("effect-changed", "Die Buchungslage hat sich geändert. Bitte neu vorbereiten.");
+    }
+  }
+
   async submitMealBooking(request: SubmitMealBookingRequest): Promise<SubmitMealBookingResult> {
     if (!Number.isInteger(request.accountId) || request.accountId <= 0) {
       throw new MealBookingServiceError("malformed", "accountId must be a positive integer.");

@@ -222,6 +222,22 @@ test("native absence confirmation shows the exact texts and cancel sends nothing
   }
 });
 
+test("the absence card sends only the displayed report after a decision", async (t) => {
+  const h = await harness(t);
+  const fixture = await nativeConfirmationFixture(t, h, { enableCards: true });
+  const { client } = await fixture.connect();
+  const card = await client.callTool({ name: "kita_report_absence", arguments: {
+    from: FROM, to: TO, reason: "other", reason_text: "Familientermin",
+  } });
+  assert.match(card.structuredContent.message, /Familientermin/);
+  assert.equal(h.state.saves.length, 0);
+  const answer = await client.callTool({ name: "kita_decide_action_card", arguments: {
+    token: card._meta["kitaplus/action-card"].token, decision: "confirm",
+  } });
+  assert.equal(answer.structuredContent.status, "submitted");
+  assert.equal(h.state.saves.length, 1);
+});
+
 function assertFailure(result) {
   assert.equal(result.isError, true);
   const failure = JSON.parse(result.content[0].text);

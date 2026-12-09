@@ -6,19 +6,20 @@ import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/cli
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createMcpHandler, createRequestStateCodec } from "@modelcontextprotocol/server";
 import { createProductionServer } from "../dist/production-server.js";
+import { createActionCards } from "../dist/action-card.js";
 
 const VERSION = "2026-07-28";
 const CLIENT = { name: "native-confirmation-test", version: "1.0.0" };
 const CAPABILITIES = { elicitation: {} };
 
-export async function nativeConfirmationFixture(t, { ledger, services }) {
+export async function nativeConfirmationFixture(t, { ledger, services }, { enableCards = false } = {}) {
   const codec = createRequestStateCodec({ key: randomBytes(32), ttlSeconds: 30 });
   const hostA = randomBytes(16).toString("hex");
   const hostB = randomBytes(16).toString("hex");
-  const buildHandler = (hostId) => toNodeHandler(createMcpHandler(
+  const buildHandler = (hostId, cards = enableCards ? createActionCards() : undefined) => toNodeHandler(createMcpHandler(
     () => createProductionServer("0.1.0-test", {
       ...services,
-      ...(hostId ? { trustedConfirmation: { hostId, ledger, codec } } : {}),
+      ...(hostId ? { trustedConfirmation: { hostId, ledger, codec, cards } } : {}),
     }),
     { legacy: "reject" },
   ), { onerror: () => {} });

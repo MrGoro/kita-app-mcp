@@ -174,7 +174,8 @@ function mealHarness(spec = {}) {
       const form = new URLSearchParams(request.body);
       state.sends.push(form.toString());
       const [order] = JSON.parse(form.get("bestellungen"));
-      if (state.sendResponse.success !== true) return jsonResponse(state.sendResponse);
+      const response = spec.sendResponses?.[state.sends.length - 1] ?? state.sendResponse;
+      if (response.success !== true) return jsonResponse(response);
       // The accepted write is visible to the proving readback: the ordered
       // variant now carries the accepted booking or cancellation.
       if (order.istAbbestellt && spec.creditAmount) {
@@ -197,7 +198,7 @@ function mealHarness(spec = {}) {
           })),
         }) : day),
       }));
-      return jsonResponse(state.sendResponse);
+      return jsonResponse(response);
     }
     return jsonResponse({ success: false, message: `unexpected path ${url.pathname}` }, 404);
   });
@@ -368,6 +369,73 @@ test("native meal confirmation presents the verified offer and asks again after 
   }
   assert.equal((await call()).structuredContent.status, "already-booked");
   assert.equal(prompts.length, 2);
+});
+
+test("the production card approves exactly the displayed days and rejects a repeat", async (t) => {
+  const h = await harness(t);
+  const fixture = await nativeConfirmationFixture(t, h, { enableCards: true });
+  const { client } = await fixture.connect();
+  const { client: otherHost } = await fixture.connect({ token: fixture.hostB });
+  const prepare = () => client.callTool({ name: "kita_book_meals", arguments: { days: [{ date: DAY2 }, { date: DAY }] } });
+  const decide = (client, card, decision) => client.callTool({
+    name: "kita_decide_action_card",
+    arguments: { token: card._meta["kitaplus/action-card"].token, decision },
+  });
+  const declined = await prepare();
+  assert.equal((await decide(client, declined, "decline")).structuredContent.status, "decline");
+  assert.equal(h.state.sends.length, 0);
+  const card = await prepare();
+  assert.match(card.structuredContent.message, /20\.01\.2027[\s\S]*21\.01\.2027[\s\S]*Gesamt: 7,70 €/);
+  assert.equal((await decide(otherHost, card, "confirm")).isError, true);
+  assert.equal(h.state.sends.length, 0);
+  const results = await Promise.all([decide(client, card, "confirm"), decide(client, card, "confirm")]);
+  const completed = results.find((item) => item.structuredContent.status === "completed");
+  assert.deepEqual(completed?.structuredContent.days.map(({ date, status }) => [date, status]), [[DAY, "submitted"], [DAY2, "submitted"]]);
+  assert.equal(results.filter((item) => item.structuredContent.status === "expired-or-replayed").length, 1);
+  assert.equal(h.state.sends.length, 2);
+});
+
+test("a change to the second meal before the card decision prevents the entire week's dispatch", async (t) => {
+  const h = await harness(t);
+  const fixture = await nativeConfirmationFixture(t, h, { enableCards: true });
+  const { client } = await fixture.connect();
+  const card = await client.callTool({ name: "kita_book_meals", arguments: { days: [{ date: DAY }, { date: DAY2 }] } });
+  h.state.mealData[0].tage[1].mahlzeitArten[0].varianten[0].preis = "4.00";
+  const answer = await client.callTool({ name: "kita_decide_action_card", arguments: {
+    token: card._meta["kitaplus/action-card"].token, decision: "confirm",
+  } });
+  assert.equal(answer.structuredContent.status, "blocked");
+  assert.equal(h.state.sends.length, 0);
+});
+
+test("the card reports partial success and halts after a PIN requirement", async (t) => {
+  const third = "2027-01-22";
+  const mealData = mealRows({ kinder: [MILA] }, "free");
+  mealData[0].tage.push({ ...structuredClone(mealData[0].tage[0]), datum: third });
+  const h = await harness(t, { mealData, sendResponses: [{ success: true }, { pinRequired: true }] });
+  const fixture = await nativeConfirmationFixture(t, h, { enableCards: true });
+  const { client } = await fixture.connect();
+  const card = await client.callTool({ name: "kita_book_meals", arguments: { days: [DAY, DAY2, third].map((date) => ({ date })) } });
+  const answer = await client.callTool({ name: "kita_decide_action_card", arguments: {
+    token: card._meta["kitaplus/action-card"].token, decision: "confirm",
+  } });
+  assert.equal(answer.structuredContent.status, "needs-review");
+  assert.deepEqual(answer.structuredContent.days.map(({ status }) => status), ["submitted", "parent-app-required", "not-attempted"]);
+  assert.equal(h.state.sends.length, 2);
+});
+
+test("the cancellation card shows the saved order and only sends on confirm", async (t) => {
+  const h = await harness(t, { cancellation: true, mealData: cancellationRows() });
+  const fixture = await nativeConfirmationFixture(t, h, { enableCards: true });
+  const { client } = await fixture.connect();
+  const card = await client.callTool({ name: "kita_cancel_meal", arguments: { date: DAY } });
+  assert.match(card.structuredContent.message, /abbestellen/);
+  assert.equal(h.state.sends.length, 0);
+  const answer = await client.callTool({ name: "kita_decide_action_card", arguments: {
+    token: card._meta["kitaplus/action-card"].token, decision: "confirm",
+  } });
+  assert.equal(answer.structuredContent.status, "cancelled");
+  assert.equal(h.state.sends.length, 1);
 });
 
 test("native selection keeps the labels and references for multiple children", async (t) => {

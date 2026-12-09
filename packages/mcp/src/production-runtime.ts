@@ -31,6 +31,7 @@ import { AbsenceService } from "./absence-service.js";
 import { openApprovalLedger, type ApprovalLedger } from "./approvals.js";
 import { MealBookingService } from "./meal-booking-service.js";
 import { CalendarService } from "./calendar-service.js";
+import { createActionCards } from "./action-card.js";
 import { createConfirmationCardProbe } from "./confirmation-card-probe.js";
 import { createConfirmationProbe } from "./confirmation-probe.js";
 import { MealService } from "./meal-service.js";
@@ -247,11 +248,12 @@ export async function serveProduction(
     const hostId = createHash("sha256").update(hostToken).digest("hex");
     const registerForm = createConfirmationProbe(codec);
     const registerCard = createConfirmationCardProbe();
+    const cards = createActionCards();
     nativeHandler = toNodeHandler(createMcpHandler(
       () => createProductionServer(version, {
         ...toolServices,
         trustedConfirmation: {
-          hostId, codec, ledger,
+          hostId, codec, ledger, cards,
           registerProbe(server) {
             registerForm(server);
             registerCard(server);
