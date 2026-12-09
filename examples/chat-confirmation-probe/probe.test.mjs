@@ -281,10 +281,11 @@ test("wrong state: a tampered requestState is refused before any send", async (t
   const probe = await withProbe(t);
   const pending = await firstRound(probe);
 
-  // Flip one character of the trailing MAC so integrity fails.
+  // Change a signature byte so the test cannot change only base64url padding bits.
   const state = pending.requestState;
-  const last = state[state.length - 1];
-  const tampered = state.slice(0, -1) + (last === "A" ? "B" : "A");
+  const macStart = state.lastIndexOf(".") + 1;
+  const tampered = state.slice(0, macStart) +
+    (state[macStart] === "A" ? "B" : "A") + state.slice(macStart + 1);
   const retry = await rawToolCall(probe, {
     name: PROBE_TOOL_NAME,
     arguments: {},

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { runInNewContext } from "node:vm";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { FileSessionStore } from "kitaplus-client";
 import { serveProduction, MAX_MCP_REQUEST_BYTES } from "../dist/production-runtime.js";
@@ -202,12 +203,14 @@ test("the production form endpoint requires its separate private host credential
     authProvider: { token: async () => hostToken },
   }));
   try {
-    const names = (await client.listTools()).tools.map(({ name }) => name).sort();
+    const { tools } = await client.listTools();
+    const names = tools.map(({ name }) => name).sort();
     assert.deepEqual(names, [
-      "kita_book_meal", "kita_cancel_meal", "kita_find_messages", "kita_get_attachment",
+      "kita_book_meal", "kita_cancel_meal", "kita_decide_confirmation_card_test", "kita_find_messages", "kita_get_attachment",
       "kita_get_meal_balance", "kita_get_message", "kita_list_events", "kita_list_meal_bookings", "kita_report_absence",
-      "kita_test_chat_confirmation",
+      "kita_test_chat_confirmation", "kita_test_confirmation_card",
     ]);
+    await testConfirmationCard(client, tools);
   } finally {
     await client.close();
   }
@@ -270,6 +273,72 @@ test("the production form endpoint requires its separate private host credential
   });
   assert.equal(cancelled.structuredContent.status, "cancel");
 });
+
+async function testConfirmationCard(client, tools) {
+  const openTool = tools.find(({ name }) => name === "kita_test_confirmation_card");
+  const decisionTool = tools.find(({ name }) => name === "kita_decide_confirmation_card_test");
+  const uri = openTool._meta.ui.resourceUri;
+  assert.deepEqual(decisionTool._meta.ui, { resourceUri: uri, visibility: ["app"] });
+  const [resource] = (await client.readResource({ uri })).contents;
+  assert.equal(resource.mimeType, "text/html;profile=mcp-app");
+  const script = /<script>([\s\S]+)<\/script>/.exec(resource.text)?.[1];
+  assert.ok(script);
+
+  for (const [decision, expected] of [["confirm", "simulated-confirmed"], ["decline", "decline"]]) {
+    const result = await client.callTool({ name: openTool.name, arguments: { surface: "web" } });
+    const token = result._meta["kitaplus/confirmation-card"].token;
+    assert.ok(token);
+    assert.equal(JSON.stringify(result.content).includes(token), false);
+    assert.equal(JSON.stringify(result.structuredContent).includes(token), false);
+
+    const outbound = [];
+    const elements = new Map();
+    const parent = { postMessage: (message) => outbound.push(JSON.parse(JSON.stringify(message))) };
+    const button = {
+      disabled: true,
+      dataset: { decision },
+      addEventListener(_type, listener) { this.click = listener; },
+    };
+    let receive;
+    runInNewContext(script, {
+      window: { parent, addEventListener: (_type, listener) => { receive = listener; } },
+      document: {
+        body: { offsetHeight: 160 },
+        documentElement: { clientWidth: 350 },
+        querySelectorAll: () => [button],
+        getElementById(id) {
+          if (!elements.has(id)) elements.set(id, {});
+          return elements.get(id);
+        },
+      },
+      ResizeObserver: class { observe() {} },
+      setTimeout: () => 1,
+      clearTimeout: () => {},
+    });
+    const deliver = (data) => receive({ source: parent, data: { jsonrpc: "2.0", ...data } });
+    assert.equal(outbound[0].method, "ui/initialize");
+    deliver({ id: 1, result: {} });
+    assert.equal(outbound[1].method, "ui/notifications/initialized");
+    assert.equal(button.disabled, true);
+    deliver({ method: "ui/notifications/tool-result", params: result });
+    assert.equal(elements.get("price").textContent, "3,85 €");
+    button.click({ isTrusted: false });
+    assert.equal(outbound.filter(({ method }) => method === "tools/call").length, 0);
+    button.click({ isTrusted: true });
+    button.click({ isTrusted: true });
+    const [submission, duplicate] = outbound.filter(({ method }) => method === "tools/call");
+    assert.equal(duplicate, undefined);
+    assert.deepEqual(submission.params, { name: decisionTool.name, arguments: { token, decision } });
+
+    const settled = await client.callTool(submission.params);
+    assert.equal(settled.structuredContent.status, expected);
+    deliver({ id: submission.id, result: settled });
+    assert.equal(elements.get("status").textContent, decision === "confirm" ? "Test bestätigt." : "Test abgelehnt.");
+    const replay = await client.callTool(submission.params);
+    assert.equal(replay.isError, true);
+    assert.equal(replay.structuredContent.status, "expired-or-replayed");
+  }
+}
 
 function spawnCli(args, { stdin } = {}) {
   const child = spawn(process.execPath, [CLI, ...args], { stdio: ["pipe", "pipe", "pipe"] });

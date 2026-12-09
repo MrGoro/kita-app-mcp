@@ -81,7 +81,7 @@ function result(payload) {
  * consumable exactly once, so a replay after acceptance is refused with the
  * frozen `-32602` instead of counting a second send.
  */
-export function createProbeMcpServer({ codec, usedStates, counters }) {
+export function createProbeMcpServer({ codec, usedNonces, counters }) {
   const server = new McpServer(
     { name: "chat-confirmation-probe", version: "0.0.1" },
     {
@@ -90,8 +90,8 @@ export function createProbeMcpServer({ codec, usedStates, counters }) {
           // The codec throws fixed opaque reasons ('malformed' | 'mac' |
           // 'expired'); the seam answers -32602 with the frozen public shape.
           const payload = await codec.verify(state, ctx);
-          if (usedStates.has(state)) throw new Error("used");
-          usedStates.add(state);
+          if (usedNonces.has(payload.nonce)) throw new Error("used");
+          usedNonces.add(payload.nonce);
           return payload;
         },
       },
@@ -172,13 +172,13 @@ export async function startProbeServer(options = {}) {
     key: options.key ?? randomBytes(32),
     ttlSeconds: options.stateTtlSeconds ?? 600,
   });
-  const usedStates = new Set();
+  const usedNonces = new Set();
   const counters = { sent: 0 };
 
   // Strict modern-only endpoint: 2025-era (claim-less) traffic is rejected.
   // One fresh McpServer per request, like the production runtime's pattern.
   const handler = createMcpHandler(
-    () => createProbeMcpServer({ codec, usedStates, counters }),
+    () => createProbeMcpServer({ codec, usedNonces, counters }),
     { legacy: "reject", maxRequestBodySize: MAX_PROBE_REQUEST_BYTES },
   );
   const nodeHandler = toNodeHandler(handler, {
