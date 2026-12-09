@@ -300,6 +300,9 @@ export function deriveMealOrder(input: MealOrderDerivationInput, intent: "book" 
     );
   }
   const day = dayMatches[0];
+  if (intent === "book" && day?.orderingClosure) {
+    throw unsupported(MEAL_PATH, "KitaPlus marks the requested date as closed for meal orders.");
+  }
   if (!day || day.mealTypes === null) {
     throw unsupported(MEAL_PATH, "the order-data read carries no verified meal types for the requested date.");
   }

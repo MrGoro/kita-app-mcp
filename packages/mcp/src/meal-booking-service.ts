@@ -65,6 +65,7 @@ export class MealBookingServiceError extends Error {
     | "absence-unclear"
     | "offer-unclear"
     | "no-offer"
+    | "closed"
     | "variant-unknown"
     | "identity-not-proven"
     | "effect-changed"
@@ -358,6 +359,9 @@ export class MealBookingService {
     }
     if (scan.kind === "no-offer") {
       throw new MealBookingServiceError("no-offer", "The day carries no meal offers.");
+    }
+    if (scan.kind === "closed") {
+      throw new MealBookingServiceError("closed", "KitaPlus marks this day as closed for meal orders.");
     }
     if (scan.active.length === 1) {
       const active = scan.active[0] as { mealType: MealType; variant: MealVariant };
@@ -930,6 +934,7 @@ export class MealBookingService {
       parentAccountId: selected.parentAccountId,
       from: date,
       to: date,
+      respectClosures: true,
     });
     return this.#classifyDay(order.days, date);
   }
@@ -939,6 +944,7 @@ export class MealBookingService {
     // A missing, duplicated or undated day is never proof of anything.
     if (rows.length !== 1) return { kind: "unclear" };
     const day = rows[0];
+    if (day?.orderingClosure) return { kind: "closed" };
     if (!day || day.mealTypes === null) return { kind: "unclear" };
     if (day.mealTypes.length === 0) return { kind: "no-offer" };
     const active: { mealType: MealType; variant: MealVariant }[] = [];
@@ -1047,6 +1053,9 @@ export class MealBookingService {
     }
     if (scan.kind === "no-offer") {
       throw new MealBookingServiceError("no-offer", "The day no longer carries meal offers; prepare the booking again.");
+    }
+    if (scan.kind === "closed") {
+      throw new MealBookingServiceError("closed", "KitaPlus now marks this day as closed for meal orders.");
     }
     if (scan.active.length === 1) {
       return { kind: "already-booked", summary: `${summaryText(selected, effect)} is already booked; nothing was sent.` };
@@ -1342,6 +1351,7 @@ export class MealBookingService {
 type DayScan =
   | { kind: "unclear" }
   | { kind: "no-offer" }
+  | { kind: "closed" }
   | {
       kind: "scanned";
       active: { mealType: MealType; variant: MealVariant }[];

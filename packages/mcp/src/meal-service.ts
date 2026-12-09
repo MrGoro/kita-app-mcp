@@ -64,7 +64,7 @@ import type {
 /** Working limit for one bookings call: at most 31 inclusive days. */
 export const MAX_MEAL_WINDOW_DAYS = 31;
 
-export type MealDayStatus = "active" | "cancelled" | "no_booking" | "no_offer" | "unverified";
+export type MealDayStatus = "active" | "cancelled" | "no_booking" | "no_offer" | "closed" | "unverified";
 
 /** Failures of the meal operations. Messages never name raw ids or upstream text. */
 export class MealServiceError extends Error {
@@ -138,6 +138,8 @@ export interface MealDayReport {
   /** Normalized `YYYY-MM-DD` window day; the report covers every window day exactly once. */
   date: string;
   status: MealDayStatus;
+  /** Present when the ordering view explicitly blocks orders for the day. */
+  closureReason?: string | null;
   /** Visible active bookings of the day; cancelled and unknown evidence only shape the status. */
   bookings: MealBookingLabel[];
   /** True when unknown, duplicate or undated evidence affects the day. */
@@ -159,7 +161,7 @@ export interface MealOverviewBucket {
 
 /**
  * The compact end-user overview of one listing window for exactly the
- * selected child. The five status buckets partition the window; `incomplete`
+ * selected child. The status buckets partition the window; `incomplete`
  * is a cross-cutting subset that flags days whose evidence is not complete,
  * including days with a visible active booking. The buckets only ever state
  * booking and offer facts; whether the child needs care or food on a day is
@@ -188,6 +190,8 @@ export interface MealOverviewSummary {
   openOther: MealOverviewBucket;
   /** Days with a verified empty offer list. */
   noOffer: MealOverviewBucket;
+  /** Days explicitly closed for new meal orders without a visible active booking. */
+  closed: MealOverviewBucket;
   /** Days with missing, duplicated or unknown evidence: investigate, never "no action needed". */
   unverified: MealOverviewBucket;
   /** Days affected by unknown or duplicate evidence; may include booked days. */
@@ -352,6 +356,7 @@ export class MealService {
       parentAccountId: selected.parentAccountId,
       from,
       to,
+      respectClosures: true,
     });
 
     // A local shared session can change the profile mid-read: the exact child
@@ -787,6 +792,7 @@ export class MealService {
       daysReported += 1;
       const duplicate = rows.length > 1;
       if (duplicate) duplicateDays += 1;
+      const closure = duplicate ? undefined : rows[0]?.orderingClosure;
 
       const bookings: MealBookingLabel[] = [];
       const bookingKeys = new Set<string>();
@@ -797,7 +803,7 @@ export class MealService {
       for (const row of rows) {
         if (row.mealTypes === null) {
           // An absent offer field is unknown coverage, never proof of no offers.
-          unknown = true;
+          if (!row.orderingClosure) unknown = true;
           continue;
         }
         for (const mealType of row.mealTypes) {
@@ -842,6 +848,7 @@ export class MealService {
 
       let status: MealDayStatus;
       if (bookings.length > 0) status = "active";
+      else if (closure) status = "closed";
       else if (duplicate || unknown) {
         // Duplicate or unknown evidence keeps positive findings but never
         // asserts a negative status, not even next to a canceled entry.
@@ -852,8 +859,8 @@ export class MealService {
       // Visible active bookings survive mixed evidence; the day says so.
       const incomplete = unknown || duplicate;
       if (incomplete) unknownDays += 1;
-      if (orderableOpen) orderableDates.add(date);
-      reports.push({ date, status, bookings, incomplete });
+      if (orderableOpen && !closure) orderableDates.add(date);
+      reports.push({ date, status, bookings, incomplete, ...(closure ? { closureReason: closure.reason } : {}) });
     }
 
     if (missingDays > 0) {
@@ -889,7 +896,7 @@ export class MealService {
   }
 
   /**
-   * The compact overview of one listing window. The five status buckets are a
+   * The compact overview of one listing window. The status buckets are a
    * partition of the window (every day lands in exactly one, so their counts
    * sum to the requested days); `incomplete` is the cross-cutting subset of
    * days with unknown or duplicate evidence and may contain booked days. An
@@ -905,6 +912,7 @@ export class MealService {
     const openOrderable: MealOverviewBucket = { count: 0, dates: [] };
     const openOther: MealOverviewBucket = { count: 0, dates: [] };
     const noOffer: MealOverviewBucket = { count: 0, dates: [] };
+    const closed: MealOverviewBucket = { count: 0, dates: [] };
     const unverified: MealOverviewBucket = { count: 0, dates: [] };
     const incomplete: MealOverviewBucket = { count: 0, dates: [] };
     const pastOrderable: string[] = [];
@@ -926,12 +934,13 @@ export class MealService {
           put(orderableDates.has(day.date) ? openOrderable : openOther, day.date);
         }
       } else if (day.status === "no_offer") put(noOffer, day.date);
+      else if (day.status === "closed") put(closed, day.date);
       else put(unverified, day.date);
       if (day.incomplete) put(incomplete, day.date);
     }
     const notes = [
       "Booking and offer facts for exactly one child only: the tool cannot determine whether the child needs care or food on a day.",
-      "openOrderable lists unbooked days today or later whose unbooked offer KitaPlus reports as orderable at both levels (istBestellbar on meal type and variant); bookability and deadlines can change, so confirm in the KitaPlus app before booking.",
+      "Use only openOrderable for days that can be ordered now. The KitaPlus ordering view takes precedence over calendar entries. Closed days have an explicit order block and should be excluded from a purchase plan.",
       "openOther days have a verified offer but unproven bookability (unknown or explicitly not orderable at either level); they are not actionable without checking the KitaPlus app.",
       "unverified and incomplete days carry missing or duplicate evidence and are never proof that no action is needed.",
       "Dates before today (Europe/Berlin) are past and cannot be acted on; future menus can still change.",
@@ -948,6 +957,7 @@ export class MealService {
       openOrderable,
       openOther,
       noOffer,
+      closed,
       unverified,
       incomplete,
       notes,

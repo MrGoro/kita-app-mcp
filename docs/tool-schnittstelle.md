@@ -36,7 +36,7 @@ Bestandsauswahl läuft über Auswahllisten statt Ratespiel:
 
 ## Verpflegungsübersicht: Status, Buckets, Fenstergrenze
 
-`kita_list_meal_bookings` prüft **höchstens 31 einschließbare Tage**; ein längerer Zeitraum wird mit einem klaren Eingabefehler abgelehnt und muss in mehrere Aufrufe geteilt werden (kein stiller Schnitt). Je Tag gilt der Status `active`, `cancelled`, `no_booking`, `no_offer` oder `unverified`; sichtbare aktive Buchungen bleiben mit Bezeichnung und dem Betrag **nur aus der Buchung selbst** erhalten (der aktuelle Variantenpreis ist nicht der bestätigte Betrag).
+`kita_list_meal_bookings` prüft **höchstens 31 einschließbare Tage**. Längere Zeiträume brauchen mehrere Aufrufe. Je Tag gilt der Status `active`, `cancelled`, `no_booking`, `no_offer`, `closed` oder `unverified`. Sichtbare aktive Buchungen enthalten die Bezeichnung und den Betrag aus der Buchung. Meldet die Verpflegungsansicht eine Sperre, steht deren Grund, soweit verfügbar, in `closureReason`.
 
 Jedes Ergebnis enthält zusätzlich die kompakte Übersicht `summary` mit gezählten, sortierten Datums-Gruppen und `summary.today` (lokaler Tag in `Europe/Berlin`):
 
@@ -47,10 +47,11 @@ Jedes Ergebnis enthält zusätzlich die kompakte Übersicht `summary` mit gezäh
 | `openOrderable` | Ungebuchte Tage **heute oder später**, deren Angebot KitaPlus über `istBestellbar` auf Mahlzeitart **und** Variante ausdrücklich als bestellbar meldet (dieselben Kriterien wie der gebuchte Pfad) |
 | `openOther` | Andere ungebuchte Angebotstage mit unbelegter Bestellbarkeit – einschließlich vergangener Tage trotz veraltetem Bestellbar-Flag (mit präzisem Hinweis), nie mit `no_offer` vermischt |
 | `noOffer` | Belegte Tage ohne Angebot |
+| `closed` | Tage mit ausdrücklicher Sperre für neue Bestellungen. Der historische Buchungsstand bleibt dabei offen, soweit die Verpflegungsansicht ihn ausblendet. |
 | `unverified` | Fehlende, doppelte oder unbekannt gemeldete Tage – nie der Beweis, dass nichts gebucht ist |
 | `incomplete` | Über alle Buckets greifende Teilmenge der Tage mit unklarer oder doppelter Evidenz |
 
-`view=detail` (Standard) liefert zusätzlich die Tagesdetails `days`; `view=summary` liefert nur die Übersicht (`days: null`). Solange eine Kindwahl nötig ist, sind `days` und `summary` `null`. Genannt werden nur Buchungs- und Angebotsfakten für genau ein Kind – nie ob das Kind an einem Tag Betreuung oder Essen braucht, und nie über Kinder hinweg zusammengefasst. So beantwortet ein einzelner Aufruf Fragen wie „Muss ich bis … noch Essen buchen?“ mit den genau dafür nötigen Daten.
+`view=detail` (Standard) liefert zusätzlich die Tagesdetails `days`. `view=summary` liefert die Übersicht mit `days: null`. Solange eine Kindwahl nötig ist, sind beide Felder `null`. Für einen Bestellplan zählt nur `openOrderable`. Der Kita-Kalender liefert ergänzenden Kontext. Für die Bestellbarkeit ist die Verpflegungsansicht maßgeblich. Den tatsächlichen Betreuungsbedarf kennt die Übersicht nicht.
 
 ## Optionale Schreibwerkzeuge
 

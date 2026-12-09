@@ -449,7 +449,7 @@ const getAttachmentOutput = z.object({
   fetchedAt: z.string(),
 });
 
-const mealDayStatusSchema = z.enum(["active", "cancelled", "no_booking", "no_offer", "unverified"]);
+const mealDayStatusSchema = z.enum(["active", "cancelled", "no_booking", "no_offer", "closed", "unverified"]);
 
 const mealBookingLabelSchema = z.object({
   mealType: z.string().nullable(),
@@ -474,13 +474,14 @@ const mealOverviewBucketSchema = z.object({
 const mealOverviewSummarySchema = z.object({
   // Today's date in Europe/Berlin, the reference between past and upcoming days.
   today: dateString,
-  // The five status buckets partition the window; `incomplete` is the
+  // The status buckets partition the window; `incomplete` is the
   // cross-cutting subset of days with unknown or duplicate evidence.
   booked: mealOverviewBucketSchema,
   cancelled: mealOverviewBucketSchema,
   openOrderable: mealOverviewBucketSchema,
   openOther: mealOverviewBucketSchema,
   noOffer: mealOverviewBucketSchema,
+  closed: mealOverviewBucketSchema,
   unverified: mealOverviewBucketSchema,
   incomplete: mealOverviewBucketSchema,
   notes: z.array(z.string()),
@@ -498,6 +499,7 @@ const listMealBookingsOutput = z.object({
       z.object({
         date: dateString,
         status: mealDayStatusSchema,
+        closureReason: z.string().nullable().optional(),
         bookings: z.array(mealBookingLabelSchema),
         incomplete: z.boolean(),
       }),
@@ -914,7 +916,7 @@ function toolFailure(code: ProductionToolErrorCode, message: string, action: str
  * raw file ids or configuration detail, so they get fixed safe messages.
  * Unknown failures stay opaque.
  */
-export function mapToolError(error: unknown): ToolFailure {
+export function mapToolError(error: unknown, approval: "terminal" | "chat" = "terminal"): ToolFailure {
   if (error instanceof MessageTokenError) {
     const invalid =
       error.reason === "malformed" || error.reason === "tampered" || error.reason === "filter-changed";
@@ -965,7 +967,9 @@ export function mapToolError(error: unknown): ToolFailure {
         return toolFailure(
           "not_found",
           error.message,
-          "Prepare the report again and have the parent approve the exact proposal locally with kitaplus-mcp approve in the same state directory; an unapproved proposal never sends.",
+          approval === "chat"
+            ? "Call kita_report_absence again and ask the parent to confirm the new preview in the chat."
+            : "Prepare the report again and have the parent approve the exact proposal locally with kitaplus-mcp approve in the same state directory; an unapproved proposal never sends.",
         );
       case "ambiguous-profile":
         return toolFailure(
@@ -1017,7 +1021,9 @@ export function mapToolError(error: unknown): ToolFailure {
         return toolFailure(
           "invalid_input",
           error.message,
-          "Call kita_prepare_meal_booking again for the day and choose one of the variants it lists.",
+          approval === "chat"
+            ? "Call kita_book_meal again for the day without variant_ref to get the current choices."
+            : "Call kita_prepare_meal_booking again for the day and choose one of the variants it lists.",
         );
       case "not-visible":
       case "profile-changed":
@@ -1028,7 +1034,9 @@ export function mapToolError(error: unknown): ToolFailure {
         return toolFailure(
           "not_found",
           error.message,
-          "Prepare the booking again and have the parent approve the exact proposal locally with kitaplus-mcp approve in the same state directory; an unapproved proposal never sends.",
+          approval === "chat"
+            ? "Call kita_book_meal again and ask the parent to confirm the new preview in the chat."
+            : "Prepare the booking again and have the parent approve the exact proposal locally with kitaplus-mcp approve in the same state directory; an unapproved proposal never sends.",
         );
       case "ambiguous-profile":
         return toolFailure(
@@ -1050,6 +1058,8 @@ export function mapToolError(error: unknown): ToolFailure {
           error.message,
           "Check the meal offers of the child and the day in the KitaPlus parent app.",
         );
+      case "closed":
+        return toolFailure("business_conflict", error.message, "Exclude this date from meal orders.");
       case "absence-blocked":
         return toolFailure(
           "business_conflict",
@@ -1314,7 +1324,7 @@ async function runNativeConfirmation<Prepared extends { kind: string; actionRef?
     trust.ledger.decide(proposal.ref, "approve");
     return successResult(await operation.submit(proposal.ref, accountId));
   } catch (error) {
-    return failureResult(mapToolError(error));
+    return failureResult(mapToolError(error, "chat"));
   }
 }
 
@@ -1483,12 +1493,15 @@ export function createProductionServer(version: string, services: ProductionServ
         "istBestellbar auf Mahlzeitart und Variante ausdrücklich bestellbar ist und der Tag heute " +
         "oder später in Europe/Berlin liegt), andere ungebuchte Angebotstage mit unbelegter " +
         "Bestellbarkeit sowie Vergangene trotz veraltetem Bestellbar-Flag (openOther), " +
-        "kein Angebot, unverifiziert und unvollständig. view=summary liefert nur diese Übersicht " +
+        "für Bestellungen gesperrte Tage (closed), kein Angebot, unverifiziert und unvollständig. " +
+        "Für einen Bestellplan nur openOrderable verwenden. Für die Bestellbarkeit ist die " +
+        "Verpflegungsansicht maßgeblich. Eine Kalendereintragung ersetzt ihren Status nicht. " +
+        "view=summary liefert nur diese Übersicht " +
         "ohne Tagesdetails, view=detail (Standard) zusätzlich je Tag. Rufe dieses Werkzeug bei " +
         "Fragen nach Mahlzeiten, Buchungen und Storno-Status auf; so beantwortet ein einzelner " +
         "Aufruf Fragen wie „Muss ich bis ... noch Essen buchen?“ mit den genau dafür nötigen " +
-        "Daten. Genannt sind Buchungs- und Angebotsfakten, nie ob das Kind an einem Tag Betreuung " +
-        "oder Essen braucht. Für Guthaben nutze kita_get_meal_balance.",
+        "Daten zur Bestellbarkeit. Ob das Kind Betreuung oder Essen braucht, bleibt offen. " +
+        "Für Guthaben nutze kita_get_meal_balance.",
       inputSchema: listMealBookingsInput,
       outputSchema: listMealBookingsOutput,
       annotations: READ_ANNOTATIONS,
@@ -1742,7 +1755,7 @@ export function createProductionServer(version: string, services: ProductionServ
           "gelistet. Das Werkzeug bereitet die Bestellung vor, zeigt die exakte Wirkung mit " +
           "Preis zur Bestätigung im Host und sendet nur nach ausdrücklicher Bestätigung durch " +
           "die Eltern; ohne Bestätigung wird nie etwas gesendet. Eine bestehende aktive Buchung " +
-          "des Tages wird als already-booked ausgewiesen und nie überschrieben; Abwesenheiten " +
+          "des Tages wird als already-booked ausgewiesen und nie überschrieben. KitaPlus-Sperren, Abwesenheiten " +
           "und unklare Buchungs- oder Angebotslagen werden abgelehnt. Rufe dieses Werkzeug " +
           "auf, wenn eine Mahlzeit bestellt werden soll.",
         inputSchema: prepareMealBookingInput,

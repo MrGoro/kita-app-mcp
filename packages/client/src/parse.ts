@@ -280,8 +280,12 @@ function optionalReferenceId(value: unknown, context: ParseContext, path: string
 function parseMealDay(value: unknown, context: ParseContext, path: string): MealDay {
   const day = requiredRecord(value, context, path);
   const meals = offersArray(day.mahlzeitArten, context, `${path}.mahlzeitArten`);
+  const closure = day.schliesstag == null
+    ? null
+    : requiredRecord(day.schliesstag, context, `${path}.schliesstag`);
   return {
     date: parseWireDate(day.datum, context, `${path}.datum`),
+    ...(closure ? { orderingClosure: { reason: optionalString(closure.name, context, `${path}.schliesstag.name`) } } : {}),
     mealTypes:
       meals === null
         ? null

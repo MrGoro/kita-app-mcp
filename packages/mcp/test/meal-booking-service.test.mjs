@@ -433,6 +433,22 @@ test("submit rechecks freshly and reports a just-appeared active booking", async
   assert.equal(h.calls.send, 0);
 });
 
+test("an order closure prevents preparation and prevents dispatch of an older approved preview", async (t) => {
+  let closed = false;
+  const h = await harness(t, {
+    daysFor: (request) => closed && request.respectClosures
+      ? [{ ...freeDay(DATE), orderingClosure: { reason: "Weihnachtsferien" } }]
+      : [freeDay(DATE)],
+  });
+  const prepared = await preparedMeal(h);
+  h.ledger.decide(prepared.actionRef, "approve");
+  closed = true;
+  const isClosed = (error) => error instanceof MealBookingServiceError && error.reason === "closed";
+  await assert.rejects(() => h.service.prepareMealBooking({ date: DATE }), isClosed);
+  await assert.rejects(() => h.service.submitMealBooking({ actionRef: prepared.actionRef, accountId: ACCOUNT }), isClosed);
+  assert.equal(h.calls.send, 0);
+});
+
 test("unverifiable days and bookings block the prepare", async (t) => {
   const unclearDays = [
     [], // the day row is missing

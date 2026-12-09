@@ -457,7 +457,7 @@ test("kita_list_meal_bookings adds an additive summary without changing the defa
   // unknown-coverage day are both incomplete evidence.
   assert.deepEqual(summary.incomplete, { count: 3, dates: ["2026-06-15", "2026-06-16", "2026-06-17"] });
   // The status buckets partition the window exactly once per day.
-  const statusDays = ["booked", "cancelled", "openOrderable", "openOther", "noOffer", "unverified"]
+  const statusDays = ["booked", "cancelled", "openOrderable", "openOther", "noOffer", "closed", "unverified"]
     .flatMap((key) => summary[key].dates);
   assert.equal(statusDays.length, coverage.daysRequested);
   assert.equal(new Set(statusDays).size, statusDays.length);
@@ -565,6 +565,34 @@ test("kita_list_meal_bookings separates proven bookability from unknown and not 
   assert.deepEqual(summary.noOffer, { count: 1, dates: ["2027-02-06"] });
   assert.deepEqual(summary.incomplete, { count: 0, dates: [] });
   assert.ok(summary.notes.some((note) => /openOther/.test(note) && /KitaPlus app/.test(note)));
+});
+
+test("kita_list_meal_bookings honors the order closure reported by the parent app", async (t) => {
+  const { services, transport } = mealHarness({
+    kinder: profile(ANNA),
+    mealData: [bookingRow(5001, 6001, [
+      dayRow("2027-02-01", [
+        { name: "Mittagessen", istBestellbar: true, varianten: [openVariant("Nudeln", { istBestellbar: true })] },
+      ]),
+      { datum: "2027-02-02", schliesstag: { name: "Weihnachtsferien" } },
+    ])],
+  });
+  const client = await connectedClient(t, services);
+  const result = await client.callTool({
+    name: "kita_list_meal_bookings",
+    arguments: { from: "2027-02-01", to: "2027-02-02" },
+  });
+  assert.equal(result.isError, undefined);
+  const { days, summary, coverage } = result.structuredContent;
+  assert.equal(coverage.status, "complete");
+  assert.deepEqual(summary.openOrderable, { count: 1, dates: ["2027-02-01"] });
+  assert.deepEqual(summary.closed, { count: 1, dates: ["2027-02-02"] });
+  assert.deepEqual(days[1], {
+    date: "2027-02-02", status: "closed", closureReason: "Weihnachtsferien", bookings: [], incomplete: false,
+  });
+  const request = transport.requests.find((item) => new URL(item.url).pathname === "/vpp/bestelldaten");
+  assert.ok(request);
+  assert.equal(new URL(request.url).searchParams.has("ignoriereSchliesstage"), false);
 });
 
 test("kita_list_meal_bookings never makes a past day actionable even with a stale orderable flag", async (t) => {

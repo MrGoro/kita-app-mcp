@@ -275,6 +275,8 @@ export interface MealOrderRequest {
   from: string;
   /** End day as `YYYY-MM-DD`. */
   to: string;
+  /** Use the ordering view, which reports closure days instead of unrestricted meal data. */
+  respectClosures?: boolean;
 }
 
 /**
@@ -319,6 +321,8 @@ export interface MealType {
 export interface MealDay {
   /** Strict `YYYY-MM-DD` day, normalized from wire values such as `2026-06-11T00:00:00`. null without `datum`. */
   date: string | null;
+  /** KitaPlus explicitly blocks orders for this day. The reason is optional. */
+  orderingClosure?: { reason: string | null };
   /** `null` when `mahlzeitArten` is absent (unknown coverage). An explicit null or empty list is empty (no offers). */
   mealTypes: MealType[] | null;
   raw: Readonly<Record<string, unknown>>;

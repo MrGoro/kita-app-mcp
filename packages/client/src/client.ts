@@ -400,7 +400,7 @@ export class KitaPlusClient {
       elternkontoId: request.parentAccountId,
       startdatum: from,
       enddatum: to,
-      ignoriereSchliesstage: 1,
+      ...(request.respectClosures ? {} : { ignoriereSchliesstage: 1 }),
     };
     const { body, source } = await this.#authorizedJson(path, query, this.#maxJsonResponseBytes);
     const parsed = parseMealOrderData(body, request.childExternalId, { endpoint: path, status: 200 });
@@ -446,6 +446,7 @@ export class KitaPlusClient {
       parentAccountId: request.parentAccountId,
       from: request.date,
       to: request.date,
+      respectClosures: intent === "book",
     });
     const path = "/benutzer/get_own";
     const { body } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
