@@ -40,7 +40,7 @@ export function createActionCards() {
           decision: z.enum(["confirm", "decline"]),
         }),
         annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-        _meta: { ui: { resourceUri: ACTION_CARD_URI, visibility: ["app"] } },
+        _meta: { ui: { visibility: ["app"] } },
       }, async ({ token, decision }) => {
         const card = pending.get(token);
         pending.delete(token);

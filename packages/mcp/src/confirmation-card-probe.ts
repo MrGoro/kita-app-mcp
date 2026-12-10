@@ -81,7 +81,7 @@ export function createConfirmationCardProbe() {
           decision: z.enum(["confirm", "decline"]),
         }),
         annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
-        _meta: { ui: { resourceUri: CARD_URI, visibility: ["app"] } },
+        _meta: { ui: { visibility: ["app"] } },
       },
       ({ token, decision }) => {
         const entry = pending.get(token);

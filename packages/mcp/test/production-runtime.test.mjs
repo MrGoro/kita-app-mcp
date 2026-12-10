@@ -210,6 +210,12 @@ test("the production form endpoint requires its separate private host credential
       "kita_get_meal_balance", "kita_get_message", "kita_list_events", "kita_list_meal_bookings", "kita_report_absence",
       "kita_test_chat_confirmation", "kita_test_confirmation_card",
     ]);
+    const actionDecisionTool = tools.find(({ name }) => name === "kita_decide_action_card");
+    assert.deepEqual(actionDecisionTool._meta.ui, { visibility: ["app"] });
+    for (const name of ["kita_book_meal", "kita_book_meals", "kita_cancel_meal", "kita_report_absence"]) {
+      assert.equal(tools.find((tool) => tool.name === name)._meta.ui.resourceUri,
+        "ui://kitaplus/action-confirmation-v1.html");
+    }
     await testConfirmationCard(client, tools);
   } finally {
     await client.close();
@@ -278,7 +284,7 @@ async function testConfirmationCard(client, tools) {
   const openTool = tools.find(({ name }) => name === "kita_test_confirmation_card");
   const decisionTool = tools.find(({ name }) => name === "kita_decide_confirmation_card_test");
   const uri = openTool._meta.ui.resourceUri;
-  assert.deepEqual(decisionTool._meta.ui, { resourceUri: uri, visibility: ["app"] });
+  assert.deepEqual(decisionTool._meta.ui, { visibility: ["app"] });
   const [resource] = (await client.readResource({ uri })).contents;
   assert.equal(resource.mimeType, "text/html;profile=mcp-app");
   const script = /<script>([\s\S]+)<\/script>/.exec(resource.text)?.[1];
