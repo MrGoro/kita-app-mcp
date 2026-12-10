@@ -596,7 +596,7 @@ function pad2(value: number): string {
 }
 
 /** `2026-12-17` → `17.12.2026`; invalid days answer `null`. */
-function germanFullDate(day: string): string | null {
+export function germanFullDate(day: string): string | null {
   if (!isValidDay(day)) return null;
   const [year, month, dayOfMonth] = isoParts(day);
   return `${pad2(dayOfMonth)}.${pad2(month)}.${year}`;
@@ -608,7 +608,7 @@ function germanFullDate(day: string): string | null {
  * transform — no float conversion or rounding. Unsupported values cannot
  * produce a preview.
  */
-function priceDisplay(price: unknown): string | null {
+export function priceDisplay(price: unknown): string | null {
   if (typeof price !== "string" || !/^-?\d+(?:\.\d+)?$/.test(price)) return null;
   return `${price.replace(".", ",")} €`;
 }
@@ -625,7 +625,7 @@ function mealPreview(proposal: ApprovalProposal, effect: Record<string, unknown>
   const subject =
     type === null && variant === null
       ? `Eine Essensbestellung für ${child}`
-      : `${safeText(type ?? "Essen")}${variant === null ? "" : ` · ${safeText(variant)}`} für ${child}`;
+      : `${safeText(type ?? "Essen")}${variant === null || variant === type ? "" : ` · ${safeText(variant)}`} für ${child}`;
   const reorder =
     effect.bookingEvidence === "cancelled-prior"
       ? " Für diesen Tag wurde die frühere Bestellung bereits storniert."
@@ -639,7 +639,8 @@ function cancellationPreview(proposal: ApprovalProposal, effect: Record<string, 
   const date = germanDate(effect.date);
   if (date === null) return null;
   const meal = typeof effect.mealTypeName === "string" ? safeText(effect.mealTypeName) : "Essen";
-  const variant = typeof effect.variantName === "string" ? ` · ${safeText(effect.variantName)}` : "";
+  const variant = typeof effect.variantName === "string" && effect.variantName !== meal
+    ? ` · ${safeText(effect.variantName)}` : "";
   const amount = priceDisplay(effect.originalAmount);
   return `${meal}${variant} für ${previewChild(proposal, effect)} am ${date} abbestellen.` +
     (amount === null ? "" : ` Ursprünglich gebuchter Betrag ${amount}.`) +

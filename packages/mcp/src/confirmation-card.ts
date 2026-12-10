@@ -1,5 +1,5 @@
 /** Self-contained MCP Apps resource. No external scripts or network requests. */
-export function renderConfirmationCard(decisionTool: string, metaKey: string, simulation = true): string {
+export function renderConfirmationCard(decisionTool: string, metaKey: string): string {
   return `<!doctype html>
 <html lang="de">
 <head>
@@ -12,10 +12,6 @@ export function renderConfirmationCard(decisionTool: string, metaKey: string, si
     main { padding: 1rem; }
     h1 { font-size: 1.15rem; margin: 0 0 .4rem; }
     p { margin: 0 0 .8rem; }
-    dl { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .9rem; margin: 0 0 1rem; }
-    dt { font-weight: 600; }
-    dd { margin: 0; }
-    [hidden] { display: none; }
     .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
     #message, #status { white-space: pre-wrap; overflow-wrap: anywhere; }
     button { font: inherit; border: 1px solid GrayText; border-radius: .55rem; padding: .5rem .85rem; touch-action: manipulation; }
@@ -25,16 +21,10 @@ export function renderConfirmationCard(decisionTool: string, metaKey: string, si
 </head>
 <body>
   <main>
-    <h1>${simulation ? "Bestellfreigabe testen" : "KitaPlus-Auftrag freigeben"}</h1>
-    ${simulation ? "<p>Fiktive Mittagessen-Bestellung</p>" : '<p id="message"></p>'}
-    <dl id="preview" hidden>
-      <dt>Kind</dt><dd id="child"></dd>
-      <dt>Datum</dt><dd id="date"></dd>
-      <dt>Mahlzeit</dt><dd id="meal"></dd>
-      <dt>Preis</dt><dd id="price"></dd>
-    </dl>
+    <h1>KitaPlus-Auftrag freigeben</h1>
+    <p id="message"></p>
     <div class="actions">
-      <button type="button" data-decision="confirm" disabled>${simulation ? "Test bestätigen" : "Verbindlich bestätigen"}</button>
+      <button type="button" data-decision="confirm" disabled>Verbindlich bestätigen</button>
       <button type="button" data-decision="decline" disabled>Ablehnen</button>
     </div>
     <p id="status" role="status">Vorschau wird geladen …</p>
@@ -42,10 +32,8 @@ export function renderConfirmationCard(decisionTool: string, metaKey: string, si
   <script>
     const buttons = [...document.querySelectorAll("button[data-decision]")];
     const status = document.getElementById("status");
-    const fields = ["child", "date", "meal", "price"];
     const decisionTool = ${JSON.stringify(decisionTool)};
     const metaKey = ${JSON.stringify(metaKey)};
-    const simulation = ${simulation};
     const post = (message) => window.parent.postMessage({ jsonrpc: "2.0", ...message }, "*");
     const setEnabled = (enabled) => buttons.forEach((button) => { button.disabled = !enabled; });
     let token;
@@ -54,7 +42,7 @@ export function renderConfirmationCard(decisionTool: string, metaKey: string, si
     let deciding = false;
     let decisionTimeout;
     const previewTimeout = setTimeout(() => {
-      status.textContent = "Der Chat-Client hat keine Testvorschau geliefert.";
+      status.textContent = "Die Vorschau konnte nicht geladen werden.";
     }, 12000);
 
     function resize() {
@@ -72,51 +60,34 @@ export function renderConfirmationCard(decisionTool: string, metaKey: string, si
         if (connected) return;
         if (!data.result || data.error) {
           clearTimeout(previewTimeout);
-          status.textContent = "Der Chat-Client konnte die Testkarte nicht verbinden.";
+          status.textContent = "Die Freigabekarte konnte nicht geöffnet werden.";
           return;
         }
         connected = true;
         post({ method: "ui/notifications/initialized" });
         resize();
       } else if (data.method === "ui/notifications/tool-result" && connected && !loaded) {
-        const output = data.params?.structuredContent;
-        const preview = output?.preview;
+        const card = data.params?._meta?.[metaKey];
         clearTimeout(previewTimeout);
         loaded = true;
-        if (simulation && (output?.simulation !== true || !preview || !fields.every((field) => typeof preview[field] === "string")) ||
-            !simulation && (output?.status !== "awaiting-confirmation" || typeof output.message !== "string")) {
+        if (card?.status !== "awaiting-confirmation" || typeof card.message !== "string") {
           status.textContent = "Für diesen Auftrag ist keine Freigabe verfügbar.";
           return;
         }
-        if (simulation) {
-          for (const field of fields) document.getElementById(field).textContent = preview[field];
-          document.getElementById("preview").hidden = false;
-        } else {
-          document.getElementById("message").textContent = output.message;
-        }
-        const receivedToken = data.params?._meta?.[metaKey]?.token;
-        if (typeof receivedToken !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(receivedToken)) {
-          status.textContent = "Der Chat-Client hat diese Karte ohne Freigabedaten geöffnet.";
+        document.getElementById("message").textContent = card.message;
+        if (typeof card.token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(card.token)) {
+          status.textContent = "Die Freigabe ist nicht verfügbar. Öffne eine neue Freigabekarte.";
           return;
         }
-        token = receivedToken;
-        status.textContent = simulation ? "Wähle deine Testentscheidung." : "Prüfe die Angaben vor der Freigabe.";
+        token = card.token;
+        status.textContent = "Prüfe die Angaben vor der Freigabe.";
         setEnabled(true);
       } else if (data.id === 2 && !data.method && deciding) {
         deciding = false;
         clearTimeout(decisionTimeout);
-        const outcome = data.result?.structuredContent?.status;
-        if (!simulation) {
-          const summary = data.result?.structuredContent?.summary;
-          status.textContent = typeof summary === "string" && summary
-            ? summary : "Kein eindeutiges Ergebnis. Prüfe den Stand in KitaPlus.";
-        } else if (!data.error && !data.result?.isError && outcome === "simulated-confirmed") {
-          status.textContent = "Test bestätigt.";
-        } else if (!data.error && !data.result?.isError && outcome === "decline") {
-          status.textContent = "Test abgelehnt.";
-        } else {
-          status.textContent = "Die Testentscheidung konnte nicht verarbeitet werden.";
-        }
+        const summary = data.result?.structuredContent?.summary;
+        status.textContent = typeof summary === "string" && summary
+          ? summary : "Kein eindeutiges Ergebnis. Prüfe den Stand in KitaPlus.";
       } else if (data.method === "ui/resource-teardown") {
         connected = false;
         token = undefined;
@@ -136,7 +107,7 @@ export function renderConfirmationCard(decisionTool: string, metaKey: string, si
         setEnabled(false);
         status.textContent = "Die Entscheidung wird übermittelt …";
         decisionTimeout = setTimeout(() => {
-          status.textContent = "Der Chat-Client hat die Entscheidung noch nicht quittiert.";
+          status.textContent = "Die Entscheidung wurde noch nicht bestätigt. Prüfe den Stand in KitaPlus.";
         }, 12000);
         post({ id: 2, method: "tools/call", params: { name: decisionTool, arguments: args } });
       });
@@ -148,7 +119,7 @@ export function renderConfirmationCard(decisionTool: string, metaKey: string, si
       method: "ui/initialize",
       params: {
         protocolVersion: "2026-01-26",
-        appInfo: { name: "KitaPlus Bestellkartenprobe", version: "1.0.0" },
+        appInfo: { name: "KitaPlus-Freigabe", version: "2.0.0" },
         appCapabilities: { availableDisplayModes: ["inline"] }
       }
     });

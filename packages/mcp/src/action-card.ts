@@ -3,7 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod/v4";
 import { renderConfirmationCard } from "./confirmation-card.js";
 
-export const ACTION_CARD_URI = "ui://kitaplus/action-confirmation-v1.html";
+export const ACTION_CARD_URI = "ui://kitaplus/action-confirmation-v2.html";
 const TOOL = "kita_decide_action_card";
 const META = "kitaplus/action-card";
 const MIME = "text/html;profile=mcp-app";
@@ -16,17 +16,26 @@ function result(data: Record<string, unknown>) {
 
 export function createActionCards() {
   const pending = new Map<string, { expiresAt: number; settle: Settle }>();
-  const html = renderConfirmationCard(TOOL, META, false);
+  const html = renderConfirmationCard(TOOL, META);
   return {
     show(message: string, settle: Settle) {
       const now = Date.now();
       for (const [token, card] of pending) {
         if (card.expiresAt <= now) pending.delete(token);
       }
-      if (pending.size >= 32) return result({ status: "card-busy" });
+      if (pending.size >= 32) {
+        return {
+          isError: true as const,
+          content: [{ type: "text" as const, text: "Es sind zu viele Freigaben offen. Schließe eine offene Freigabe ab oder versuche es später erneut." }],
+          _meta: { [META]: { status: "card-busy" } },
+        };
+      }
       const token = randomBytes(32).toString("base64url");
       pending.set(token, { expiresAt: now + 5 * 60_000, settle });
-      return { ...result({ status: "awaiting-confirmation", message }), _meta: { [META]: { token } } };
+      return {
+        content: [{ type: "text" as const, text: "Die KitaPlus-Freigabekarte zeigt die Angaben zum Auftrag und den aktuellen Stand." }],
+        _meta: { [META]: { status: "awaiting-confirmation", message, token } },
+      };
     },
     register(server: McpServer) {
       server.registerResource("KitaPlus-Freigabe", ACTION_CARD_URI, { mimeType: MIME }, (uri) => ({

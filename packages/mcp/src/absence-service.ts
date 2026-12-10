@@ -24,7 +24,7 @@ import type {
   KitaPlusClient,
   MealDay,
 } from "kitaplus-client";
-import { ApprovalError, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
+import { ApprovalError, germanFullDate, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
 
 /** At most 28 inclusive calendar days per one absence report. */
 export const MAX_ABSENCE_WINDOW_DAYS = 28;
@@ -180,9 +180,9 @@ const HKDF_SALT = "kitaplus-absence-service/v1";
 const OPERATION = "absence";
 
 const REASON_LABELS: Readonly<Record<AbsenceReason, string>> = {
-  illness: "illness",
-  vacation: "vacation",
-  other: "other",
+  illness: "Krankheit",
+  vacation: "Urlaub",
+  other: "Sonstiges",
 };
 
 export class AbsenceService {
@@ -218,7 +218,7 @@ export class AbsenceService {
     if (children.length === 0) {
       throw new AbsenceServiceError(
         "not-visible",
-        "No reportable child is visible in this parent profile.",
+        "Für dieses Elternprofil kann derzeit kein Kind abgemeldet werden.",
       );
     }
 
@@ -242,7 +242,7 @@ export class AbsenceService {
     if (coverage.kind === "unclear") {
       throw new AbsenceServiceError(
         "coverage-unclear",
-        "An existing absence report for this child has unparseable dates or status; its coverage is uncertain.",
+        "Der Zeitraum oder Status einer bestehenden Abwesenheitsmeldung ist unklar.",
       );
     }
     if (coverage.kind === "covered") {
@@ -258,7 +258,7 @@ export class AbsenceService {
     if (coverage.kind === "partial") {
       throw new AbsenceServiceError(
         "overlap-parent-app",
-        "The window partially overlaps an existing absence report; manage partial days in the parent app.",
+        "Der Zeitraum überschneidet sich teilweise mit einer bestehenden Abwesenheitsmeldung. Bitte kläre die Tage in der KitaPlus-Eltern-App.",
       );
     }
 
@@ -266,13 +266,13 @@ export class AbsenceService {
     if (meal.state === "active") {
       throw new AbsenceServiceError(
         "meal-cancellation-needed",
-        "An active meal booking in the window needs a cancellation step in the parent app.",
+        "Für den Zeitraum ist Essen gebucht. Bitte bestelle es zuerst in der KitaPlus-Eltern-App ab.",
       );
     }
     if (meal.state === "unknown") {
       throw new AbsenceServiceError(
         "meal-impact-unclear",
-        "The meal impact of the window is not provable; the report cannot be prepared.",
+        "Die Essensbuchungen für den Zeitraum lassen sich nicht prüfen. Die Abwesenheit kann derzeit nicht vorbereitet werden.",
       );
     }
     const basis = this.#basisHash(accountId, selected, coverage, meal, from, to);
@@ -337,7 +337,7 @@ export class AbsenceService {
    */
   async submitAbsence(request: SubmitAbsenceRequest): Promise<SubmitAbsenceResult> {
     if (!Number.isInteger(request.accountId) || request.accountId <= 0) {
-      throw new AbsenceServiceError("malformed", "accountId must be a positive integer.");
+      throw new AbsenceServiceError("malformed", "Die Kontokennung ist ungültig.");
     }
 
     // The authenticated account and the claimed account must be the same one;
@@ -346,7 +346,7 @@ export class AbsenceService {
     if (account.id !== request.accountId) {
       throw new AbsenceServiceError(
         "identity-not-proven",
-        "The authenticated account does not match the submitting account; nothing was sent.",
+        "Das angemeldete KitaPlus-Konto passt nicht zum Auftrag. Es wurde nichts gesendet.",
       );
     }
 
@@ -370,7 +370,7 @@ export class AbsenceService {
     if (!selected) {
       throw new AbsenceServiceError(
         "profile-changed",
-        "The selected child is no longer visible or reportable in this parent profile.",
+        "Das ausgewählte Kind ist in diesem Elternprofil nicht mehr sichtbar oder kann nicht abgemeldet werden.",
       );
     }
     const coverage = this.#coverage(
@@ -382,27 +382,27 @@ export class AbsenceService {
     if (coverage.kind === "unclear" || coverage.kind === "partial") {
       throw new AbsenceServiceError(
         "coverage-unclear",
-        "The absence situation changed since the proposal; prepare the report again.",
+        "Die Angaben zur Abwesenheit haben sich geändert. Bitte bereite die Meldung neu vor.",
       );
     }
     if (coverage.kind === "covered") {
+      const { reason } = proposalEffect(proposal);
       return {
         kind: "already-reported",
-        summary: summaryText(selected, proposal.fromDay, proposal.toDay, proposalEffect(proposal).reason) +
-          " is already reported; nothing was sent.",
+        summary: `Bereits gemeldet. ${summaryText(selected, proposal.fromDay, proposal.toDay, reason)}. Es wurde nichts gesendet.`,
       };
     }
     const meal = await this.#mealImpact(account.id, selected, proposal.fromDay, proposal.toDay);
     if (meal.state === "active") {
       throw new AbsenceServiceError(
         "meal-cancellation-needed",
-        "An active meal booking appeared in the window; manage the cancellation in the parent app.",
+        "Für diesen Zeitraum ist inzwischen Essen gebucht. Bitte bestelle es zuerst in der KitaPlus-Eltern-App ab.",
       );
     }
     if (meal.state === "unknown") {
       throw new AbsenceServiceError(
         "meal-impact-unclear",
-        "The meal impact is no longer provable; prepare the report again.",
+        "Die Essensbuchungen für den Zeitraum lassen sich nicht mehr prüfen. Bitte bereite die Meldung neu vor.",
       );
     }
     const basis = this.#basisHash(account.id, selected, coverage, meal, proposal.fromDay, proposal.toDay);
@@ -419,7 +419,7 @@ export class AbsenceService {
     ) {
       throw new AbsenceServiceError(
         "effect-changed",
-        "The stored effect no longer matches the current situation; prepare the report again.",
+        "Die Angaben in der Vorschau stimmen nicht mehr. Bitte bereite die Meldung neu vor.",
       );
     }
 
@@ -436,7 +436,7 @@ export class AbsenceService {
       return {
         kind: "blocked",
         reason: "already-claimed",
-        summary: "This proposal is already claimed for sending; no second submission was attempted.",
+        summary: "Der Auftrag wird bereits verarbeitet. Er wurde nicht erneut gesendet.",
       };
     }
 
@@ -448,7 +448,7 @@ export class AbsenceService {
       return {
         kind: "rejected",
         summary:
-          "A newer overlapping report for this child is already confirmed; this proposal is stale and nothing was sent.",
+          "Für dieses Kind liegt bereits eine neuere bestätigte Meldung vor, die sich mit dem Zeitraum überschneidet. Dieser Auftrag wurde nicht gesendet.",
       };
     }
 
@@ -468,13 +468,7 @@ export class AbsenceService {
       this.#ledger.finalize(claimed.proposal.ref, "rejected");
       return {
         kind: "already-reported",
-        summary:
-          summaryText(
-            rechecked.selected,
-            claimed.proposal.fromDay,
-            claimed.proposal.toDay,
-            proposalEffect(claimed.proposal).reason,
-          ) + " is already reported; nothing was sent.",
+        summary: `Bereits gemeldet. ${summaryText(rechecked.selected, effect.startDate, effect.endDate, effect.reason)}. Es wurde nichts gesendet.`,
       };
     }
 
@@ -497,7 +491,7 @@ export class AbsenceService {
     if (!selected) {
       throw new AbsenceServiceError(
         "profile-changed",
-        "The selected child is no longer visible or reportable in this parent profile.",
+        "Das ausgewählte Kind ist in diesem Elternprofil nicht mehr sichtbar oder kann nicht abgemeldet werden.",
       );
     }
     const coverage = this.#coverage(
@@ -509,13 +503,13 @@ export class AbsenceService {
     if (coverage.kind === "partial") {
       throw new AbsenceServiceError(
         "overlap-parent-app",
-        "The window now overlaps an existing absence report; manage the days in the parent app.",
+        "Der Zeitraum überschneidet sich mit einer bestehenden Abwesenheitsmeldung. Bitte kläre die Tage in der KitaPlus-Eltern-App.",
       );
     }
     if (coverage.kind === "unclear") {
       throw new AbsenceServiceError(
         "coverage-unclear",
-        "The absence situation changed since the claim; prepare the report again.",
+        "Die Angaben zur Abwesenheit haben sich geändert. Bitte bereite die Meldung neu vor.",
       );
     }
     if (coverage.kind === "covered") {
@@ -525,13 +519,13 @@ export class AbsenceService {
     if (meal.state === "active") {
       throw new AbsenceServiceError(
         "meal-cancellation-needed",
-        "An active meal booking appeared in the window; manage the cancellation in the parent app.",
+        "Für diesen Zeitraum ist inzwischen Essen gebucht. Bitte bestelle es zuerst in der KitaPlus-Eltern-App ab.",
       );
     }
     if (meal.state === "unknown") {
       throw new AbsenceServiceError(
         "meal-impact-unclear",
-        "The meal impact is no longer provable; prepare the report again.",
+        "Die Essensbuchungen für den Zeitraum lassen sich nicht mehr prüfen. Bitte bereite die Meldung neu vor.",
       );
     }
     const effect = proposalEffect(proposal);
@@ -541,7 +535,7 @@ export class AbsenceService {
     ) {
       throw new AbsenceServiceError(
         "effect-changed",
-        "The stored effect no longer matches the current situation; prepare the report again.",
+        "Die Angaben in der Vorschau stimmen nicht mehr. Bitte bereite die Meldung neu vor.",
       );
     }
     return { kind: "clear" };
@@ -579,7 +573,7 @@ export class AbsenceService {
         this.#ledger.finalize(proposal.ref, "rejected");
         throw new AbsenceServiceError(
           "identity-not-proven",
-          "The account identity was not proven with the sending bearer; nothing was sent.",
+          "Das KitaPlus-Konto konnte beim Senden nicht verifiziert werden. Es wurde nichts gesendet.",
         );
       }
       // Transport failure, timeout, 429, 5xx, maintenance or any unrecognized
@@ -587,13 +581,13 @@ export class AbsenceService {
       this.#ledger.finalize(proposal.ref, "uncertain");
       return {
         kind: "uncertain",
-        summary: `${summary} has an unknown outcome; the report stays blocked. Check the current state in the parent app before any new report.`,
+        summary: `Der Ausgang ist unklar. Prüfe vor einer neuen Meldung den Stand in der KitaPlus-Eltern-App. ${summary}.`,
       };
     }
 
     if (outcome === "rejected") {
       this.#ledger.finalize(proposal.ref, "rejected");
-      return { kind: "rejected", summary: `${summary} was rejected by KitaPlus; nothing is pending.` };
+      return { kind: "rejected", summary: `KitaPlus hat die Meldung abgelehnt. ${summary}.` };
     }
     if (outcome === "pin-needed") {
       // Documented handoff: definitely unwritten, so the proposal ends and the
@@ -602,7 +596,7 @@ export class AbsenceService {
       return {
         kind: "parent-app-required",
         requirement: "pin",
-        summary: `${summary} needs a PIN confirmation in the parent app; nothing was sent.`,
+        summary: `Bitte bestätige die Meldung mit deiner PIN in der KitaPlus-Eltern-App. Es wurde nichts gesendet. ${summary}.`,
       };
     }
     if (outcome === "bestellung-cancellation-needed") {
@@ -610,7 +604,7 @@ export class AbsenceService {
       return {
         kind: "parent-app-required",
         requirement: "meal-cancellation",
-        summary: `${summary} needs a meal-order cancellation in the parent app; nothing was sent.`,
+        summary: `Bitte bestelle zuerst das Essen in der KitaPlus-Eltern-App ab. Die Meldung wurde nicht gesendet. ${summary}.`,
       };
     }
 
@@ -627,14 +621,15 @@ export class AbsenceService {
       this.#ledger.finalize(proposal.ref, "uncertain");
       return {
         kind: "uncertain",
-        summary: `${summary} was accepted but the readback does not prove it; the report stays blocked. Check the current state in the parent app.`,
+        summary: `KitaPlus hat den Auftrag angenommen. Der Meldestatus ist noch unklar. Bitte prüfe ihn in der KitaPlus-Eltern-App. ${summary}.`,
       };
     }
     this.#ledger.finalize(proposal.ref, "confirmed");
     return {
       kind: "submitted",
       confirmation,
-      summary: `${summary} is confirmed (${confirmation}).`,
+      summary: `Abwesenheit gemeldet. ${summary}.` +
+        (confirmation === "seen" ? " KitaPlus zeigt die Meldung als gesehen an." : ""),
     };
   }
 
@@ -649,21 +644,21 @@ export class AbsenceService {
     if (from === null || to === null || from > to) {
       throw new AbsenceServiceError(
         "invalid-window",
-        "from and to must be real calendar dates as YYYY-MM-DD with from not after to.",
+        "Gib gültige Kalendertage im Format JJJJ-MM-TT an. Der erste Tag darf nicht nach dem letzten liegen.",
       );
     }
     const today = localToday(this.#now());
     if (from < today) {
       throw new AbsenceServiceError(
         "invalid-window",
-        "The start day must be today or later in Europe/Berlin.",
+        "Der erste Abwesenheitstag muss heute oder später liegen (Ortszeit Deutschland).",
       );
     }
     const days = (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS + 1;
     if (days > MAX_ABSENCE_WINDOW_DAYS) {
       throw new AbsenceServiceError(
         "invalid-window",
-        `The absence window is limited to ${MAX_ABSENCE_WINDOW_DAYS} inclusive days.`,
+        `Der Zeitraum darf höchstens ${MAX_ABSENCE_WINDOW_DAYS} Kalendertage umfassen.`,
       );
     }
     return { from, to };
@@ -674,7 +669,7 @@ export class AbsenceService {
     if (request.reason !== "illness" && request.reason !== "vacation" && request.reason !== "other") {
       throw new AbsenceServiceError(
         "invalid-reason",
-        "reason must be 'illness', 'vacation' or 'other'.",
+        "Wähle Krankheit, Urlaub oder Sonstiges als Grund.",
       );
     }
     const reasonText = normalizeOptionalText(
@@ -686,13 +681,13 @@ export class AbsenceService {
       if (reasonText === null) {
         throw new AbsenceServiceError(
           "invalid-reason",
-          "A non-empty reasonText is required for reason 'other'.",
+          "Gib bei Sonstiges eine kurze Begründung an.",
         );
       }
     } else if (request.reasonText !== undefined) {
       throw new AbsenceServiceError(
         "invalid-reason",
-        "reasonText is only allowed for reason 'other'.",
+        "Eine zusätzliche Begründung ist nur bei Sonstiges möglich.",
       );
     }
     const comment = normalizeOptionalText(request.comment, "comment", MAX_COMMENT_CHARS);
@@ -710,7 +705,7 @@ export class AbsenceService {
     if (before.id !== account.id) {
       throw new AbsenceServiceError(
         "profile-changed",
-        "The parent profile changed while the absence data was read.",
+        "Das Elternprofil hat sich beim Laden der Abwesenheitsdaten geändert.",
       );
     }
     return { accountId: account.id, profile };
@@ -740,7 +735,7 @@ export class AbsenceService {
       if (refs.has(ref)) {
         throw new AbsenceServiceError(
           "ambiguous-profile",
-          "KitaPlus reported the same child more than once; the child data is ambiguous.",
+          "KitaPlus meldet dasselbe Kind mehrfach. Die Zuordnung ist unklar.",
         );
       }
       refs.add(ref);
@@ -758,13 +753,13 @@ export class AbsenceService {
 
   #selectChild(children: VerifiedChild[], supplied: string): VerifiedChild {
     if (typeof supplied !== "string" || !REFERENCE_PATTERN.test(supplied)) {
-      throw new AbsenceServiceError("malformed", "The child reference is not a valid opaque reference.");
+      throw new AbsenceServiceError("malformed", "Die Referenz für das Kind ist ungültig.");
     }
     const match = children.find((entry) => entry.ref === supplied);
     if (!match) {
       throw new AbsenceServiceError(
         "not-visible",
-        "The referenced child is no longer visible in this parent profile.",
+        "Das angegebene Kind ist in diesem Elternprofil nicht mehr sichtbar.",
       );
     }
     return match;
@@ -852,7 +847,7 @@ export class AbsenceService {
     if (!this.#verifiedChildren(accountId, profile).some((entry) => entry.ref === selected.ref)) {
       throw new AbsenceServiceError(
         "profile-changed",
-        "The selected child is no longer visible or reportable in this parent profile.",
+        "Das ausgewählte Kind ist in diesem Elternprofil nicht mehr sichtbar oder kann nicht abgemeldet werden.",
       );
     }
 
@@ -1024,7 +1019,7 @@ function proposalEffect(proposal: ApprovalProposal): AbsenceEffect {
     typeof effect.endDate !== "string" ||
     (effect.reason !== "illness" && effect.reason !== "vacation" && effect.reason !== "other")
   ) {
-    throw new AbsenceServiceError("effect-changed", "The stored effect is not a valid absence effect.");
+    throw new AbsenceServiceError("effect-changed", "Die gespeicherte Abwesenheitsmeldung ist ungültig.");
   }
   return effect as AbsenceEffect;
 }
@@ -1034,9 +1029,12 @@ function grundOf(reason: AbsenceReason): 1 | 2 | 3 {
 }
 
 function summaryText(selected: VerifiedChild, from: string, to: string, reason: AbsenceReason): string {
-  const child = selected.label ?? "the child";
+  const child = selected.label ?? "das Kind";
   const facility = selected.facilityName === null ? "" : ` (${selected.facilityName})`;
-  return `Absence for ${child}${facility} from ${from} to ${to} (${REASON_LABELS[reason] ?? "unknown"})`;
+  const start = germanFullDate(from) ?? from;
+  const end = germanFullDate(to) ?? to;
+  const period = from === to ? `am ${start}` : `vom ${start} bis ${end}`;
+  return `Abwesenheit für ${child}${facility} ${period} (${REASON_LABELS[reason]})`;
 }
 
 /** The current local day in Europe/Berlin as `YYYY-MM-DD`. */
@@ -1051,7 +1049,7 @@ function localToday(nowMs: number): string {
   const month = parts.find((part) => part.type === "month")?.value;
   const day = parts.find((part) => part.type === "day")?.value;
   if (!year || !month || !day) {
-    throw new AbsenceServiceError("malformed", "The local date could not be resolved in Europe/Berlin.");
+    throw new AbsenceServiceError("malformed", "Das aktuelle Datum für Deutschland konnte nicht ermittelt werden.");
   }
   return `${year}-${month}-${day}`;
 }
@@ -1067,14 +1065,14 @@ function strictDay(value: string): string | null {
 function normalizeOptionalText(value: unknown, field: string, maxChars: number): string | null {
   if (value === undefined) return null;
   if (typeof value !== "string") {
-    throw new AbsenceServiceError("malformed", `The field "${field}" must be a string.`);
+    throw new AbsenceServiceError("malformed", `Das Feld „${field}“ muss Text enthalten.`);
   }
   const trimmed = value.trim();
   if (!trimmed) {
-    throw new AbsenceServiceError("malformed", `The field "${field}" must not be empty when given.`);
+    throw new AbsenceServiceError("malformed", `Wenn du „${field}“ angibst, muss das Feld Text enthalten.`);
   }
   if (trimmed.length > maxChars) {
-    throw new AbsenceServiceError("malformed", `The field "${field}" is limited to ${maxChars} characters.`);
+    throw new AbsenceServiceError("malformed", `Das Feld „${field}“ darf höchstens ${maxChars} Zeichen enthalten.`);
   }
   return trimmed;
 }

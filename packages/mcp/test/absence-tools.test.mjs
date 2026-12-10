@@ -229,12 +229,13 @@ test("the absence card sends only the displayed report after a decision", async 
   const card = await client.callTool({ name: "kita_report_absence", arguments: {
     from: FROM, to: TO, reason: "other", reason_text: "Familientermin",
   } });
-  assert.match(card.structuredContent.message, /Familientermin/);
+  assert.match(card._meta["kitaplus/action-card"].message, /Familientermin/);
   assert.equal(h.state.saves.length, 0);
   const answer = await client.callTool({ name: "kita_decide_action_card", arguments: {
     token: card._meta["kitaplus/action-card"].token, decision: "confirm",
   } });
   assert.equal(answer.structuredContent.status, "submitted");
+  assert.match(answer.structuredContent.summary, /^Abwesenheit gemeldet\. .*Mila.*Sonstiges/);
   assert.equal(h.state.saves.length, 1);
 });
 
@@ -532,7 +533,7 @@ test("a proven missing meal module prepares while unclear or active evidence ref
     }),
   );
   assert.equal(unclearFailure.code, "upstream_unavailable");
-  assert.match(unclearFailure.message, /meal/i);
+  assert.match(unclearFailure.message, /Essensbuchungen/i);
 
   // An active booking is a proven business conflict the parent app must
   // resolve, never a missing module: it gets the business-conflict code.
@@ -545,7 +546,7 @@ test("a proven missing meal module prepares while unclear or active evidence ref
     }),
   );
   assert.equal(bookedFailure.code, "business_conflict");
-  assert.match(bookedFailure.action, /parent app/);
+  assert.match(bookedFailure.action, /Eltern-App/);
 });
 
 // ---------------------------------------------------------------------------

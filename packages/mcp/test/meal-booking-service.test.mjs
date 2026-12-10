@@ -333,7 +333,7 @@ test("a confirmed absence for the same child and day rejects the meal proposal a
 
   const result = await h.service.submitMealBooking({ actionRef: mealResult.actionRef, accountId: ACCOUNT });
   assert.equal(result.kind, "rejected");
-  assert.match(result.summary, /newer overlapping confirmed/);
+  assert.match(result.summary, /neuerer bestätigter Auftrag/);
   assert.equal(h.calls.send, 0);
   assert.equal(h.ledger.get(mealResult.actionRef).status, "rejected");
 });
@@ -429,7 +429,7 @@ test("submit rechecks freshly and reports a just-appeared active booking", async
   active = true;
   const submit = await h.service.submitMealBooking({ actionRef: prepared.actionRef, accountId: ACCOUNT });
   assert.equal(submit.kind, "already-booked");
-  assert.match(submit.summary, /already booked; nothing was sent/);
+  assert.match(submit.summary, /Bereits gebucht\..*Es wurde nichts gesendet/);
   assert.equal(h.calls.send, 0);
 });
 
@@ -551,7 +551,7 @@ test("an approved booking sends once and is confirmed by a matched readback", as
   h.ledger.decide(result.actionRef, "approve");
   const submit = await h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT });
   assert.equal(submit.kind, "submitted");
-  assert.match(submit.summary, /is confirmed\./);
+  assert.match(submit.summary, /Buchung bestätigt\./);
   assert.equal(h.calls.send, 1);
   assert.equal(h.ledger.get(result.actionRef).status, "confirmed");
 });
@@ -563,7 +563,7 @@ test("a repeated submit of a confirmed booking delivers the stored state", async
   await h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT });
   const again = await h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT });
   assert.equal(again.kind, "submitted");
-  assert.match(again.summary, /already confirmed; nothing was sent again/);
+  assert.match(again.summary, /bereits bestätigt\. Es wurde nichts erneut gesendet/);
   assert.equal(h.calls.send, 1);
 });
 
@@ -574,7 +574,7 @@ test("a PIN handoff ends definitely unwritten and blocks a second submit", async
   const submit = await h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT });
   assert.equal(submit.kind, "parent-app-required");
   assert.equal(submit.requirement, "pin");
-  assert.match(submit.summary, /PIN confirmation in the parent app; nothing was sent/);
+  assert.match(submit.summary, /PIN in der KitaPlus-Eltern-App\. Es wurde nichts gesendet/);
   assert.equal(h.ledger.get(result.actionRef).status, "rejected");
   await assert.rejects(
     () => h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT }),
@@ -589,7 +589,7 @@ test("a definite send rejection stays definite; the deadline surfaces here", asy
   h.ledger.decide(result.actionRef, "approve");
   const submit = await h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT });
   assert.equal(submit.kind, "rejected");
-  assert.match(submit.summary, /rejected by KitaPlus; nothing is pending/);
+  assert.match(submit.summary, /KitaPlus hat die Buchung abgelehnt/);
   assert.equal(h.ledger.get(result.actionRef).status, "rejected");
 });
 
@@ -621,7 +621,7 @@ test("an unproven readback keeps the outcome uncertain", async (t) => {
   h.ledger.decide(result.actionRef, "approve");
   const submit = await h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT });
   assert.equal(submit.kind, "uncertain");
-  assert.match(submit.summary, /readback does not prove it/);
+  assert.match(submit.summary, /Der Buchungsstatus ist noch unklar/);
   assert.equal(h.ledger.get(result.actionRef).status, "uncertain");
 });
 
@@ -685,7 +685,7 @@ test("a changed label with identical ids after approval is refused with zero sen
     (error) => {
       assert.ok(error instanceof MealBookingServiceError);
       assert.equal(error.reason, "effect-changed");
-      assert.match(error.message, /prepare the booking again/i);
+      assert.match(error.message, /bereite (die Buchung|sie) neu vor/i);
       return true;
     },
   );
@@ -753,7 +753,7 @@ test("an already confirmed record without the new facts stays replayable", async
   h.spec.forceBooked = true;
   const replay = await h.service.submitMealBooking({ actionRef: result.actionRef, accountId: ACCOUNT });
   assert.equal(replay.kind, "submitted");
-  assert.match(replay.summary, /already confirmed; nothing was sent again/);
+  assert.match(replay.summary, /bereits bestätigt\. Es wurde nichts erneut gesendet/);
   assert.equal(h.calls.send, 0);
 });
 
@@ -772,7 +772,7 @@ test("a price or offer change since the proposal rejects the claim as stale", as
     (error) => {
       assert.ok(error instanceof MealBookingServiceError);
       assert.equal(error.reason, "effect-changed");
-      assert.match(error.message, /offer changed since the proposal/);
+      assert.match(error.message, /Angebot hat sich geändert/);
       return true;
     },
   );
@@ -790,7 +790,7 @@ test("a price or offer change since the proposal rejects the claim as stale", as
     () => h2.service.submitMealBooking({ actionRef: result2.actionRef, accountId: ACCOUNT }),
     (error) => {
       assert.ok(error instanceof MealBookingServiceError);
-      assert.match(error.message, /no longer offered|no meal offers/);
+      assert.match(error.message, /nicht mehr angeboten|kein Essen mehr angeboten/);
       return true;
     },
   );
@@ -1055,7 +1055,7 @@ test("an approved price change after the claim is refused by the fresh preview c
     (error) => {
       assert.ok(error instanceof MealBookingServiceError);
       assert.equal(error.reason, "effect-changed");
-      assert.match(error.message, /prepare the booking again/i);
+      assert.match(error.message, /bereite (die Buchung|sie) neu vor/i);
       return true;
     },
   );
@@ -1084,7 +1084,7 @@ test("the client's final changed-order refusal maps to effect-changed, not ident
       assert.ok(error instanceof MealBookingServiceError);
       assert.notEqual(error.reason, "identity-not-proven");
       assert.equal(error.reason, "effect-changed");
-      assert.match(error.message, /prepare the booking again/i);
+      assert.match(error.message, /bereite (die Buchung|sie) neu vor/i);
       return true;
     },
   );

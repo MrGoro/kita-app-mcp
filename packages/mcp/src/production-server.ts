@@ -36,7 +36,7 @@ import {
 import { KitaPlusError } from "kitaplus-client";
 import { createHash } from "node:crypto";
 import { ACTION_CARD_URI, type createActionCards } from "./action-card.js";
-import { renderOperationPreview, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
+import { ApprovalError, germanFullDate, renderOperationPreview, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
 import { z } from "zod/v4";
 import {
   MessageSnapshotChangedError,
@@ -153,7 +153,6 @@ export interface TrustedConfirmationServices {
    */
   codec: RequestStateCodec<Continuation>;
   cards?: ReturnType<typeof createActionCards>;
-  registerProbe?(server: McpServer): void;
 }
 
 export interface ProductionServerServices {
@@ -965,7 +964,7 @@ export function mapToolError(error: unknown, approval: "terminal" | "chat" = "te
       case "invalid-window":
       case "invalid-reason":
       case "overlap-parent-app":
-        return toolFailure("invalid_input", error.message, "Correct the input and call the tool again.");
+        return toolFailure("invalid_input", error.message, "Bitte prüfe die Eingabe und versuche es erneut.");
       case "not-visible":
       case "profile-changed":
       case "blocked":
@@ -975,21 +974,21 @@ export function mapToolError(error: unknown, approval: "terminal" | "chat" = "te
           "not_found",
           error.message,
           approval === "chat"
-            ? "Call kita_report_absence again and ask the parent to confirm the new preview in the chat."
-            : "Prepare the report again and have the parent approve the exact proposal locally with kitaplus-mcp approve in the same state directory; an unapproved proposal never sends.",
+            ? "Bereite die Meldung erneut vor und bestätige sie auf der Freigabekarte."
+            : "Bereite die Meldung neu vor und gib sie lokal mit kitaplus-mcp approve im selben Zustandsverzeichnis frei.",
         );
       case "ambiguous-profile":
         return toolFailure(
           "upstream_schema_changed",
           error.message,
-          "Retry once; if the profile keeps repeating the same child, report it.",
+          "Versuche es einmal erneut. Falls das Kind weiterhin mehrfach angezeigt wird, melde das Problem.",
         );
       case "coverage-unclear":
       case "meal-impact-unclear":
         return toolFailure(
           "upstream_unavailable",
           error.message,
-          "Retry the call later; unclear upstream evidence is never treated as a cleared window.",
+          "Versuche es später erneut oder prüfe den Zeitraum in der KitaPlus-Eltern-App.",
         );
       case "meal-cancellation-needed":
         // Proven business conflict: the booking exists and only the parent
@@ -997,19 +996,19 @@ export function mapToolError(error: unknown, approval: "terminal" | "chat" = "te
         return toolFailure(
           "business_conflict",
           error.message,
-          "Manage the meal-order cancellation in the KitaPlus parent app; this service never cancels meals.",
+          "Bestelle das Essen zuerst in der KitaPlus-Eltern-App ab.",
         );
       case "identity-not-proven":
         return toolFailure(
           "reauth_required",
           error.message,
-          "Ask the parent to log in to KitaPlus again locally, then prepare and submit again.",
+          "Melde dich lokal erneut bei KitaPlus an und bereite den Auftrag neu vor.",
         );
       case "effect-changed":
         return toolFailure(
           "invalid_input",
           error.message,
-          "The situation changed since the proposal; prepare the report again.",
+          "Die Angaben haben sich geändert. Bitte bereite die Meldung neu vor.",
         );
     }
   }
@@ -1023,18 +1022,18 @@ export function mapToolError(error: unknown, approval: "terminal" | "chat" = "te
     switch (error.reason) {
       case "malformed":
       case "invalid-date":
-        return toolFailure("invalid_input", error.message, "Correct the input and call the tool again.");
+        return toolFailure("invalid_input", error.message, "Bitte prüfe die Eingabe und versuche es erneut.");
       case "variant-unknown":
         return toolFailure(
           "invalid_input",
           error.message,
           approval === "chat"
-            ? "Call kita_book_meal again for the day without variant_ref to get the current choices."
-            : "Call kita_prepare_meal_booking again for the day and choose one of the variants it lists.",
+            ? "Rufe kita_book_meal für den Tag ohne variant_ref auf, um die aktuellen Varianten abzurufen."
+            : "Rufe kita_prepare_meal_booking erneut für den Tag auf und wähle eine der angezeigten Varianten.",
         );
       case "not-visible":
       case "profile-changed":
-        return toolFailure("not_found", error.message, "Refresh the child profile and retry.");
+        return toolFailure("not_found", error.message, "Lade das Profil des Kindes neu und versuche es erneut.");
       case "blocked":
         // A blocked proposal is never disclosed beyond its safe status: the
         // only way forward is a fresh preparation plus local human approval.
@@ -1042,48 +1041,48 @@ export function mapToolError(error: unknown, approval: "terminal" | "chat" = "te
           "not_found",
           error.message,
           approval === "chat"
-            ? "Call kita_book_meal again and ask the parent to confirm the new preview in the chat."
-            : "Prepare the booking again and have the parent approve the exact proposal locally with kitaplus-mcp approve in the same state directory; an unapproved proposal never sends.",
+            ? "Bereite die Buchung erneut vor und bestätige sie auf der Freigabekarte."
+            : "Bereite die Buchung neu vor und gib sie lokal mit kitaplus-mcp approve im selben Zustandsverzeichnis frei.",
         );
       case "ambiguous-profile":
         return toolFailure(
           "upstream_schema_changed",
           error.message,
-          "Retry once; if the profile keeps repeating the same child, report it.",
+          "Versuche es einmal erneut. Falls das Kind weiterhin mehrfach angezeigt wird, melde das Problem.",
         );
       case "absence-unclear":
       case "offer-unclear":
         return toolFailure(
           "upstream_unavailable",
           error.message,
-          "Retry the call later; unclear upstream evidence is never treated as a bookable day.",
+          "Versuche es später erneut oder prüfe den Tag in der KitaPlus-Eltern-App.",
         );
       case "child-not-bookable":
       case "no-offer":
         return toolFailure(
           "business_conflict",
           error.message,
-          "Check the meal offers of the child and the day in the KitaPlus parent app.",
+          "Prüfe das Essensangebot für das Kind und den Tag in der KitaPlus-Eltern-App.",
         );
       case "closed":
-        return toolFailure("business_conflict", error.message, "Exclude this date from meal orders.");
+        return toolFailure("business_conflict", error.message, "Überspringe diesen Tag bei der Essensbuchung.");
       case "absence-blocked":
         return toolFailure(
           "business_conflict",
           error.message,
-          "Manage the absence report in the KitaPlus parent app before any meal order for this day.",
+          "Kläre die Abwesenheit für diesen Tag zuerst in der KitaPlus-Eltern-App.",
         );
       case "identity-not-proven":
         return toolFailure(
           "reauth_required",
           error.message,
-          "Ask the parent to log in to KitaPlus again locally, then prepare and submit again.",
+          "Melde dich lokal erneut bei KitaPlus an und bereite den Auftrag neu vor.",
         );
       case "effect-changed":
         return toolFailure(
           "invalid_input",
           error.message,
-          "The situation changed since the proposal; prepare the booking again.",
+          "Die Angaben haben sich geändert. Bitte bereite die Buchung neu vor.",
         );
     }
   }
@@ -1326,7 +1325,7 @@ async function runNativeConfirmation<Prepared extends { kind: string; actionRef?
               "KitaPlus hat den Auftrag nicht eindeutig bestätigt. Bitte den Stand in der Eltern-App prüfen.",
           };
         } catch (error) {
-          const failure = mapToolError(error, "chat");
+          const failure = mapConfirmationError(error);
           return { status: "blocked", summary: failure.message };
         }
       });
@@ -1358,8 +1357,22 @@ async function runNativeConfirmation<Prepared extends { kind: string; actionRef?
     trust.ledger.decide(proposal.ref, "approve");
     return successResult(await operation.submit(proposal.ref, accountId));
   } catch (error) {
-    return failureResult(mapToolError(error, "chat"));
+    return failureResult(mapConfirmationError(error));
   }
+}
+
+function mapConfirmationError(error: unknown): ToolFailure {
+  const failure = mapToolError(error, "chat");
+  if (error instanceof AbsenceServiceError || error instanceof MealBookingServiceError) return failure;
+  if (error instanceof ApprovalError) return toolFailure(failure.code, error.message, null);
+  const messages: Partial<Record<ProductionToolErrorCode, string>> = {
+    invalid_input: "Die Angaben oder die Serverkonfiguration für den Auftrag sind ungültig.",
+    reauth_required: "Bitte melde dich erneut bei KitaPlus an.",
+    rate_limited: "KitaPlus verarbeitet gerade zu viele Anfragen. Bitte versuche es später erneut.",
+    upstream_schema_changed: "KitaPlus hat Daten in einem unerwarteten Format geliefert. Bitte prüfe den Stand in der KitaPlus-Eltern-App.",
+  };
+  return toolFailure(failure.code, messages[failure.code] ??
+    "Der Auftrag konnte nicht verarbeitet werden. Bitte prüfe den Stand in der KitaPlus-Eltern-App.", null);
 }
 
 const CARD_SUMMARIES: Record<string, string> = {
@@ -1392,6 +1405,7 @@ async function prepareMealDays(
   const choices: Record<string, unknown>[] = [];
   let total = 0n;
   for (const { date, variant_ref } of [...args.days].sort((a, b) => a.date.localeCompare(b.date))) {
+    const displayDate = germanFullDate(date) ?? date;
     try {
       const prepared = await booking.service.prepareMealBooking({
         date,
@@ -1404,7 +1418,7 @@ async function prepareMealDays(
         continue;
       }
       if (prepared.kind === "already-booked") {
-        skipped.push(`${date}: bereits gebucht`);
+        skipped.push(`${displayDate}: bereits gebucht`);
         continue;
       }
       const proposal = trust.ledger.get(prepared.actionRef);
@@ -1423,10 +1437,10 @@ async function prepareMealDays(
       lines.push(preview);
     } catch (error) {
       if (error instanceof MealBookingServiceError && (error.reason === "closed" || error.reason === "no-offer")) {
-        skipped.push(`${date}: ${error.reason === "closed" ? "Bestellung gesperrt" : "kein bestellbares Angebot"}`);
+        skipped.push(`${displayDate}: ${error.reason === "closed" ? "Bestellung gesperrt" : "kein bestellbares Angebot"}`);
       } else {
-        const failure = mapToolError(error, "chat");
-        return failureResult({ ...failure, message: `${date}: ${failure.message}` });
+        const failure = mapConfirmationError(error);
+        return failureResult({ ...failure, message: `${displayDate}: ${failure.message}` });
       }
     }
   }
@@ -1446,7 +1460,7 @@ async function prepareMealDays(
       }
       trust.ledger.decideMany(refs, decision === "confirm" ? "approve" : "deny");
     } catch (error) {
-      return { status: "blocked", summary: `Kein Tag wurde gesendet. ${mapToolError(error, "chat").message}` };
+      return { status: "blocked", summary: `Kein Tag wurde gesendet. ${mapConfirmationError(error).message}` };
     }
     if (decision === "decline") return { status: "decline", summary: "Auftrag abgelehnt." };
 
@@ -1462,7 +1476,7 @@ async function prepareMealDays(
         days.push({ date, ...projectSubmitMealBooking(submitted) });
         halted = submitted.kind !== "submitted" && submitted.kind !== "already-booked";
       } catch (error) {
-        days.push({ date, status: "blocked", summary: mapToolError(error, "chat").message });
+        days.push({ date, status: "blocked", summary: mapConfirmationError(error).message });
         halted = true;
       }
     }
@@ -1475,7 +1489,10 @@ async function prepareMealDays(
       status: halted ? "needs-review" : "completed",
       days,
       skipped,
-      summary: [...days.map(({ date, status }) => `${date}: ${labels[status] ?? status}`), ...skipped].join("\n"),
+      summary: [
+        ...days.map(({ date, status }) => `${germanFullDate(date) ?? date}: ${labels[status] ?? "Status unklar"}`),
+        ...skipped,
+      ].join("\n"),
     };
   });
 }
@@ -1493,7 +1510,6 @@ export function createProductionServer(version: string, services: ProductionServ
     { name: "kitaplus-mcp", version },
     trust ? { requestState: { verify: (state, ctx) => trust.codec.verify(state, ctx) } } : undefined,
   );
-  trust?.registerProbe?.(server);
   trust?.cards?.register(server);
   const actionCardMeta = trust?.cards ? { _meta: { ui: { resourceUri: ACTION_CARD_URI } } } : {};
 
@@ -1910,7 +1926,7 @@ export function createProductionServer(version: string, services: ProductionServ
         try {
           return await prepareMealDays({ ...trust, cards }, mealBooking, args);
         } catch (error) {
-          return failureResult(mapToolError(error, "chat"));
+          return failureResult(mapConfirmationError(error));
         }
       });
     }

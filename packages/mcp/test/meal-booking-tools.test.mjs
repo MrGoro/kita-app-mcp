@@ -11,6 +11,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { runInNewContext } from "node:vm";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
 import { createProductionServer } from "../dist/production-server.js";
 import {
@@ -371,6 +372,74 @@ test("native meal confirmation presents the verified offer and asks again after 
   assert.equal(prompts.length, 2);
 });
 
+test("the single-meal card shows a German result and keeps the pending state out of the chat", async (t) => {
+  const h = await harness(t);
+  const fixture = await nativeConfirmationFixture(t, h, { enableCards: true });
+  const { client } = await fixture.connect();
+  const { tools } = await client.listTools();
+  const bookingTool = tools.find(({ name }) => name === NATIVE_BOOK);
+  const uri = bookingTool._meta.ui.resourceUri;
+  const [resource] = (await client.readResource({ uri })).contents;
+  assert.equal(resource.mimeType, "text/html;profile=mcp-app");
+  const script = /<script>([\s\S]+)<\/script>/.exec(resource.text)?.[1];
+  assert.ok(script);
+
+  const result = await client.callTool({ name: bookingTool.name, arguments: { date: DAY } });
+  const { token, status } = result._meta["kitaplus/action-card"];
+  assert.equal(status, "awaiting-confirmation");
+  assert.match(result.content[0].text, /Freigabekarte/);
+  assert.equal(result.structuredContent, undefined);
+  assert.doesNotMatch(result.content[0].text, /awaiting-confirmation|Mila/);
+  assert.equal(result.content[0].text.includes(token), false);
+  assert.equal(h.state.sends.length, 0);
+  const decision = "confirm";
+  const outbound = [];
+  const elements = new Map();
+  const parent = { postMessage: (message) => outbound.push(JSON.parse(JSON.stringify(message))) };
+  const button = {
+    disabled: true,
+    dataset: { decision },
+    addEventListener(_type, listener) { this.click = listener; },
+  };
+  let receive;
+  runInNewContext(script, {
+    window: { parent, addEventListener: (_type, listener) => { receive = listener; } },
+    document: {
+      body: { offsetHeight: 160 },
+      documentElement: { clientWidth: 350 },
+      querySelectorAll: () => [button],
+      getElementById(id) {
+        if (!elements.has(id)) elements.set(id, {});
+        return elements.get(id);
+      },
+    },
+    ResizeObserver: class { observe() {} },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  const deliver = (data) => receive({ source: parent, data: { jsonrpc: "2.0", ...data } });
+  assert.equal(outbound[0].method, "ui/initialize");
+  deliver({ id: 1, result: {} });
+  assert.equal(outbound[1].method, "ui/notifications/initialized");
+  assert.equal(button.disabled, true);
+  deliver({ method: "ui/notifications/tool-result", params: result });
+  assert.match(elements.get("message").textContent, /Mila.*20\.01\.2027.*3,85 €/);
+  assert.equal(button.disabled, false);
+  button.click({ isTrusted: false });
+  assert.equal(outbound.filter(({ method }) => method === "tools/call").length, 0);
+  button.click({ isTrusted: true });
+  button.click({ isTrusted: true });
+  const [submission, duplicate] = outbound.filter(({ method }) => method === "tools/call");
+  assert.equal(duplicate, undefined);
+  assert.deepEqual(submission.params, { name: "kita_decide_action_card", arguments: { token, decision } });
+
+  const settled = await client.callTool(submission.params);
+  assert.equal(settled.structuredContent.status, "submitted");
+  deliver({ id: submission.id, result: settled });
+  assert.match(elements.get("status").textContent, /^Buchung bestätigt\. .*Mila.*20\.01\.2027.*3,85 €/);
+  assert.equal(h.state.sends.length, 1);
+});
+
 test("the production card approves exactly the displayed days and rejects a repeat", async (t) => {
   const h = await harness(t);
   const fixture = await nativeConfirmationFixture(t, h, { enableCards: true });
@@ -385,12 +454,13 @@ test("the production card approves exactly the displayed days and rejects a repe
   assert.equal((await decide(client, declined, "decline")).structuredContent.status, "decline");
   assert.equal(h.state.sends.length, 0);
   const card = await prepare();
-  assert.match(card.structuredContent.message, /20\.01\.2027[\s\S]*21\.01\.2027[\s\S]*Gesamt: 7,70 €/);
+  assert.match(card._meta["kitaplus/action-card"].message, /20\.01\.2027[\s\S]*21\.01\.2027[\s\S]*Gesamt: 7,70 €/);
   assert.equal((await decide(otherHost, card, "confirm")).isError, true);
   assert.equal(h.state.sends.length, 0);
   const results = await Promise.all([decide(client, card, "confirm"), decide(client, card, "confirm")]);
   const completed = results.find((item) => item.structuredContent.status === "completed");
   assert.deepEqual(completed?.structuredContent.days.map(({ date, status }) => [date, status]), [[DAY, "submitted"], [DAY2, "submitted"]]);
+  assert.equal(completed.structuredContent.summary, "20.01.2027: Buchung bestätigt\n21.01.2027: Buchung bestätigt");
   assert.equal(results.filter((item) => item.structuredContent.status === "expired-or-replayed").length, 1);
   assert.equal(h.state.sends.length, 2);
 });
@@ -429,12 +499,13 @@ test("the cancellation card shows the saved order and only sends on confirm", as
   const fixture = await nativeConfirmationFixture(t, h, { enableCards: true });
   const { client } = await fixture.connect();
   const card = await client.callTool({ name: "kita_cancel_meal", arguments: { date: DAY } });
-  assert.match(card.structuredContent.message, /abbestellen/);
+  assert.match(card._meta["kitaplus/action-card"].message, /abbestellen/);
   assert.equal(h.state.sends.length, 0);
   const answer = await client.callTool({ name: "kita_decide_action_card", arguments: {
     token: card._meta["kitaplus/action-card"].token, decision: "confirm",
   } });
   assert.equal(answer.structuredContent.status, "cancelled");
+  assert.match(answer.structuredContent.summary, /^Abbestellt\./);
   assert.equal(h.state.sends.length, 1);
 });
 
@@ -725,7 +796,7 @@ test("prepare previews the proven effect and only the operator-approved proposal
   });
   assert.equal(replay.isError, undefined);
   assert.equal(replay.structuredContent.status, "submitted");
-  assert.match(replay.structuredContent.summary, /already confirmed/);
+  assert.match(replay.structuredContent.summary, /bereits bestätigt/);
   assert.equal(state.sends.length, 1);
 });
 
@@ -865,7 +936,7 @@ test("an overlapping absence, a day without offers and unclear states refuse saf
     await blockedClient.callTool({ name: "kita_prepare_meal_booking", arguments: { date: DAY } }),
   );
   assert.equal(blockedFailure.code, "business_conflict");
-  assert.match(blockedFailure.action, /parent app/);
+  assert.match(blockedFailure.action, /Eltern-App/);
   assert.equal(blocked.state.sends.length, 0);
 
   const noOffer = await harness(t, { mealMode: "no-offer" });

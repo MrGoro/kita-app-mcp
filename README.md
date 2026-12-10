@@ -78,7 +78,7 @@ node packages/mcp/dist/cli.js approve --ref <action_ref aus prepare>
 
 `approve` verlangt ein echtes Terminal (stdin **und** stdout sind TTY) und denselben privaten Zustandsordner wie der sendende Dienst – im Container denselben Volume (siehe [Docker-Betrieb](docs/docker-betrieb.md)). Nur die explizite Antwort `Ja` gibt frei; `Nein` lehnt ab; alles andere lässt den Auftrag offen. Der vollständige Ablauf, die Regel bei unklarem Ausgang (kein Wiederholen, Übergabe an die Eltern-App) und die Security-Grenzen stehen im [Tool-Vertrag](docs/tool-schnittstelle.md) und in der [Freigabegrenze F2](docs/freigabe-f2.md).
 
-Für die Freigabe direkt im Chat gibt es den separaten HTTP-Endpunkt `/mcp/confirmation`. Er verwendet ein MCP-Formular und einen eigenen, nur dem vertrauenswürdigen Host zugänglichen Schlüssel. [Chat-Zugang konfigurieren](docs/mcp-betrieb.md#native-chat-freigabe)
+Für die Freigabe direkt im Chat gibt es den separaten HTTP-Endpunkt `/mcp/confirmation`. Er verwendet eine MCP-Apps-Karte und einen eigenen, nur dem vertrauenswürdigen Host zugänglichen Schlüssel. [Chat-Zugang konfigurieren](docs/mcp-betrieb.md#native-chat-freigabe)
 
 ## Synthetischen MCP-Dienst starten
 

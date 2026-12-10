@@ -42,7 +42,7 @@ import type {
   MealType,
   MealVariant,
 } from "kitaplus-client";
-import { ApprovalError, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
+import { ApprovalError, germanFullDate, priceDisplay, type ApprovalLedger, type ApprovalProposal } from "./approvals.js";
 import { childLedgerReference, deriveChildReferenceKey } from "./absence-service.js";
 import { deriveMealReferenceKey, mealReadChildReference } from "./meal-reference-keys.js";
 
@@ -310,7 +310,7 @@ export class MealBookingService {
       if (bookable.length === 0) {
         throw new MealBookingServiceError(
           "not-visible",
-          "No child with an active meal module is visible in this parent profile.",
+          "Für dieses Elternprofil ist kein Kind mit aktiver Essensbestellung sichtbar.",
         );
       }
       if (bookable.length > 1) {
@@ -331,7 +331,7 @@ export class MealBookingService {
       if (!selected.bookable) {
         throw new MealBookingServiceError(
           "child-not-bookable",
-          "The referenced child has no active meal module; no meal can be booked for it.",
+          "Für das ausgewählte Kind ist die Essensbestellung nicht aktiv.",
         );
       }
     }
@@ -340,13 +340,13 @@ export class MealBookingService {
     if (absence === "blocked") {
       throw new MealBookingServiceError(
         "absence-blocked",
-        "An absence report already covers this day; manage the absence in the parent app before any meal order.",
+        "Für diesen Tag ist bereits eine Abwesenheit gemeldet. Bitte kläre sie vor der Buchung in der KitaPlus-Eltern-App.",
       );
     }
     if (absence === "unclear") {
       throw new MealBookingServiceError(
         "absence-unclear",
-        "An absence report for this child cannot be verified; the meal booking is blocked.",
+        "Die Abwesenheit für dieses Kind lässt sich nicht prüfen. Eine Buchung ist derzeit nicht möglich.",
       );
     }
 
@@ -354,14 +354,14 @@ export class MealBookingService {
     if (scan.kind === "unclear") {
       throw new MealBookingServiceError(
         "offer-unclear",
-        "The offers or booking states of the day cannot be verified; the booking is blocked.",
+        "Das Angebot oder der Buchungsstatus für diesen Tag ist unklar. Eine Buchung ist derzeit nicht möglich.",
       );
     }
     if (scan.kind === "no-offer") {
-      throw new MealBookingServiceError("no-offer", "The day carries no meal offers.");
+      throw new MealBookingServiceError("no-offer", "Für diesen Tag gibt es kein Essensangebot.");
     }
     if (scan.kind === "closed") {
-      throw new MealBookingServiceError("closed", "KitaPlus marks this day as closed for meal orders.");
+      throw new MealBookingServiceError("closed", "KitaPlus hat die Essensbestellung für diesen Tag gesperrt.");
     }
     if (scan.active.length === 1) {
       const active = scan.active[0] as { mealType: MealType; variant: MealVariant };
@@ -378,17 +378,17 @@ export class MealBookingService {
     if (scan.active.length > 1) {
       throw new MealBookingServiceError(
         "offer-unclear",
-        "The day reports more than one active meal booking; the situation is contradictory.",
+        "KitaPlus meldet für diesen Tag mehrere aktive Buchungen. Der Buchungsstatus ist unklar.",
       );
     }
     if (scan.offers.length === 0) {
       if (scan.unknownEligibility) {
         throw new MealBookingServiceError(
           "offer-unclear",
-          "The eligibility of the day's variants is not explicitly stated; the booking is blocked.",
+          "KitaPlus meldet nicht eindeutig, welche Varianten an diesem Tag bestellbar sind.",
         );
       }
-      throw new MealBookingServiceError("no-offer", "No variant of the day is explicitly orderable.");
+      throw new MealBookingServiceError("no-offer", "Für diesen Tag ist keine Variante als bestellbar ausgewiesen.");
     }
 
     const offer = this.#selectOffer(accountId, selected, date, scan.offers, request.variantRef);
@@ -430,7 +430,7 @@ export class MealBookingService {
     ) {
       throw new MealBookingServiceError(
         "effect-changed",
-        "The verified order preview does not belong to the chosen account, child, day or offer; prepare the booking again.",
+        "Die Vorschau passt nicht zur gewählten Buchung. Bitte bereite die Buchung neu vor.",
       );
     }
 
@@ -513,7 +513,7 @@ export class MealBookingService {
 
   async submitMealBooking(request: SubmitMealBookingRequest): Promise<SubmitMealBookingResult> {
     if (!Number.isInteger(request.accountId) || request.accountId <= 0) {
-      throw new MealBookingServiceError("malformed", "accountId must be a positive integer.");
+      throw new MealBookingServiceError("malformed", "Die Kontokennung ist ungültig.");
     }
 
     // The authenticated account and the claimed account must be the same one;
@@ -522,7 +522,7 @@ export class MealBookingService {
     if (account.id !== request.accountId) {
       throw new MealBookingServiceError(
         "identity-not-proven",
-        "The authenticated account does not match the submitting account; nothing was sent.",
+        "Das angemeldete KitaPlus-Konto passt nicht zum Auftrag. Es wurde nichts gesendet.",
       );
     }
 
@@ -564,7 +564,7 @@ export class MealBookingService {
         return {
           kind: "blocked",
           reason: "already-claimed",
-          summary: "This proposal is already claimed for sending; no second submission was attempted.",
+          summary: "Der Auftrag wird bereits verarbeitet. Er wurde nicht erneut gesendet.",
         };
       }
       // Unreachable for non-approved rows; answer conservatively without sending.
@@ -579,7 +579,7 @@ export class MealBookingService {
     if (effect.priorBookingId === undefined) {
       throw new MealBookingServiceError(
         "effect-changed",
-        "The stored proposal lacks the verified preflight facts; prepare the booking again.",
+        "Für diesen Auftrag fehlen geprüfte Angaben. Bitte bereite die Buchung neu vor.",
       );
     }
 
@@ -606,7 +606,7 @@ export class MealBookingService {
       return {
         kind: "blocked",
         reason: "already-claimed",
-        summary: "This proposal is already claimed for sending; no second submission was attempted.",
+        summary: "Der Auftrag wird bereits verarbeitet. Er wurde nicht erneut gesendet.",
       };
     }
 
@@ -619,7 +619,7 @@ export class MealBookingService {
       return {
         kind: "rejected",
         summary:
-          "A newer overlapping confirmed order for this child already exists; this proposal is stale and nothing was sent.",
+          "Für dieses Kind liegt bereits ein neuerer bestätigter Auftrag für denselben Tag vor. Dieser Auftrag wurde nicht gesendet.",
       };
     }
 
@@ -633,13 +633,13 @@ export class MealBookingService {
       if (absence === "blocked") {
         throw new MealBookingServiceError(
           "absence-blocked",
-          "An absence report appeared for this day; the order is blocked and nothing was sent.",
+          "Für diesen Tag ist inzwischen eine Abwesenheit gemeldet. Es wurde nichts gesendet.",
         );
       }
       if (absence === "unclear") {
         throw new MealBookingServiceError(
           "absence-unclear",
-          "The absence situation became unverifiable; the order is blocked and nothing was sent.",
+          "Die Abwesenheit für diesen Tag lässt sich nicht mehr prüfen. Es wurde nichts gesendet.",
         );
       }
     } catch (error) {
@@ -801,7 +801,7 @@ export class MealBookingService {
     if (before.id !== account.id) {
       throw new MealBookingServiceError(
         "profile-changed",
-        "The parent profile changed while the meal data was read.",
+        "Das Elternprofil hat sich beim Laden der Essensdaten geändert.",
       );
     }
     return { accountId: account.id, profile };
@@ -838,7 +838,7 @@ export class MealBookingService {
       if (refs.has(ledgerRef)) {
         throw new MealBookingServiceError(
           "ambiguous-profile",
-          "KitaPlus reported the same child more than once; the child data is ambiguous.",
+          "KitaPlus meldet dasselbe Kind mehrfach. Die Zuordnung ist unklar.",
         );
       }
       refs.add(ledgerRef);
@@ -873,7 +873,7 @@ export class MealBookingService {
     if (!match) {
       throw new MealBookingServiceError(
         "not-visible",
-        "The referenced child is no longer visible in this parent profile.",
+        "Das angegebene Kind ist in diesem Elternprofil nicht mehr sichtbar.",
       );
     }
     return match;
@@ -904,7 +904,7 @@ export class MealBookingService {
     if (typeof supplied !== "string" || !REFERENCE_PATTERN.test(supplied)) {
       throw new MealBookingServiceError(
         "malformed",
-        `The ${kind} reference is not a valid opaque reference.`,
+        `Die Referenz für ${kind === "child" ? "das Kind" : "die Variante"} ist ungültig.`,
       );
     }
   }
@@ -1003,7 +1003,7 @@ export class MealBookingService {
     if (!match) {
       throw new MealBookingServiceError(
         "variant-unknown",
-        "The referenced variant is no longer offered or not explicitly orderable; prepare the booking again.",
+        "Die gewählte Variante wird nicht mehr angeboten oder ist nicht eindeutig bestellbar. Bitte bereite die Buchung neu vor.",
       );
     }
     return match;
@@ -1030,7 +1030,7 @@ export class MealBookingService {
     if (!selected) {
       throw new MealBookingServiceError(
         "profile-changed",
-        "The selected child is no longer visible or bookable in this parent profile.",
+        "Das ausgewählte Kind ist in diesem Elternprofil nicht mehr sichtbar oder kann kein Essen bestellen.",
       );
     }
     if (
@@ -1040,49 +1040,49 @@ export class MealBookingService {
     ) {
       throw new MealBookingServiceError(
         "effect-changed",
-        "The stored effect no longer matches the current situation; prepare the booking again.",
+        "Die Angaben in der Vorschau stimmen nicht mehr. Bitte bereite die Buchung neu vor.",
       );
     }
     const absence = await this.#absenceConflict(effect.childId, effect.date);
     if (absence === "blocked") {
       throw new MealBookingServiceError(
         "absence-blocked",
-        "An absence report now covers this day; prepare the booking again after managing the absence.",
+        "Für diesen Tag ist inzwischen eine Abwesenheit gemeldet. Kläre sie zuerst in der KitaPlus-Eltern-App.",
       );
     }
     if (absence === "unclear") {
       throw new MealBookingServiceError(
         "absence-unclear",
-        "The absence situation changed since the proposal; prepare the booking again.",
+        "Die Angaben zur Abwesenheit haben sich geändert. Bitte bereite die Buchung neu vor.",
       );
     }
     const scan = await this.#scanDay(selected, effect.date);
     if (scan.kind === "unclear") {
       throw new MealBookingServiceError(
         "offer-unclear",
-        "The offers of the day changed in an unverifiable way; prepare the booking again.",
+        "Das Essensangebot für diesen Tag hat sich geändert und lässt sich nicht eindeutig prüfen. Bitte bereite die Buchung neu vor.",
       );
     }
     if (scan.kind === "no-offer") {
-      throw new MealBookingServiceError("no-offer", "The day no longer carries meal offers; prepare the booking again.");
+      throw new MealBookingServiceError("no-offer", "Für diesen Tag wird kein Essen mehr angeboten. Bitte bereite die Buchung neu vor.");
     }
     if (scan.kind === "closed") {
-      throw new MealBookingServiceError("closed", "KitaPlus now marks this day as closed for meal orders.");
+      throw new MealBookingServiceError("closed", "KitaPlus hat die Essensbestellung für diesen Tag inzwischen gesperrt.");
     }
     if (scan.active.length === 1) {
-      return { kind: "already-booked", summary: `${summaryText(selected, effect)} is already booked; nothing was sent.` };
+      return { kind: "already-booked", summary: `Bereits gebucht. ${summaryText(selected, effect)}. Es wurde nichts gesendet.` };
     }
     if (scan.active.length > 1) {
       throw new MealBookingServiceError(
         "offer-unclear",
-        "The day now reports more than one active meal booking; prepare the booking again.",
+        "KitaPlus meldet für diesen Tag inzwischen mehrere aktive Buchungen. Bitte prüfe den Stand in der KitaPlus-Eltern-App.",
       );
     }
     const offer = scan.offers.find((entry) => entry.variantId === effect.variantId);
     if (!offer) {
       throw new MealBookingServiceError(
         "variant-unknown",
-        "The approved variant is no longer offered or not explicitly orderable; prepare the booking again.",
+        "Die bestätigte Variante wird nicht mehr angeboten oder ist nicht eindeutig bestellbar. Bitte bereite die Buchung neu vor.",
       );
     }
     const evidence = offer.variant.bookingState === "booked" ? "cancelled-prior" : "first";
@@ -1091,7 +1091,7 @@ export class MealBookingService {
         (effect.facilityName !== undefined && effect.facilityName !== selected.facilityName)) {
       throw new MealBookingServiceError(
         "effect-changed",
-        "The offer changed since the proposal; prepare the booking again.",
+        "Das Angebot hat sich geändert. Bitte bereite die Buchung neu vor.",
       );
     }
     return { kind: "clear", selected, basis: this.#basisHash(accountId, selected, effect) };
@@ -1156,7 +1156,7 @@ export class MealBookingService {
       this.#ledger.finalize(proposal.ref, "rejected");
       throw new MealBookingServiceError(
         "effect-changed",
-        "The fresh order preview no longer matches the approved booking; prepare the booking again. Nothing was sent.",
+        "Die aktuelle Vorschau weicht von der bestätigten Buchung ab. Bitte bereite die Buchung neu vor. Es wurde nichts gesendet.",
       );
     }
 
@@ -1171,7 +1171,7 @@ export class MealBookingService {
         this.#ledger.finalize(proposal.ref, "rejected");
         throw new MealBookingServiceError(
           "effect-changed",
-          "The order changed since the verified preview; prepare the booking again. Nothing was sent.",
+          "Die Buchung hat sich seit der Vorschau geändert. Bitte bereite sie neu vor. Es wurde nichts gesendet.",
         );
       }
       if (error instanceof InvalidInputError || error instanceof ReauthRequiredError) {
@@ -1179,7 +1179,7 @@ export class MealBookingService {
         this.#ledger.finalize(proposal.ref, "rejected");
         throw new MealBookingServiceError(
           "identity-not-proven",
-          "The account identity was not proven with the sending bearer; nothing was sent.",
+          "Das KitaPlus-Konto konnte beim Senden nicht verifiziert werden. Es wurde nichts gesendet.",
         );
       }
       // Transport failure, timeout, 429, 5xx, maintenance, an unrecognized
@@ -1188,7 +1188,7 @@ export class MealBookingService {
       this.#ledger.finalize(proposal.ref, "uncertain");
       return {
         kind: "uncertain",
-        summary: `${summary} has an unknown outcome; the booking stays blocked. Check the current state in the parent app before any new order.`,
+        summary: `Der Ausgang ist unklar. Prüfe vor einem neuen Auftrag den Stand in der KitaPlus-Eltern-App. ${summary}.`,
       };
     }
 
@@ -1196,7 +1196,7 @@ export class MealBookingService {
       // The only typed channel a blocked deadline or a changed eligibility can
       // take: a definite refusal before anything is pending.
       this.#ledger.finalize(proposal.ref, "rejected");
-      return { kind: "rejected", summary: `${summary} was rejected by KitaPlus; nothing is pending.` };
+      return { kind: "rejected", summary: `KitaPlus hat die Buchung abgelehnt. ${summary}.` };
     }
     if (result.outcome === "pin-needed") {
       // Documented handoff: definitely unwritten, so the proposal ends and the
@@ -1205,7 +1205,7 @@ export class MealBookingService {
       return {
         kind: "parent-app-required",
         requirement: "pin",
-        summary: `${summary} needs a PIN confirmation in the parent app; nothing was sent.`,
+        summary: `Bitte bestätige die Buchung mit deiner PIN in der KitaPlus-Eltern-App. Es wurde nichts gesendet. ${summary}.`,
       };
     }
 
@@ -1230,11 +1230,11 @@ export class MealBookingService {
       this.#ledger.finalize(proposal.ref, "uncertain");
       return {
         kind: "uncertain",
-        summary: `${summary} was accepted but the readback does not prove it; the booking stays blocked. Check the current state in the parent app.`,
+        summary: `KitaPlus hat den Auftrag angenommen. Der Buchungsstatus ist noch unklar. Bitte prüfe ihn in der KitaPlus-Eltern-App. ${summary}.`,
       };
     }
     this.#ledger.finalize(proposal.ref, "confirmed");
-    return { kind: "submitted", summary: `${summary} is confirmed.` };
+    return { kind: "submitted", summary: `Buchung bestätigt. ${summary}.` };
   }
 
   /**
@@ -1248,7 +1248,7 @@ export class MealBookingService {
   ): Promise<SubmitMealBookingResult> {
     const children = this.#verifiedChildren(accountId, await this.#client.getFacilitiesAndChildren());
     const selected = children.find((entry) => entry.ledgerRef === proposal.childRef);
-    const summary = selected ? summaryText(selected, effect) : `The meal booking for ${effect.date}`;
+    const summary = selected ? summaryText(selected, effect) : `Essen am ${germanFullDate(effect.date) ?? effect.date}`;
     let confirmed = false;
     try {
       if (selected) {
@@ -1269,10 +1269,10 @@ export class MealBookingService {
     if (!confirmed) {
       return {
         kind: "uncertain",
-        summary: `${summary} was confirmed earlier but the booking cannot be re-verified; check the current state in the parent app.`,
+        summary: `Die Buchung war bereits bestätigt. Der aktuelle Stand ließ sich nicht erneut prüfen. Bitte prüfe ihn in der KitaPlus-Eltern-App. ${summary}.`,
       };
     }
-    return { kind: "submitted", summary: `${summary} is already confirmed; nothing was sent again.` };
+    return { kind: "submitted", summary: `Die Buchung ist bereits bestätigt. Es wurde nichts erneut gesendet. ${summary}.` };
   }
 
   /**
@@ -1333,16 +1333,16 @@ export class MealBookingService {
   /** Strict single local day: a real `YYYY-MM-DD`, today or later. */
   #strictDate(value: string): string {
     if (typeof value !== "string" || !DATE_PATTERN.test(value)) {
-      throw new MealBookingServiceError("malformed", "The date must be a calendar day as YYYY-MM-DD.");
+      throw new MealBookingServiceError("malformed", "Gib ein Datum im Format JJJJ-MM-TT an.");
     }
     const day = strictDay(value);
     if (day === null) {
-      throw new MealBookingServiceError("malformed", "The date is not an existing calendar day.");
+      throw new MealBookingServiceError("malformed", "Das angegebene Datum ist ungültig.");
     }
     if (day < localToday(this.#now())) {
       throw new MealBookingServiceError(
         "invalid-date",
-        "The booking day is in the past; book today or a later day.",
+        "Eine Buchung ist nur für heute oder einen späteren Tag möglich.",
       );
     }
     return day;
@@ -1396,7 +1396,7 @@ function mealBookingEffect(proposal: ApprovalProposal): MealBookingEffect {
       effect.priorBookingId !== null &&
       !Number.isInteger(effect.priorBookingId))
   ) {
-    throw new MealBookingServiceError("effect-changed", "The stored effect is not a valid meal-booking effect.");
+    throw new MealBookingServiceError("effect-changed", "Die gespeicherten Angaben zur Essensbuchung sind ungültig.");
   }
   return effect as MealBookingEffect;
 }
@@ -1422,10 +1422,12 @@ function cancellationEffect(proposal: ApprovalProposal): MealCancellationEffect 
 }
 
 function summaryText(selected: MealBookingChild, effect: MealBookingEffect): string {
-  const child = selected.label ?? "the child";
+  const child = selected.label ?? "das Kind";
   const facility = selected.facilityName === null ? "" : ` (${selected.facilityName})`;
-  const variant = effect.variantName ?? "the offered variant";
-  return `Meal booking for ${child}${facility} on ${effect.date} (${variant}, ${effect.price})`;
+  const meal = effect.variantName ?? effect.mealTypeName ?? "Essen";
+  const date = germanFullDate(effect.date) ?? effect.date;
+  const price = priceDisplay(effect.price);
+  return `${meal} für ${child}${facility} am ${date}${price === null ? "" : `, ${price}`}`;
 }
 
 /** The current local day in Europe/Berlin as `YYYY-MM-DD`. */
@@ -1440,7 +1442,7 @@ function localToday(nowMs: number): string {
   const month = parts.find((part) => part.type === "month")?.value;
   const day = parts.find((part) => part.type === "day")?.value;
   if (!year || !month || !day) {
-    throw new MealBookingServiceError("malformed", "The local date could not be resolved in Europe/Berlin.");
+    throw new MealBookingServiceError("malformed", "Das aktuelle Datum für Deutschland konnte nicht ermittelt werden.");
   }
   return `${year}-${month}-${day}`;
 }
