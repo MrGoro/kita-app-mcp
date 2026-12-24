@@ -13,9 +13,10 @@ import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 
 const execFileAsync = promisify(execFile);
 const root = fileURLToPath(new URL("..", import.meta.url));
-const fixtureDirectory = join(root, "packages", "mcp", "fixtures");
-const cliPath = join(root, "packages", "mcp", "dist", "cli.js");
-const httpModulePath = join(root, "packages", "mcp", "dist", "fixture-http.js");
+const mcpPackage = process.env.KITAPLUS_VERIFY_MCP_PACKAGE_DIR ?? join(root, "packages", "mcp");
+const fixtureDirectory = join(mcpPackage, "fixtures");
+const cliPath = join(mcpPackage, "dist", "cli.js");
+const httpModulePath = join(mcpPackage, "dist", "fixture-http.js");
 const tunnelLimitBytes = 10 * 1024 * 1024;
 
 const formats = {
@@ -259,7 +260,7 @@ async function makeLargePdf(targetDirectory, copies) {
 async function verifyLarge(copies) {
   const temporaryRoot = await mkdtemp(join(tmpdir(), "kitaplus-original-large-"));
   try {
-    await cp(join(root, "packages", "mcp"), join(temporaryRoot, "mcp"), { recursive: true });
+    await cp(mcpPackage, join(temporaryRoot, "mcp"), { recursive: true });
     await symlink(join(root, "node_modules"), join(temporaryRoot, "node_modules"), "dir");
     await makeLargePdf(join(temporaryRoot, "mcp", "fixtures"), copies);
 

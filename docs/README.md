@@ -9,6 +9,7 @@ Mit KitaPlus MCP kannst du dein eigenes KitaPlus-Elternkonto mit einem MCP-fähi
 | meinen KI-Assistenten verbinden | [MCP-Clients, ChatGPT und Secure MCP Tunnel](mcp-betrieb.md) |
 | die verfügbaren Werkzeuge, Eingaben und Grenzen nachschlagen | [Werkzeugreferenz](tool-schnittstelle.md) |
 | verstehen, wie Schreibvorgänge geschützt sind | [Sicherheit und persönliche Freigaben](freigabe-f2.md) |
+| npm-Pakete vorbereiten oder veröffentlichen | [npm-Veröffentlichung](npm-release.md) |
 
 ## Hintergrund
 
