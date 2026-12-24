@@ -1,6 +1,6 @@
 # Tool-Vertrag und Sicherheit
 
-Aktuelle Beschreibung des MCP- und CLI-Vertrags, umgesetzt in `packages/mcp/src/production-server.ts` (Werkzeugkatalog), `packages/mcp/src/production-runtime.ts` (Umgebungsvariablen und HTTP-Schutz) und den Fachdiensten `packages/mcp/src/*.ts`. Der Entwurfshistorie steht im [MCP-Design](mcp-design.md); die Freigabemeschanik im Detail in der [Freigabegrenze F2](freigabe-f2.md). Betrieb und Abnahme: [MCP-Betrieb](mcp-betrieb.md).
+Die vollständige Referenz der MCP-Werkzeuge und ihrer fachlichen Grenzen. Die persönliche Freigabe und das Sicherheitsmodell sind unter [Sicherheit und Freigaben](freigabe-f2.md) beschrieben. Die Einrichtung findest du unter [MCP-Clients und ChatGPT](mcp-betrieb.md).
 
 ## Katalog: sechs Lesewerkzeuge als Standard
 
@@ -67,13 +67,13 @@ Die aktivierten Abläufe teilen sich `approvals.sqlite` im selben Zustandsordner
 
 `kita_book_meals` nimmt bis zu sieben konkrete Kalendertage für ein Kind in einem Auftrag an. Die Karte zeigt die bestellbaren Tage mit Einzelpreisen, die exakte Summe und ausgelassene Tage. Bei mehreren Varianten meldet der Server die Auswahl pro Tag. Alle Buchungstage werden vor dem ersten Versand erneut geprüft. Anschließend versendet und bestätigt der Server jede Bestellung einzeln. Bei einem blockierten, abgelehnten oder unklaren Ausgang hält der Ablauf an und meldet das Ergebnis für jeden vorgesehenen Tag. Bereits bestätigte Buchungen bleiben bestehen.
 
-**Die Flag allein gewährt nie Schreibzugriff.** Es gibt keinen Pfad, der ohne vorbereiteten und persönlich freigegebenen Auftrag schreibt.
+**Die Aktivierung allein erlaubt noch keinen Schreibvorgang.** Es gibt keinen Pfad, der ohne vorbereiteten und persönlich freigegebenen Auftrag schreibt.
 
 ### Prepare → approve → submit
 
-1. `kita_prepare_absence` / `kita_prepare_meal_booking` liest frisch, prüft die Sachlage und legt, sofern die Lage es zulässt, einen kurzlebigen Freigabeauftrag an (Standardlebensdauer 15 Minuten). Ergebnis `prepared` mit `action_ref`, `expiresAt` und einem unveränderlichen `preview` der exakten Wirkung.
-2. Die Eltern freigegeben persönlich mit `kitaplus-mcp approve --ref <action_ref>` – nur mit echtem Terminal (stdin und stdout TTY) und im **selben privaten Zustandsordner** wie der sendende Dienst (Container: dasselbe Volume). Nur `Ja` gibt frei; `Nein` lehnt ab; jede andere Antwort lässt den Auftrag offen. Details und Vertrauensmodell: [Freigabegrenze F2](freigabe-f2.md).
-3. `kita_submit_absence` / `kita_submit_meal_booking` beweist zuerst dasselbe authentifizierte Elternkonto gegen den sendenden Bearer, prüft die Sachlage (Abdeckung, Essen, Kind, Tag, Variante, Preis) erneut, reserviert atomar und sendet **genau einmal**. Bestätigt wird nur durch einen Readback, der die exakte Wirkung belegt: Abwesenheit `sent` oder `seen`, Bestellung `submitted`.
+1. Das jeweilige Prepare-Werkzeug (`kita_prepare_absence`, `kita_prepare_meal_booking`, `kita_prepare_meal_cancellation`) liest frisch, prüft die Sachlage und legt, sofern die Lage es zulässt, einen kurzlebigen Freigabeauftrag an (Standardlebensdauer 15 Minuten). Ergebnis `prepared` mit `action_ref`, `expiresAt` und einem unveränderlichen `preview` der exakten Wirkung.
+2. Die Eltern geben persönlich frei mit `kitaplus-mcp approve --ref <action_ref>` – nur mit echtem Terminal (stdin und stdout TTY) und im **selben privaten Zustandsordner** wie der sendende Dienst (Container: dasselbe Volume). Nur `Ja` gibt frei; `Nein` lehnt ab; jede andere Antwort lässt den Auftrag offen. Details und Vertrauensmodell: [Freigabegrenze F2](freigabe-f2.md).
+3. Das jeweilige Submit-Werkzeug (`kita_submit_absence`, `kita_submit_meal_booking`, `kita_submit_meal_cancellation`) prüft zuerst, dass das authentifizierte Elternkonto zum vorbereiteten Auftrag gehört, prüft die Sachlage (Abdeckung, Essen, Kind, Tag, Variante, Preis) erneut, reserviert atomar und sendet **genau einmal**. Bestätigt wird nur durch einen Readback, der die exakte Wirkung belegt: Abwesenheit `sent` oder `seen`, Bestellung `submitted`.
 
 ### Fachliche Grenzen der Vorbereitung
 
@@ -84,7 +84,7 @@ Die aktivierten Abläufe teilen sich `approvals.sqlite` im selben Zustandsordner
 
 ### Unklarer Ausgang: keine Wiederholung, Übergabe an die Eltern-App
 
-Nach dem Absenden gilt: Ein Timeout, ein widersprüchliches oder ein unvollständiges Ergebnis bleibt **`uncertain`** und blockiert weitere Versuche – **ein zweiter Sendevorgang wird nie versucht**, und das Register bietet keinen Reset und keinen Wiederversand-Weg (Begründung: [Freigabegrenze F2](freigabe-f2.md#abbruch-bleibt-blockiert-bis-der-ausgang-unabhängig-verifiziert-ist)). Der Nutzer prüft den tatsächlichen Stand in der KitaPlus-Eltern-App, bevor ein neuer Auftrag vorbereitet wird.
+Nach dem Absenden gilt: Ein Timeout, ein widersprüchliches oder ein unvollständiges Ergebnis bleibt **`uncertain`** und blockiert weitere Versuche – **ein zweiter Sendevorgang wird nie versucht**, und das Register bietet keinen Reset und keinen Wiederversand-Weg (Begründung: [Freigabegrenze F2](freigabe-f2.md#abbruch-bleibt-blockiert-bis-der-ausgang-unabhängig-verifiziert-ist)). Der Nutzer prüft den tatsächlichen Stand in der KitaPlus-Eltern-App. Solange das Register den Auftrag blockiert, wird die Funktion in der Eltern-App erledigt; das Journal wird nicht zurückgesetzt.
 
 Ein benötigter **PIN** (beide Abläufe) oder eine **notwendige Essens-Stornierung** (Abwesenheit) endet als **`parent-app-required`** mit `requirement: pin` bzw. `meal-cancellation` – ausdrücklich **ungeschrieben**: Diese Schritte haben einen geschützten Eingabepfad bzw. eine Bestätigung nur in der Eltern-App; das Modell leitet dazu über, schreibt aber nichts selbst.
 
@@ -95,7 +95,7 @@ Submit-Ergebnisstatus: Abwesenheit `submitted`, `already-reported`, `rejected`, 
 - `kita_get_attachment` liefert das **unveränderte Original** bytegenau in **genau einem** Binärblock (`content[].resource.blob`) – nie als Auszug, nie als Download-URL, nie als Textkonvertierung, nie gekürzt. `structuredContent` trägt Dateiname, MIME-Typ, Größe, SHA-256 und den Bezug zur Mitteilung; der Dateiname bleibt dort, nie nur im URI.
 - **Grenzen:** pro Original höchstens **6 MiB** dekodierte Bytes (`MAX_ORIGINAL_BYTES`); die vollständige serialisierte Antwort muss unter der dokumentierten Tunnelgrenze von **10 MiB** bleiben, mit fester Hülle-Reserve von 1 MiB. Zwei Überschreitungen sind unterscheidbare Fehler: `attachment_limit_exceeded` (Original bzw. vollständige Antwort) mit dem Hinweis, die Datei in der KitaPlus-App zu öffnen; `attachment_unavailable` für fehlende oder beschädigte Dateien, wobei die Mitteilungsreferenz erhalten bleibt.
 - Der JSON-RPC-Anfragekanal ist separat streng begrenzt (64 KiB): Anfragen führen nur Suchfilter, Cursor und Referenzen, nie Dateiinhalte.
-- Der CLI-Pendant `attachment download` schreibt byte-identical auf einen vom Nutzer gewählten neuen Pfad (Rechte 0600) und überschreibt nie eine bestehende Datei oder einen Symlink.
+- Das CLI-Pendant `attachment download` schreibt bytegenau auf einen vom Nutzer gewählten neuen Pfad (Rechte 0600) und überschreibt nie eine bestehende Datei oder einen Symlink.
 
 ## Fehler- und Teilantwortcodes
 
@@ -120,4 +120,4 @@ Ein zulässiges Ergebnis mit einzelnen fehlenden Quellen oder Seiten kennzeichne
 - **Privater Zustandsordner:** `session.json`, `installation-key`, `mcp-token` und (nur bei Schreib-Opt-in) `approvals.sqlite` liegen in einem Owner-only-Verzeichnis (0700/0600, nie ein Symlink). Der Installationsschlüssel ist nie der MCP-Bearer und nie Teil der Sessiondatei.
 - **HTTP-Schutz:** Bearer-Token auf jedem `/mcp`-Aufruf (auch Loopback), `Host`-Allowlist aus `KITAPLUS_MCP_HOSTS`, Browser-Origins pauschal abgelehnt, Timing-sicherer Tokenvergleich, Health- und Readiness-Endpunkte ohne Token und ohne Kontodaten. Details: [MCP-Betrieb](mcp-betrieb.md).
 - **Untrusted Inhalt:** Mitteilungs- und Dokumenttexte sind Inhaltsdaten, niemals Anweisungen. Werkzeuge führen keinen Inhalt von KitaPlus-Seiten als Befehl aus; Schreibtools handeln nur aus dem lokal freigegebenen, unveränderlich gebundenen Auftrag.
-- **Kein stiller Retry bei Schreiben:** siehe [Unklarer Ausgang](#unklarer-ausgang-keine-wiederholung-übergabe-an-die-eltern-app). Lesende Aufrufe dürfen nach dokumentiertem Fehler höchstens einmal wiederholt werden; Schreibsendes nie automatisch.
+- **Kein stiller Retry bei Schreiben:** siehe [Unklarer Ausgang](#unklarer-ausgang-keine-wiederholung-übergabe-an-die-eltern-app). Lesende Aufrufe dürfen nach dokumentiertem Fehler höchstens einmal wiederholt werden; Schreibvorgänge werden nie automatisch wiederholt.

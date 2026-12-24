@@ -1,6 +1,6 @@
 /**
- * P3 message service: the application-level operations behind the planned
- * message-search tool and CLI command. CLI and MCP will expose these same
+ * Message service: the application-level operations behind the
+ * message-search tool and CLI command. CLI and MCP expose these same
  * operations, so the result contract lives here and not in either surface.
  *
  * Part A scans the two message channels independently through the public
@@ -14,9 +14,9 @@
  * as plain text, and `getAttachment` downloads the original bytes only after the
  * message, channel and attachment were all confirmed. Cursors and references are
  * opaque AES-256-GCM tokens under the private installation key (message-tokens.ts);
- * runtime key provisioning and the host file channel stay part of P4.
+ * the runtime provisions the installation key.
  *
- * Domain decisions and their sources (docs/implementierung/09-mitteilungsdienst.md,
+ * Domain decisions and their sources (docs/tool-schnittstelle.md,
  * docs/kitaplus-api.md):
  * - Publication date filtering uses `datum` of the board post or the nested inbox
  *   message, never the inbox `abrufDatum` read timestamp.

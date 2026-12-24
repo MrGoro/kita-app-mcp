@@ -1,13 +1,12 @@
 /**
- * F2 local human approval boundary. This is not a feature tool: no prepare or
- * submit tool exists yet, no MCP tool and no HTTP route exposes approval, and
- * the read-only default services never open this storage. The ledger is the
- * one place where a human decision about a later KitaPlus write is recorded,
- * and it backs the future write flows of `docs/folgefunktionen.md`.
+ * Human approval ledger for optional KitaPlus write workflows. Read-only
+ * services never open this storage. The ledger records the human decision
+ * bound to the exact proposed write (see docs/freigabe-f2.md).
  *
- * Narrow trust model: approval happens only through a trusted operator on the
- * host or Docker console with filesystem access to the private state
- * directory. The interactive CLI requires a real TTY, but a TTY only enforces
+ * Narrow trust model: the standard approval path uses a trusted operator on
+ * the host or Docker console with access to the private state directory.
+ * The native chat path requires a separately authenticated trusted host.
+ * The interactive CLI requires a real TTY, but a TTY only enforces
  * the interactive flow; it cannot attest a human when an agent already
  * controls the same host identity. Merely holding an `action_ref`, setting a
  * model boolean or carrying a token on an HTTP or tool signature never
@@ -30,7 +29,7 @@
  * independently. The ledger offers no reset or resend shortcut and never
  * retries anything.
  *
- * The future operation path re-reads current read-only information freshly
+ * The operation path re-reads current read-only information freshly
  * after claiming and before dispatch; the stored basis hash lets a claim
  * reject a proposal whose snapshot is stale. Credentials, PIN, refresh
  * tokens and code-generated upstream POST payloads are never stored here;
