@@ -1,43 +1,184 @@
-# MCP-Transporte und ChatGPT
+# MCP-Clients und ChatGPT verbinden
 
-Stand 6. Dezember 2026.
+KitaPlus MCP unterstützt zwei MCP-Transporte. Du benötigst eine eingerichtete und angemeldete Installation (siehe [Quickstart](../README.md#einrichtung)).
 
-## Standard und SDK
+| Transport | Einsatz |
+| --- | --- |
+| **stdio** | Der lokale MCP-Client startet den Server als Prozess. Kein HTTP-Port erforderlich. |
+| **Streamable HTTP** | Dauerbetrieb, etwa in Docker, und Anbindung eines privaten Secure MCP Tunnels. |
 
-- **Streamable HTTP** ist der Haupttransport. Ein dauerhaft laufender Prozess bedient einen Endpunkt wie `/mcp`. Die KitaPlus-Sitzung bleibt vom MCP-Transport getrennt. Die MCP-Revision `2026-07-28` arbeitet ohne protokolleigene Sessions und separaten GET-Stream. Das offizielle TypeScript SDK v2 kann über `createMcpHandler` auch ältere 2025er-Clients bedienen. [MCP-Spezifikation](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) · [TypeScript SDK über HTTP](https://github.com/modelcontextprotocol/typescript-sdk/blob/main/docs/serving/http.md)
-- **stdio** ist weiterhin ein Standardtransport und wird von Codex unterstützt. Der Host startet den Server als Kindprozess. Für einen schnellen lokalen Versuch ist das bequem. Derselbe Tool-Katalog kann mit dem offiziellen SDK beide Transporte nutzen. Sinnvoll als optionaler Modus, wenn Registrierung, Sitzungsspeicher und Tests gemeinsam bleiben. Die Cloud-Abnahme hängt an Streamable HTTP. [MCP-Transporte](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports) · [Codex MCP-Dokumentation](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
-- Vorgesehen ist die aktuelle stabile Linie des offiziellen TypeScript SDK. Das Projekt veröffentlicht v2 über `@modelcontextprotocol/server` und optionale Adapter wie `@modelcontextprotocol/node`. Das Paket `@modelcontextprotocol/sdk` gehört zur gepflegten v1-Linie. Der Versionssatz wird beim ersten Implementierungsschritt frisch geprüft und mit Inspector, Codex und ChatGPT getestet. [Abhängigkeiten und Basis-Image](implementierung/README.md#abhängigkeiten-und-basis-image) · [Offizielles TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)
+## Lokale MCP-Clients
 
-## Betriebsvarianten
+### stdio
 
-| Variante | Verbindung | Empfehlung |
-|---|---|---|
-| Codex auf dem Mac | Lokaler Dienst per Streamable HTTP an `127.0.0.1`, expliziter Port und `/mcp`. Alternativ startet Codex den Prozess via stdio. | Lokal denselben HTTP-Pfad wie später nutzen. Host- und Origin-Prüfung sowie einen lokalen Zugriffsschutz vorsehen, wenn echte Postfachdaten bereitstehen. |
-| Privates ChatGPT-Plugin | Der Dienst läuft auf einem selbst betriebenen Server. Ein `tunnel-client` erreicht ihn intern per HTTP und baut ausgehend HTTPS zu OpenAI auf. In ChatGPT Web wird der Tunnel als benutzerdefinierter MCP-Server hinzugefügt und als privates Plugin installiert. | Bevorzugt. Der KitaPlus-Dienst braucht keinen öffentlichen Port. Ein separater Tunnel und eigenes Service-Secret begrenzen den Zugriff auf diesen Dienst. |
-| Öffentliche HTTPS-URL mit Auth | TLS-Reverse-Proxy auf `/mcp`, MCP-kompatible OAuth-2.1-Anmeldung für Nutzer. Serverseitig Zugriffstoken, Zielgruppe, Scope und Zuordnung zum Elternprofil prüfen. | Alternative bei fehlender Tunnel-Verfügbarkeit oder Bedarf an anderen Clients. ChatGPT unterstützt für benutzerspezifische Daten OAuth, einschließlich dokumentierter Discovery und PKCE. Ein beliebiger statischer API-Key, den ChatGPT als eigenen Header senden soll, ist kein portabler Ersatz. |
+Beispiel für einen Client, der die übliche `mcpServers`-Konfiguration unterstützt. Ersetze den absoluten Installationspfad und stelle sicher, dass der Client das passende Node.js findet (bei Bedarf absoluter Pfad zum Node-Binary).
 
-[ChatGPT-Plugin verbinden](https://developers.openai.com/plugins/deploy/connect-chatgpt) · [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) · [ChatGPT-Authentifizierung](https://developers.openai.com/plugins/build/auth) · [MCP-Autorisierung](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+```json
+{
+  "mcpServers": {
+    "kitaplus": {
+      "command": "node",
+      "args": ["/absoluter/pfad/kita-app-mcp/packages/mcp/dist/cli.js", "serve", "stdio"]
+    }
+  }
+}
+```
 
-## Private Container-Verbindung
+Der Server verwendet den privaten Zustandsordner des Benutzers, unter dem der Client läuft. Falls du bei der Anmeldung einen eigenen mit `--state-dir` oder `KITAPLUS_STATE_DIR` gewählten Pfad verwendet hast, verwende unbedingt denselben auch für den Server. Schreiboptionen können über die vom Client übergebene Umgebung aktiviert werden.
 
-Der MCP-Dienst und der optionale `tunnel-client` laufen in einem eigenen Compose-Netz ohne veröffentlichte Ports. Der Tunnel nutzt einen internen MCP-Endpunkt und einen eigenen Laufzeitschlüssel. Der MCP-Dienst erhält nur die für KitaPlus und seine Zugriffskontrolle vorgesehenen Secrets. Host-Port, Reverse-Proxy und Ziel-Workspace sind lokale Betreiberkonfiguration.
+### Streamable HTTP
 
-Der Tunnel schützt den Netzpfad. Die Zuordnung zum Elternprofil hängt von der zugelassenen Plugin-Identität ab. Für einen privaten Einzelnutzer kommt interne Dienstauthentifizierung infrage, wenn der Zugriff im Zielkonto nachweislich auf diesen Nutzer beschränkt ist. Bei öffentlichem HTTPS oder geteiltem Zugriff ist Nutzer-OAuth mit serverseitiger Zuordnung zum Elternprofil vorgesehen. [Custom-MCP-Verbindungsoptionen](https://developers.openai.com/api/docs/guides/custom-mcp-server) · [Tunnel und OAuth-Discovery](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels#oauth)
+Starte bei einer Node.js-Installation den HTTP-Dienst mit:
 
-## Abnahme auf den Zieloberflächen
+```sh
+node packages/mcp/dist/cli.js serve http
+```
 
-OpenAI dokumentiert mobile Nutzung für Plugins, die dem jeweiligen Konto zur Verfügung stehen. Einrichtung und Installation des benutzerdefinierten Servers erfolgen laut Anleitung im Web. Zur Abnahme in einem neuen mobilen Chat einen persönlichen Postfachtext und einen vollständigen Anhang über das Plugin abrufen. Konto- und Workspace-Regeln sowie tatsächliche Verfügbarkeit des privaten Plugins bleiben bis dahin offen. [ChatGPT Plugin-Nutzung](https://learn.chatgpt.com/docs/plugins) · [Custom MCP in ChatGPT](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+Bei einer Docker-Installation läuft er von Anfang an. Für Zugriff außerhalb des Compose-Netzes siehe [lokaler Port](docker-betrieb.md#verbindung-zum-mcp-client).
 
-Der geplante Umfang gilt für normale Chats. Für Deep Research und Company Knowledge dokumentiert OpenAI einen eigenen Kompatibilitätsvertrag mit den Tools `search` und `fetch`. [MCP-Server für ChatGPT erstellen](https://developers.openai.com/api/docs/mcp)
+Ein typisches Client-Profil sieht so aus (die genaue Konfigurationssyntax unterscheidet sich je Client):
 
-## Vollständige Anhänge in ChatGPT
+```json
+{
+  "mcpServers": {
+    "kitaplus": {
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": {
+        "Authorization": "Bearer TOKEN_HIER"
+      }
+    }
+  }
+}
+```
 
-Der Aufruf für einen bestimmten Anhang liefert die unveränderte Datei als Eingabe für den Assistenten im laufenden Chat. Die bytegetreue Übergabe zum Host und die Verwendung im Modell werden getrennt geprüft. Das Projekt übernimmt keine eigene Vorverarbeitung für die erste Probe. Wie ChatGPT die Originaldatei intern für das gewählte Modell aufbereitet, ist Teil des Host-Verhaltens.
+Ersetze `TOKEN_HIER` durch den MCP-Token, nicht durch dein KitaPlus-Passwort. Bei Docker ist das der Inhalt von `.local/mcp-token`. Bei der lokalen Node.js-Installation legt `serve http` standardmäßig eine Datei `mcp-token` im privaten Zustandsordner an:
 
-| Reihenfolge | Übergabe | Was der Test zeigen muss |
-|---|---|---|
-| 1. MCP-Tool-Ergebnis | `content` enthält eine eingebettete Ressource mit den Originalbytes als `blob`, MIME-Typ und Ressourcenreferenz. | ChatGPT Web und mobil nutzen eine Angabe, die ausschließlich in der Datei steht. Die am Host verifizierbaren Bytes stimmen mit der Quelldatei überein. |
-| 2. MCP-App-Kontext | Falls der direkte Pfad scheitert, übergibt eine kleine App dieselbe eingebettete Ressource über `ui/update-model-context` in den Gesprächskontext. | ChatGPT unterstützt den Blocktyp zur Laufzeit, und der Assistent kann die Inhalte im folgenden Turn verwenden. OpenAI dokumentiert eingebettete Ressourcen für diese Brücke. Das konkrete Verhalten für PDF und Word bleibt zu testen. |
-| Danach anhand des Befunds entscheiden | Format-, Größen- oder Hostgrenzen protokollieren und eine gezielte Anpassung für die betroffene Datei prüfen. | Eine Vorschau, ein Download oder eine separate API-Inferenz messen etwas anderes als die Verwendung der Datei im laufenden Chat. Sie erfüllen allein die Abnahme für diesen Chat nicht. |
+- macOS: `~/Library/Application Support/kitaplus-mcp`
+- Linux: `$XDG_STATE_HOME/kitaplus-mcp` bzw. `~/.local/state/kitaplus-mcp`
+- Alternativ: der explizit mit `KITAPLUS_STATE_DIR` oder `--state-dir` gesetzte Ort.
 
-Der Tunnel dokumentiert 10 MiB pro serialisierter Nachricht inklusive Hülle und 120 Sekunden bis zur Antwort. Die Base64-Kodierung der binären Ressource braucht zusätzlichen Platz. Der Abgleich erfolgt gegen die fertige Antwort und die tatsächlich gemessenen Host-Grenzen. Bei einer Größenüberschreitung wird der Anhang als solcher gemeldet. Die Datei wird nicht still gekürzt. [MCP-Ressourcenformate](https://modelcontextprotocol.io/specification/2026-07-28/server/resources) · [Modellsichtbare ChatGPT-Tool-Ausgaben](https://developers.openai.com/plugins/reference#tool-results) · [OpenAI-Spezifikation zur MCP-App-Brücke](https://github.com/openai/mcp-extensions/blob/main/docs/spec.md#uiupdate-model-context-extensions) · [Tunnel-Grenzen](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+Wenn `KITAPLUS_MCP_TOKEN_FILE` gesetzt ist, wird der Token daraus geladen. Halte die Client-Konfiguration bzw. ein vom Client unterstütztes Secret-Management privat.
+
+## ChatGPT über einen privaten Tunnel verbinden
+
+Mit einem [OpenAI Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) kannst du ChatGPT mit deinem privaten, selbst betriebenen Server verbinden, ohne einen eingehenden Port im Internet freizugeben. Voraussetzungen sind die Berechtigung für eigene MCP-Plugins in ChatGPT und die erforderlichen OpenAI-Platform-Tunnelrechte. Die Verfügbarkeit hängt vom Konto bzw. Workspace ab.
+
+### 1. Privaten MCP-Server vorbereiten
+
+Starte den KitaPlus MCP-Server und melde dich an. Wenn der Tunnel-Client auf demselben Host außerhalb von Docker läuft, aktiviere nur den [Loopback-Port](docker-betrieb.md#verbindung-zum-mcp-client) (`127.0.0.1:3000`). Der Tunnel-Client muss den laufenden MCP-Server erreichen können.
+
+### 2. OpenAI-Tunnel anlegen
+
+- Erstelle in den [Platform-Tunnel-Einstellungen](https://platform.openai.com/settings/organization/tunnels) einen Tunnel für deinen ChatGPT-Workspace, oder verwende einen passenden bestehenden Tunnel.
+- Erstelle bzw. verwende einen auf die Tunnel-Laufzeit beschränkten API-Key (OpenAI: Tunnels Read + Use). Zum Anlegen des Tunnels selbst sind Read + Manage erforderlich.
+- Installiere den [offiziellen tunnel-client](https://github.com/openai/tunnel-client/releases/latest) für dein System. Details zur Einrichtung und den Berechtigungen findest du in der [offiziellen Tunnel-Dokumentation](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels).
+
+### 3. Tunnel-Client starten
+
+Kopiere das vorbereitete [Tunnel-Profil](../examples/tunnel-client.yaml) in den privaten Konfigurationsordner des Tunnel-Clients (z. B. `~/.config/tunnel-client/kitaplus.yaml`). Standardmäßig verweist es auf `http://127.0.0.1:3000/mcp`. Läuft dein Tunnel-Client im selben privaten Docker-Netz, kannst du die URL stattdessen auf `http://kitaplus-mcp:3000/mcp` setzen.
+
+Beispiel für die Einrichtung auf dem Docker-Host, aus dem Repository-Verzeichnis:
+
+```sh
+mkdir -p ~/.config/tunnel-client
+cp examples/tunnel-client.yaml ~/.config/tunnel-client/kitaplus.yaml
+chmod 600 ~/.config/tunnel-client/kitaplus.yaml
+
+# Die Tunnel-ID und den API-Key in der privaten Laufzeitumgebung setzen,
+# z. B. über eine sichere Eingabe oder den Secret-Store deines Hosts.
+# CONTROL_PLANE_TUNNEL_ID=...
+# CONTROL_PLANE_API_KEY=...
+export CONTROL_PLANE_TUNNEL_ID CONTROL_PLANE_API_KEY
+export KITAPLUS_MCP_AUTHORIZATION="Bearer $(cat .local/mcp-token)"
+
+tunnel-client doctor --profile kitaplus --explain
+tunnel-client run --profile kitaplus
+```
+
+Die Variablen `CONTROL_PLANE_TUNNEL_ID` und `CONTROL_PLANE_API_KEY` müssen exportiert sein, bevor du den Tunnel-Client startest. Der API-Key darf nicht in Befehlsargumenten, Chat, Logs oder im YAML-Profil stehen. Bei einer Node.js-Installation ersetzt du den Pfad zur Token-Datei durch den tatsächlichen lokalen Pfad.
+
+Der Tunnel-Client muss für die Tool-Erkennung und für spätere Aufrufe gestartet bleiben. Prüfe, dass seine Statusmeldung einen verbundenen Tunnel anzeigt. Die Profil-Konfiguration ist auch in der [tunnel-client-Dokumentation](https://github.com/openai/tunnel-client/blob/master/docs/configuration.md) beschrieben.
+
+### 4. In ChatGPT hinzufügen
+
+Öffne [ChatGPT Plugins](https://chatgpt.com/plugins) im Browser:
+
+1. Öffne **Plugins** und wähle **Benutzerdefinierten MCP-Server hinzufügen** (über die Plus-Schaltfläche).
+2. Vergib einen Namen, z. B. „KitaPlus“, und eine passende Beschreibung.
+3. Wähle als Verbindung **Tunnel** und den zuvor erstellten Tunnel.
+4. Wähle für dieses Tunnel-Profil keine zusätzliche Plugin-Authentifizierung, sofern die Workspace-Richtlinie das zulässt. Der Bearer-Header zum eigenen MCP-Server wird bereits serverseitig vom privaten Tunnel-Client gesetzt. Nutze den Tunnel nur für den autorisierten Workspace; eine KitaPlus-Anmeldung durch ChatGPT ist nicht erforderlich.
+5. Erstelle das private Plugin, überprüfe die erkannten Werkzeuge und installiere es.
+6. Starte einen neuen Chat, aktiviere das Plugin und frage beispielsweise nach den nächsten Schließtagen.
+
+Die genauen UI-Bezeichnungen können sich ändern. [Offizielle Anleitung zum Verbinden eines ChatGPT-Plugins](https://developers.openai.com/plugins/deploy/connect-chatgpt).
+
+## Native Chat-Freigabe
+
+Wenn dein Client MCP-Apps-Bestätigungskarten unterstützt, kannst du Änderungen direkt im Chat bestätigen, wie in der [Demo zur Essensbuchung](../README.md#mittagessen-prüfen-und-direkt-buchen).
+
+Der Bestätigungspfad ist optional und **nicht** der normale MCP-Endpunkt. Er benötigt mindestens eine der Schreiboptionen und einen zweiten, separaten Host-Token. Nur der vertrauenswürdige Host bzw. dessen Gateway soll diesen Schlüssel besitzen; der Schlüssel gehört nicht in eine Chatnachricht oder in öffentliche Konfigurationen.
+
+Die Karte zeigt die deutsche Vorschau und nach der Entscheidung das Ergebnis. Der Chat erhält einen Verweis auf die Karte. Der technische Zwischenstatus und die Vorschau werden als Kartenmetadaten übergeben.
+
+### 1. Schreibfunktionen und Host-Token aktivieren
+
+Bei Docker folge der [Compose-Konfiguration für die Bestätigungskarte](docker-betrieb.md#persönliche-bestätigung-im-chat).
+
+Bei lokaler Node.js-Installation kannst du die gewünschten Flags und eine neue private Token-Datei in der Umgebung des HTTP-Servers setzen:
+
+```sh
+mkdir -p .local
+chmod 700 .local
+(umask 077; openssl rand -hex 32 > .local/confirmation-token)
+
+export KITAPLUS_MCP_CONFIRMATION_TOKEN_FILE="$PWD/.local/confirmation-token"
+export KITAPLUS_MEAL_BOOKING_TOOLS=1
+# Optional: KITAPLUS_MEAL_CANCELLATION_TOOLS=1 und KITAPLUS_ABSENCE_TOOLS=1
+node packages/mcp/dist/cli.js serve http
+```
+
+Der Schlüssel muss getrennt vom Standard-Bearer-Token sein und mindestens 43 Base64url-Zeichen lang sein; `openssl rand -hex 32` genügt.
+
+### 2. Tunnel auf den Bestätigungspfad umstellen
+
+Ändere im privaten Tunnel-Profil unter `mcp.server_urls` die URL zu `http://127.0.0.1:3000/mcp/confirmation` (bzw. innerhalb des Compose-Netzes `http://kitaplus-mcp:3000/mcp/confirmation`). Die Header-Konfiguration bleibt `Authorization: env:KITAPLUS_MCP_AUTHORIZATION`; ihr Wert ist jetzt der **Host-Token**, nicht der Standard-Token.
+
+Für Docker und das lokale Beispiel aus dem Repository:
+
+```sh
+export KITAPLUS_MCP_AUTHORIZATION="Bearer $(cat .local/confirmation-token)"
+tunnel-client run --profile kitaplus
+```
+
+Beende vorher den bisherigen Tunnel-Client. Aktualisiere die Tool-Erkennung deines privaten Plugins bzw. verbinde es neu. Der Bestätigungspfad liefert auch die Lesefunktionen, zusätzlich die direkt freigabefähigen Werkzeuge für die aktivierten Optionen.
+
+### 3. Einen Auftrag im Chat freigeben
+
+Frage beispielsweise: „Bereite die Buchung des Mittagessens für den nächsten bestellbaren Tag vor.“ Es erscheint eine Karte mit der geprüften Wirkung. Prüfe Kind, Tag, Preis bzw. Zeitraum und bestätige oder lehne ausdrücklich ab. Erst dann darf der Server schreiben. Mehrere Essenstage werden einzeln ausgeführt und rückgelesen; die Karte zeigt den Status pro Tag.
+
+Schließe bei einer Fehlermeldung oder einer unklaren Entscheidung nicht auf eine erfolgreiche Buchung. Prüfe stattdessen den tatsächlichen Status in KitaPlus. Ein Auftrag wird bei unklarem Ausgang nicht automatisch wiederholt. [Freigabe- und Sicherheitsgrenzen](freigabe-f2.md).
+
+## Anhänge im KI-Assistenten
+
+Der Server liefert die Originaldatei (bis 6 MiB je Anhang) unverändert als eingebettete MCP-Ressource. Der Client muss Binärdaten bzw. den jeweiligen Dateityp verarbeiten können. Die Demo zeigt, wie ChatGPT einen PDF-Anhang abruft und in einer Zusammenfassung berücksichtigt; eine allgemeine Garantie für alle Formate, Größen, Clients oder Oberflächen folgt daraus nicht. Bei Problemen kannst du die Originaldatei direkt in der KitaPlus-App öffnen.
+
+## Betrieb und Sicherheit
+
+- Der HTTP-Server bindet standardmäßig an Loopback (`127.0.0.1:3000`). Die Compose-Konfiguration bindet im Container an alle Interfaces, veröffentlicht aber standardmäßig keinen Port.
+- Alle MCP-Aufrufe benötigen einen Bearer-Token, der Host-Header wird geprüft und Browser-Origins werden abgelehnt. `GET /healthz` und `GET /readyz` enthalten keine privaten Daten und prüfen nicht deine KitaPlus-Anmeldung.
+- Die Umgebungsvariablen `KITAPLUS_BIND_HOST`, `KITAPLUS_PORT` und `KITAPLUS_MCP_HOSTS` (zusätzliche, kommagetrennte zugelassene Hostnamen) steuern die HTTP-Erreichbarkeit. Veröffentliche den Server nicht direkt im Internet. Für eine öffentliche, mehrbenutzerfähige Installation wäre eine zusätzliche sichere Authentifizierung und Kontentrennung erforderlich, die der Server nicht bereitstellt.
+- Der Dienst überträgt Kita-Daten an den autorisierten MCP-Client. Vertraue nur Clients und Hosts, deren Datenschutz und Sicherheitsmodell du akzeptierst.
+- Eine abgelaufene Sitzung wird durch den CLI-Befehl `login` erneuert, im gleichen Zustandsordner wie der Server. Du brauchst dafür ein interaktives Terminal.
+
+## Fehlerbehebung
+
+| Problem | Prüfen |
+| --- | --- |
+| Keine Werkzeuge sichtbar | Läuft der HTTP-/stdio-Server, ist der Tunnel verbunden, ist der Endpunkt korrekt und das Plugin installiert? |
+| HTTP 401 | Richtiger Bearer-Token des gewählten Pfads? Die beiden Token sind nicht austauschbar. |
+| HTTP-Zugriff blockiert | Hostname in der Allowlist und keine Browser-Origin; der Server ist für MCP-Clients, nicht zum direkten Öffnen im Browser gedacht. |
+| `reauth_required` | `login` erneut im gleichen Zustandsordner ausführen. |
+| Keine Freigabekarte | Schreiboptionen aktiviert und `/mcp/confirmation` mit dem separaten Host-Token verbunden? Unterstützt der Client MCP-Apps-Karten? |
+| Anhänge lassen sich nicht lesen | Dateigröße und Host-Unterstützung prüfen; Original bei Bedarf in der KitaPlus-App öffnen. |
+
+[Werkzeugreferenz](tool-schnittstelle.md) · [Docker-Installation](docker-betrieb.md) · [Dokumentationsübersicht](README.md)

@@ -1,4 +1,4 @@
-name: Release
+name: Release npm packages
 
 on:
   release:
@@ -6,11 +6,15 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: release-${{ github.event_name }}
+  group: release-npm-${{ github.event_name }}
   queue: max
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   prepare:
@@ -22,7 +26,6 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.source.outputs.version }}
-      image_digest: ${{ steps.image.outputs.digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,6 +49,8 @@ jobs:
           assert.equal(client.version, version);
           assert.equal(mcp.version, version);
           assert.equal(mcp.dependencies[client.name], version);
+          assert.notEqual(client.private, true);
+          assert.notEqual(mcp.private, true);
           if (process.env.GITHUB_EVENT_NAME === 'release') {
             assert.equal(process.env.RELEASE_TAG, `v${version}`);
           }
@@ -74,18 +79,6 @@ jobs:
           if-no-files-found: error
           retention-days: 7
           overwrite: true
-      - name: Pull and test the existing AMD64 image by digest
-        if: github.event_name == 'release'
-        id: image
-        run: |
-          set -o pipefail
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          digest="$(docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --format '{{json .Manifest}}' | jq -er .digest)"
-          docker pull --platform linux/amd64 "$image@$digest"
-          revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$digest")"
-          test "$revision" = "$GITHUB_SHA"
-          bash scripts/smoke-container.sh "$image@$digest"
-          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
   publish:
     if: github.event_name == 'release'
@@ -95,7 +88,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -110,9 +102,8 @@ jobs:
         with:
           name: tested-npm-packages
           path: ${{ runner.temp }}/npm-packages
-      - name: Publish the tested npm packages and tag the existing Docker image
+      - name: Publish the tested npm packages
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
-          RELEASE_IMAGE_DIGEST: ${{ needs.prepare.outputs.image_digest }}
-        run: bash scripts/publish-release.sh "$RUNNER_TEMP/npm-packages"
+        run: bash scripts/publish-npm.sh "$RUNNER_TEMP/npm-packages"

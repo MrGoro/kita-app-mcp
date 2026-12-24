@@ -4,10 +4,12 @@ import {
   AttachmentInvalidError,
   AttachmentTooLargeError,
   AttachmentUnavailableError,
+  InvalidInputError,
   KitaPlusConfigError,
   safeDiagnostic,
   LoginRejectedError,
   MaintenanceError,
+  MealOrderChangedError,
   RateLimitedError,
   ReauthRequiredError,
   ResponseTooLargeError,
@@ -23,6 +25,7 @@ import type { HttpResponse, HttpTransport } from "./transport.js";
 import {
   isExistingCalendarDate,
   parseAccount,
+  parseAbsenceReports,
   parseBoardList,
   parseCalendarList,
   parseFacilitiesAndChildren,
@@ -30,9 +33,14 @@ import {
   parseMealAccounts,
   parseMealOrderData,
 } from "./parse.js";
+import { buildMealOrderSendForm, deriveMealOrder, mealAmount, MealOrderPreview } from "./meal-order.js";
 import { MemorySessionStore } from "./session.js";
 import type {
   AccountIdentity,
+  AbsenceListResult,
+  AbsenceReportRequest,
+  AbsenceSendOutcome,
+  AbsenceSendResult,
   AttachmentSource,
   BoardPost,
   CalendarEntry,
@@ -49,7 +57,10 @@ import type {
   LoginResult,
   MealAccountsResult,
   MealOrderData,
+  MealOrderPreviewRequest,
   MealOrderRequest,
+  MealOrderSendOutcome,
+  MealOrderSendResult,
   PageOptions,
   PageInfo,
   PageResult,
@@ -364,8 +375,8 @@ export class KitaPlusClient {
    *
    * The selected original row is returned as `row` so later write stages can read account ids and
    * opaque signed fields. Days carry normalized strict `YYYY-MM-DD` dates; variants keep
-   * `booking`/`bookingState` (`booked`, `none` for an explicit null, `unknown` for an absent
-   * field). Days and meal types with an explicit null or empty offer list are empty, while an
+   * `booking`/`bookingState` (`booked`, `none` for an explicit null or an omission on a proven
+   * complete variant, `unknown` for an absent field on any other variant). Days and meal types with an explicit null or empty offer list are empty, while an
    * absent offer field is unknown coverage (`null`), never proof of no offers.
    */
   async getMealOrderData(request: MealOrderRequest): Promise<MealOrderData> {
@@ -389,7 +400,7 @@ export class KitaPlusClient {
       elternkontoId: request.parentAccountId,
       startdatum: from,
       enddatum: to,
-      ignoriereSchliesstage: 1,
+      ...(request.respectClosures ? {} : { ignoriereSchliesstage: 1 }),
     };
     const { body, source } = await this.#authorizedJson(path, query, this.#maxJsonResponseBytes);
     const parsed = parseMealOrderData(body, request.childExternalId, { endpoint: path, status: 200 });
@@ -405,6 +416,268 @@ export class KitaPlusClient {
     const path = "/vpp/verpflegungskonten";
     const { body, source } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
     return { accounts: parseMealAccounts(body, { endpoint: path, status: 200 }), source };
+  }
+
+  /**
+   * Builds the immutable verified preview of one new meal booking for exactly one child. All
+   * technical fields are derived from three current reads — the profile (`idExtern` and the
+   * child's `elternkonto.verpflegungskontoId` link), the order-data row matched by exact
+   * `kindKitaPlusId`, and the `/benutzer/get_own` account entry whose nested
+   * `benutzerToElternkonto` link carries the same verified meal-account id with a positive
+   * `vppBenutzerId` — and the preview rejects when the exact child/account link, offer,
+   * variant, day, orderability or price is missing, ambiguous or not explicitly permitted.
+   * A cancelled prior booking is the only supported re-order path and carries its booking id;
+   * an active booking or an unknown booking state is not permission. The opaque signed fields
+   * are never part of the preview; they are rebuilt from the latest read at send time.
+   */
+  async prepareMealOrder(request: MealOrderPreviewRequest): Promise<MealOrderPreview> {
+    return (await this.#deriveMealAction(this.#validatedMealOrderPreviewRequest(request), "book")).preview;
+  }
+
+  async prepareMealCancellation(request: MealOrderPreviewRequest): Promise<MealOrderPreview> {
+    return (await this.#deriveMealAction(this.#validatedMealOrderPreviewRequest(request), "cancel")).preview;
+  }
+
+  async #deriveMealAction(request: MealOrderPreviewRequest, intent: MealOrderPreview["intent"]) {
+    const profile = await this.getFacilitiesAndChildren();
+    const mealOrder = await this.getMealOrderData({
+      childId: request.childId,
+      childExternalId: request.childExternalId,
+      parentAccountId: request.parentAccountId,
+      from: request.date,
+      to: request.date,
+      respectClosures: intent === "book",
+    });
+    const path = "/benutzer/get_own";
+    const { body } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
+    const account = parseAccount(body, { endpoint: path, status: 200 });
+    return deriveMealOrder({ request, children: profile.children, mealOrder, account }, intent);
+  }
+
+  /**
+   * Sends exactly one new meal booking from a verified preview, as the PWA form does: a form
+   * POST to `/vpp/bestellungen` with `kindId`, the linked `elternkontoId` (the child's
+   * `elternkonto` id — never the authenticated `/benutzer/get_own` `data.id`), `pin` and
+   * `bestellungen` as a JSON array holding the single order. The wire keeps the PWA mapping
+   * for a new non-guest order: `istAbbestellt=false`, `istGast=false`, `kindVppId=null`,
+   * `abbestellerId=null`, the prior booking id or null as `id`, and the verified
+   * `vppBenutzerId` as `benutzerId`, with the private `vppTechInfos`/`vppTechInfosSign`
+   * copied only from the verified linked order-data `verpflegungskonto`.
+   *
+   * Everything the child, account, offer, day, eligibility or price rejects here happens
+   * before dispatch, so nothing was sent. The form goes out exactly once through the private
+   * one-shot sender, which proves the session belongs to the preview's authenticated account
+   * with the sending bearer first. A `pinRequired` response is the typed `pin-needed`
+   * handoff; from then on there is no refresh, retry or replay. An unknown outcome raises
+   * `UnexpectedResponseError`, which carries no result: derive the `getMealOrderData`
+   * readback coordinates from the preview (`childId`, `childExternalId`, `parentAccountId`,
+   * with the preview day as `from` and `to`) and verify the day instead of resending.
+   * Each invocation attempts the dispatch exactly once; durable concurrency and idempotency
+   * across clients or processes are owned by the application's approval ledger. An in-memory
+   * consumed-instance guard cannot protect across those boundaries and is out of scope here.
+   */
+  async sendMealOrder(preview: MealOrderPreview): Promise<MealOrderSendResult> {
+    if (!(preview instanceof MealOrderPreview) || preview.intent !== "book") {
+      throw new KitaPlusConfigError(
+        "sendMealOrder requires the preview instance returned by prepareMealOrder.",
+      );
+    }
+    return this.#sendMealAction(preview);
+  }
+
+  async sendMealCancellation(preview: MealOrderPreview): Promise<MealOrderSendResult> {
+    if (!(preview instanceof MealOrderPreview) || preview.intent !== "cancel") {
+      throw new KitaPlusConfigError("sendMealCancellation requires a verified cancellation preview.");
+    }
+    return this.#sendMealAction(preview);
+  }
+
+  async #sendMealAction(preview: MealOrderPreview): Promise<MealOrderSendResult> {
+    const request: MealOrderPreviewRequest = {
+      childId: preview.childId,
+      childExternalId: preview.childExternalId,
+      parentAccountId: preview.parentAccountId,
+      date: preview.date,
+      variantId: preview.variantId,
+    };
+    const fresh = await this.#deriveMealAction(request, preview.intent).catch((error: unknown) => {
+      if (preview.intent === "cancel" && error instanceof UnexpectedResponseError) {
+        throw new MealOrderChangedError(["cancellation"]);
+      }
+      throw error;
+    });
+    const form = buildMealOrderSendForm(preview, fresh);
+
+    const path = "/vpp/bestellungen";
+    const response = await this.#sendOneShotForm(path, form, preview.authenticatedAccountId);
+    const outcome = this.#classifyMealOrderSendResponse(path, response);
+    return {
+      outcome,
+      source: { endpoint: path, method: "POST", query: {} },
+      readback: {
+        childId: preview.childId,
+        childExternalId: preview.childExternalId,
+        parentAccountId: preview.parentAccountId,
+        from: preview.date,
+        to: preview.date,
+      },
+    };
+  }
+
+  /** Complete, order-linked positive movements for the two possible accounting months. */
+  async listMealCancellationCredits(preview: MealOrderPreview) {
+    if (!(preview instanceof MealOrderPreview) || preview.intent !== "cancel" || preview.priorBookingId === null) {
+      throw new KitaPlusConfigError("A cancellation preview is required to read linked credit movements.");
+    }
+    const nowMonth = new Intl.DateTimeFormat("sv-SE", {
+      timeZone: "Europe/Berlin", year: "numeric", month: "2-digit",
+    }).format(this.#now());
+    const months = new Set([preview.date.slice(0, 7), nowMonth]);
+    const credits = new Map<number, { id: number; amount: string; cancelled: boolean }>();
+    const path = "/vpp/buchungen";
+    for (const month of months) {
+      const start = `${month}-01`;
+      const [year, monthNumber] = month.split("-").map(Number) as [number, number];
+      const last = new Date(Date.UTC(year, monthNumber, 0)).getUTCDate();
+      const { body } = await this.#authorizedJson(path, {
+        elternkontoId: preview.parentAccountId, vppKontoId: preview.mealAccountId,
+        startdatum: start, enddatum: `${month}-${last}`, page: 1, start: 0, limit: 100,
+      }, this.#maxJsonResponseBytes);
+      if (!isRecord(body) || !Array.isArray(body.data) || body.total !== body.data.length) return null;
+      for (const row of body.data) {
+        if (!isRecord(row) || !isRecord(row.bestellung) || row.bestellung.id !== preview.priorBookingId) continue;
+        const amount = mealAmount(row.betrag);
+        if (amount === null || typeof row.id !== "number" || !Number.isSafeInteger(row.id) || row.id <= 0) return null;
+        if (amount.startsWith("-") || !/[1-9]/.test(amount)) continue;
+        const entry = { id: row.id, amount, cancelled: row.bestellung.istAbbestellt === true };
+        const earlier = credits.get(entry.id);
+        if (earlier && (earlier.amount !== entry.amount || earlier.cancelled !== entry.cancelled)) return null;
+        credits.set(entry.id, entry);
+      }
+    }
+    return [...credits.values()];
+  }
+
+  #validatedMealOrderPreviewRequest(request: MealOrderPreviewRequest): MealOrderPreviewRequest {
+    if (!Number.isInteger(request.childId) || request.childId <= 0) {
+      throw new KitaPlusConfigError("childId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.childExternalId) || request.childExternalId <= 0) {
+      throw new KitaPlusConfigError("childExternalId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.parentAccountId) || request.parentAccountId <= 0) {
+      throw new KitaPlusConfigError("parentAccountId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.variantId) || request.variantId <= 0) {
+      throw new KitaPlusConfigError("variantId must be a positive integer.");
+    }
+    return { ...request, date: strictDateOnly(request.date, "date") };
+  }
+
+  /**
+   * Classification of the one-shot order response. `pinRequired` is the documented PIN
+   * handoff, explicit acceptance and documented rejection stay distinct, and everything
+   * unrecognized is an unknown outcome: the booking may or may not have been recorded, so
+   * the caller must re-check with `getMealOrderData` instead of resending.
+   */
+  #classifyMealOrderSendResponse(path: string, response: HttpResponse): MealOrderSendOutcome {
+    const json = tryParseJson(response.body);
+    const body = isRecord(json) ? json : undefined;
+    if (body?.isWartungAktiv === true) throw new MaintenanceError();
+    if (response.status === 429) {
+      throw new RateLimitedError(
+        path,
+        response.status,
+        parseRetryAfter(response.headers["retry-after"], this.#now()),
+      );
+    }
+    if (response.status >= 500) throw new UpstreamUnavailableError(path, response.status);
+    if (body) {
+      // A 401/403 after dispatch contradicts a documented handoff: the write
+      // state is uncertain, so the PIN flag is not trusted as proof that
+      // nothing was written.
+      const authRejected = response.status === 401 || response.status === 403;
+      if (body.pinRequired === true && !authRejected) return "pin-needed";
+      if (response.status >= 200 && response.status < 300 && body.success === true) return "accepted";
+      if (
+        body.success === false &&
+        response.status >= 400 &&
+        response.status < 500 &&
+        !authRejected
+      ) {
+        return "rejected";
+      }
+    }
+    throw new UnexpectedResponseError(
+      path,
+      response.status,
+      "the response does not carry a documented send outcome; the booking may or may not have been recorded.",
+    );
+  }
+
+  /**
+   * Absence reports visible to the logged-in account. The endpoint reads a non-paginated store,
+   * so the call takes no paging parameters and one response is the complete list; an empty
+   * `data` is a valid empty result. Absent identity references, dates and status stay null.
+   */
+  async listAbsenceReports(): Promise<AbsenceListResult> {
+    const path = "/abwesenheitsmeldung/getAbwesenheitsmeldungen";
+    const { body, source } = await this.#authorizedJson(path, {}, this.#maxJsonResponseBytes);
+    return { reports: parseAbsenceReports(body, { endpoint: path, status: 200 }), source };
+  }
+
+  /**
+   * Submit one new full-day absence for exactly one child, as the PWA form does: an Ext form
+   * with `startDatum`/`endDatum` as `DD.MM.YYYY`, `grund`, optional `sonstiges`, `grundText`
+   * for reason `other` and `wirdNachmelden=0` for illness. `kindId` is a JSON array with the
+   * single child id; `pin`, `abbestellungRequired` and `bestellungen` are always empty, because
+   * this client never submits a PIN and never cancels a meal order. A PIN or a cancellation
+   * requirement comes back as a distinct handoff outcome, never as an automatic retry.
+   *
+   * The form is dispatched exactly once through the private one-shot sender, which proves the
+   * session belongs to `expectedAccountId` (the `/benutzer/get_own` `data.id` namespace) with the
+   * same bearer first. After sending began the
+   * request is never refreshed, retried or replayed; an unknown outcome raises an error and the
+   * caller must re-check with `listAbsenceReports` instead of resending.
+   */
+  async sendAbsenceReport(request: AbsenceReportRequest): Promise<AbsenceSendResult> {
+    if (!Number.isInteger(request.childId) || request.childId <= 0) {
+      throw new KitaPlusConfigError("childId must be a positive integer.");
+    }
+    if (!Number.isInteger(request.expectedAccountId) || request.expectedAccountId <= 0) {
+      throw new KitaPlusConfigError("expectedAccountId must be a positive integer.");
+    }
+    if (request.reason !== "illness" && request.reason !== "vacation" && request.reason !== "other") {
+      throw new KitaPlusConfigError("reason must be 'illness', 'vacation' or 'other'.");
+    }
+    const startDate = strictDateOnly(request.startDate, "startDate");
+    const endDate = strictDateOnly(request.endDate, "endDate");
+    if (startDate > endDate) {
+      throw new KitaPlusConfigError("startDate must not be after endDate.");
+    }
+    const comment = typeof request.comment === "string" ? request.comment.trim() : "";
+    const reasonText = typeof request.reasonText === "string" ? request.reasonText.trim() : "";
+    if (request.reason === "other" && !reasonText) {
+      throw new KitaPlusConfigError("A non-empty reasonText is required for reason 'other'.");
+    }
+
+    const grund = request.reason === "illness" ? 1 : request.reason === "vacation" ? 2 : 3;
+    const form = new URLSearchParams();
+    form.set("startDatum", toGermanDate(startDate));
+    form.set("endDatum", toGermanDate(endDate));
+    form.set("grund", String(grund));
+    if (comment) form.set("sonstiges", comment);
+    if (request.reason === "other") form.set("grundText", reasonText);
+    if (request.reason === "illness") form.set("wirdNachmelden", "0");
+    form.set("kindId", JSON.stringify([request.childId]));
+    form.set("pin", "");
+    form.set("abbestellungRequired", "");
+    form.set("bestellungen", "");
+
+    const path = "/abwesenheitsmeldung/saveAbwesenheit";
+    const response = await this.#sendOneShotForm(path, form, request.expectedAccountId);
+    const outcome = this.#classifyOneShotFormResponse(path, response);
+    return { outcome, source: { endpoint: path, method: "POST", query: {} } };
   }
 
   /**
@@ -566,6 +839,141 @@ export class KitaPlusClient {
       }
       return { body, source: { endpoint: path, method: "GET", query: { ...query } } };
     }
+  }
+
+  /**
+   * Private one-shot mutation sender, kept for the later meal booking client as well. It gets a
+   * fresh access token (refreshing first when the margin requires it), proves through
+   * `/benutzer/get_own` with that same bearer that the session belongs to the expected
+   * authenticated user account id, then transmits the form exactly once with that exact token. `#authorizedJson` must never be
+   * used for sending: once the form dispatch began, no refresh, retry or replay is allowed,
+   * because a second attempt could duplicate the write.
+   */
+  async #sendOneShotForm(
+    path: string,
+    form: URLSearchParams,
+    expectedAccountId: number,
+  ): Promise<HttpResponse> {
+    const token = await this.#acquireAccessToken();
+    await this.#proveAccountIdentity(token, expectedAccountId);
+
+    let response: HttpResponse;
+    try {
+      response = await this.#transport.request({
+        method: "POST",
+        url: this.#url(path, {}),
+        headers: {
+          ...this.#authorizedHeaders(token),
+          "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+        },
+        body: form.toString(),
+        timeoutMs: this.#requestTimeoutMs,
+        maxResponseBytes: this.#maxJsonResponseBytes,
+      });
+    } catch (error) {
+      if (error instanceof TransportError || error instanceof ResponseTooLargeError) throw error;
+      throw new TransportError(undefined, safeDiagnostic(error));
+    }
+    return response;
+  }
+
+  /**
+   * Bounded identity check with the exact bearer that will send the mutation. It runs a single
+   * request without retries and fails closed before anything is transmitted; a mismatching
+   * account means no write happened at all.
+   */
+  async #proveAccountIdentity(token: string, expectedAccountId: number): Promise<void> {
+    const path = "/benutzer/get_own";
+    let response: HttpResponse;
+    try {
+      response = await this.#transport.request({
+        method: "GET",
+        url: this.#url(path, {}),
+        headers: this.#authorizedHeaders(token),
+        timeoutMs: this.#requestTimeoutMs,
+        maxResponseBytes: this.#maxJsonResponseBytes,
+      });
+    } catch (error) {
+      if (error instanceof TransportError || error instanceof ResponseTooLargeError) throw error;
+      throw new TransportError(undefined, safeDiagnostic(error));
+    }
+
+    const json = tryParseJson(response.body);
+    const body = isRecord(json) ? json : undefined;
+    if (body?.isWartungAktiv === true) throw new MaintenanceError();
+    if (response.status === 401 || response.status === 403) {
+      throw new ReauthRequiredError("access-denied");
+    }
+    if (response.status === 429) {
+      throw new RateLimitedError(
+        path,
+        response.status,
+        parseRetryAfter(response.headers["retry-after"], this.#now()),
+      );
+    }
+    if (response.status >= 500) throw new UpstreamUnavailableError(path, response.status);
+    if (response.status < 200 || response.status >= 300) {
+      throw new UpstreamRejectedError(path, response.status);
+    }
+    if (!body) {
+      throw new UnexpectedResponseError(path, response.status, "response body must be a JSON object.");
+    }
+    // An explicit `success:false` fails closed even when `data.id` would match:
+    // the upstream denied the identity read, so the bearer is never proven.
+    if (body.success === false) {
+      throw new UpstreamRejectedError(path, response.status);
+    }
+    const account = parseAccount(body, { endpoint: path, status: response.status });
+    if (account.id !== expectedAccountId) {
+      throw new InvalidInputError(
+        "The KitaPlus session belongs to a different account than expectedAccountId. Nothing was sent.",
+      );
+    }
+  }
+
+  /**
+   * Classification of a response that arrived after the one-shot send began. The documented
+   * handoff signals `pinNeeded` and `abbestellungNeeded` and explicit acceptance or rejection
+   * stay distinct; everything unrecognized is an unknown outcome and never a guess. Raw upstream
+   * error data is not exposed.
+   */
+  #classifyOneShotFormResponse(path: string, response: HttpResponse): AbsenceSendOutcome {
+    const json = tryParseJson(response.body);
+    const body = isRecord(json) ? json : undefined;
+    if (body?.isWartungAktiv === true) throw new MaintenanceError();
+    if (response.status === 429) {
+      throw new RateLimitedError(
+        path,
+        response.status,
+        parseRetryAfter(response.headers["retry-after"], this.#now()),
+      );
+    }
+    if (response.status >= 500) throw new UpstreamUnavailableError(path, response.status);
+    if (body) {
+      // A 401/403 after dispatch contradicts a documented handoff: the write
+      // state is uncertain, so the PIN/cancellation flags are not trusted as
+      // proof that nothing was written.
+      const authRejected = response.status === 401 || response.status === 403;
+      if (body.pinNeeded === true && !authRejected) return "pin-needed";
+      if (body.abbestellungNeeded === true && !authRejected) return "bestellung-cancellation-needed";
+      if (response.status >= 200 && response.status < 300 && body.success === true) return "accepted";
+      // An auth rejection after a just-proven bearer is contradictory for a mutation, so it
+      // stays an unknown outcome instead of a documented rejection.
+      if (
+        body.success === false &&
+        response.status >= 400 &&
+        response.status < 500 &&
+        response.status !== 401 &&
+        response.status !== 403
+      ) {
+        return "rejected";
+      }
+    }
+    throw new UnexpectedResponseError(
+      path,
+      response.status,
+      "the response does not carry a documented send outcome.",
+    );
   }
 
   async #acquireAccessToken(): Promise<string> {
@@ -1050,6 +1458,12 @@ function strictDateOnly(value: string, label: string): string {
     throw new KitaPlusConfigError(`${label} must be an existing calendar date in YYYY-MM-DD form.`);
   }
   return value;
+}
+
+/** A strict `YYYY-MM-DD` date as the zero-padded German `DD.MM.YYYY` the Ext form expects. */
+function toGermanDate(value: string): string {
+  const [year, month, day] = value.split("-");
+  return `${day}.${month}.${year}`;
 }
 
 function tryParseJson(body: Uint8Array): unknown {

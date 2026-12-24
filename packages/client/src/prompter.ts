@@ -76,21 +76,34 @@ export function createTerminalPrompter(streams: TerminalPrompterStreams = {}): P
         });
       });
     },
+    /**
+     * The label goes through readline (`setPrompt` + `prompt`) while the output
+     * hook is briefly unmuted, so readline's internal line state knows about it.
+     * A raw `output.write(label)` would be erased by readline's next line
+     * redraw (ESC[1G ESC[0J clears from column 1), which made the password and
+     * one-time-code prompts invisible. The answer itself is read through a
+     * one-shot `line` listener while the hook stays muted; `rl.question("")`
+     * would trigger another clearing redraw on top of the visible label.
+     */
     promptHidden(label: string): Promise<string> {
-      output.write(label);
-      muted = true;
       return new Promise((resolve, reject) => {
-        const onClose = (): void => {
-          muted = false;
-          reject(new PromptAbortedError());
-        };
-        rl.once("close", onClose);
-        rl.question("", (answer) => {
+        const onLine = (answer: string): void => {
           rl.removeListener("close", onClose);
           muted = false;
           output.write("\n");
           resolve(answer);
-        });
+        };
+        const onClose = (): void => {
+          rl.removeListener("line", onLine);
+          muted = false;
+          reject(new PromptAbortedError());
+        };
+        muted = false;
+        rl.setPrompt(label);
+        rl.prompt();
+        muted = true;
+        rl.once("line", onLine);
+        rl.once("close", onClose);
       });
     },
     output(line: string): void {

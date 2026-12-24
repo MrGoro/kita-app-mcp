@@ -3,9 +3,10 @@ import { parseArgs } from "node:util";
 import { readFileSync } from "node:fs";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { PromptAbortedError, TerminalRequiredError } from "kitaplus-client/prompter";
-import { KitaPlusError } from "kitaplus-client";
+import { KitaPlusError, TransportError } from "kitaplus-client";
 import { CliError } from "./errors.js";
 import {
+  runApprove,
   runAttachmentDownload,
   runEvents,
   runLogin,
@@ -31,6 +32,7 @@ Bedienung:
   kitaplus-mcp messages                     Mitteilungen suchen (--query, --source all|board|inbox, --from, --to, --limit, --cursor, --attachments)
   kitaplus-mcp message --ref REF            Klartext einer Mitteilung aus einem Listentreffer
   kitaplus-mcp attachment download          Anhangoriginal speichern (--message-ref, --attachment-ref, --out PATH)
+  kitaplus-mcp approve --ref REF            Lokalen Freigabeauftrag interaktiv freigeben oder ablehnen (nur mit Terminal)
   kitaplus-mcp serve http                   Produktiven MCP-Dienst (Streamable HTTP) starten
   kitaplus-mcp serve stdio                  Produktiven MCP-Dienst (stdio) starten
   kitaplus-mcp fixture serve|stdio          Synthetischen Fixture-Dienst starten (Transportprüfung ohne Konto)
@@ -40,7 +42,15 @@ Gemeinsame Optionen:
   --base-url URL    Nur synthetische Tests: Loopback-Origin der KitaPlus-API
 
 Umgebungsvariablen des Dienstes: KITAPLUS_BIND_HOST, KITAPLUS_PORT, KITAPLUS_STATE_DIR,
-KITAPLUS_MCP_HOSTS, KITAPLUS_MCP_TOKEN_FILE, KITAPLUS_INSTALLATION_KEY_FILE.
+KITAPLUS_MCP_HOSTS, KITAPLUS_MCP_TOKEN_FILE, KITAPLUS_INSTALLATION_KEY_FILE,
+KITAPLUS_ABSENCE_TOOLS (1, true oder on; schaltet bei serve http/stdio die opt-in-Tools
+kita_prepare_absence und kita_submit_absence frei), KITAPLUS_MEAL_BOOKING_TOOLS (1, true oder
+on; schaltet die unabhängigen opt-in-Tools kita_prepare_meal_booking und
+kita_submit_meal_booking frei) und KITAPLUS_MEAL_CANCELLATION_TOOLS (1, true oder on für
+Einzelstornos). Alle nutzen dasselbe Freigaberegister. Ohne Schreiboptionen bleiben sechs
+Lese-Tools. Standard-HTTP und stdio verwenden kitaplus-mcp approve. Mit einem separaten
+KITAPLUS_MCP_CONFIRMATION_TOKEN_FILE für den vertrauenswürdigen Host stellt serve http
+die Freigabe per MCP-Formular unter /mcp/confirmation bereit.
 `;
 
 /** Shared option definitions for every local command. */
@@ -100,13 +110,18 @@ function stringOption(values: Record<string, string | boolean | undefined>, name
  */
 function reportError(error: unknown): string {
   if (error instanceof TerminalRequiredError) {
-    return "login braucht ein interaktives Terminal.";
+    return "login und approve brauchen ein interaktives Terminal.";
   }
   if (error instanceof PromptAbortedError) {
     return "Die Eingabe wurde abgebrochen, bevor eine Antwort vollständig war.";
   }
   // Own validation/configuration errors and the typed client errors carry
-  // static, safe messages; anything unexpected stays opaque.
+  // static, safe messages; anything unexpected stays opaque. A transport
+  // error may carry a checked OS diagnostic (e.g. ECONNRESET); that code is
+  // safe to append because it never contains upstream text.
+  if (error instanceof TransportError && error.diagnostic !== undefined) {
+    return `${error.message} (${error.diagnostic})`;
+  }
   if (error instanceof CliError || error instanceof KitaPlusError) {
     return error.message;
   }
@@ -200,6 +215,12 @@ async function main(): Promise<void> {
       attachmentRef: required(values, "attachment-ref", command),
       out: required(values, "out", command),
     });
+    return;
+  }
+
+  if (command === "approve") {
+    const { values } = parseOptions(command, rest, { ref: { type: "string" } });
+    await runApprove(contextFrom(values), { ref: required(values, "ref", command) });
     return;
   }
 

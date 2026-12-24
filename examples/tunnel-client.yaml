@@ -1,0 +1,24 @@
+# Privater Secure MCP Tunnel. Keine echten Schlüssel in dieses Profil eintragen.
+# Der Tunnel-Client läuft hier auf demselben Host wie der MCP-Server.
+# Benötigte Umgebungsvariablen:
+# CONTROL_PLANE_TUNNEL_ID, CONTROL_PLANE_API_KEY, KITAPLUS_MCP_AUTHORIZATION.
+# Für die native Chat-Freigabe den Pfad /mcp/confirmation und den separaten
+# Host-Token verwenden. Details: docs/mcp-betrieb.md.
+config_version: 1
+control_plane:
+  base_url: https://api.openai.com
+log:
+  level: info
+  format: struct-text
+health:
+  listen_addr: 127.0.0.1:8080
+admin_ui:
+  open_browser: false
+mcp:
+  server_urls:
+    - channel: main
+      url: http://127.0.0.1:3000/mcp
+  extra_headers:
+    Authorization: env:KITAPLUS_MCP_AUTHORIZATION
+  oauth_discovery: disabled
+  startup_wait_timeout: 10s

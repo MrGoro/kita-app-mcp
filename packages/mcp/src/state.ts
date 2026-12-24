@@ -1,7 +1,6 @@
 /**
  * P4 private runtime state: the per-installation directory shared by the CLI
- * and the server processes. It holds exactly three private files and nothing
- * else:
+ * and the server processes. It holds the private files below:
  *
  * - `session.json` — the KitaPlus session, written only through
  *   `FileSessionStore` (owner-only mode and cross-process locking).
@@ -12,6 +11,10 @@
  * - `mcp-token` — the bearer token for the production HTTP endpoint. In a
  *   container it is usually provided externally through
  *   `KITAPLUS_MCP_TOKEN_FILE` instead.
+ *
+ * The approval ledger adds `approvals.sqlite` here, but only when the
+ * approval CLI or a future write flow opens it; the read-only services never
+ * create or touch that file.
  *
  * The directory default follows the platform convention of the client;
  * `KITAPLUS_STATE_DIR` overrides it (the container uses `/data`).
@@ -69,9 +72,11 @@ export function bearerTokenPath(stateDir: string, env: NodeJS.ProcessEnv = proce
 /**
  * Opens the state directory. An existing path must be a real directory owned
  * by this user with owner-only permissions, never a symbolic link and never
- * group/world accessible. A newly created directory is exactly 0700.
+ * group/world accessible. A newly created directory is exactly 0700. Shared
+ * with the approval ledger (`approvals.ts`), which stores its database here
+ * only when it is explicitly opened.
  */
-async function ensurePrivateDirectory(stateDir: string): Promise<void> {
+export async function ensurePrivateDirectory(stateDir: string): Promise<void> {
   let existed = true;
   try {
     await lstat(stateDir);
@@ -198,19 +203,7 @@ export async function loadOrCreateBearerToken(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string> {
   const configured = env.KITAPLUS_MCP_TOKEN_FILE?.trim();
-  if (configured) {
-    let raw: string;
-    try {
-      raw = await readFile(configured, "utf8");
-    } catch {
-      throw new CliError("The configured token file could not be read.");
-    }
-    const token = raw.trim();
-    if (!TOKEN_PATTERN.test(token)) {
-      throw new CliError("The token file must contain at least 32 base64url characters.");
-    }
-    return token;
-  }
+  if (configured) return readConfiguredBearerToken(configured);
   await ensurePrivateDirectory(stateDir);
   const path = bearerTokenPath(stateDir, env);
   try {
@@ -228,4 +221,17 @@ export async function loadOrCreateBearerToken(
     throw new CliError("The token file must contain at least 32 base64url characters.");
   }
   return winner;
+}
+
+export async function readConfiguredBearerToken(path: string): Promise<string> {
+  let token: string;
+  try {
+    token = (await readFile(path, "utf8")).trim();
+  } catch {
+    throw new CliError("The configured token file could not be read.");
+  }
+  if (!TOKEN_PATTERN.test(token)) {
+    throw new CliError("The token file must contain at least 32 base64url characters.");
+  }
+  return token;
 }

@@ -1,6 +1,6 @@
 # kitaplus-mcp
 
-MCP-Server für den lesenden Zugriff auf Termine, Mitteilungen, Originalanhänge und Verpflegungsdaten der KitaPlus-Eltern-App. Voraussetzung ist Node.js 26 ab 26.14.0.
+MCP-Server für Termine, Mitteilungen, Originalanhänge und Verpflegungsdaten der KitaPlus-Eltern-App. Der Server startet im Lesemodus. Optionale Buchungen, Abbestellungen und Abwesenheitsmeldungen erfordern eine persönliche Freigabe. Voraussetzung ist Node.js 26 ab 26.14.0.
 
 ## Lokal anmelden und starten
 

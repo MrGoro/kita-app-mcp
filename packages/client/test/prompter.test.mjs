@@ -24,6 +24,14 @@ function fakeTerminal() {
   return { input, output, captured: () => text };
 }
 
+/** The bytes between the last occurrence of `label` and the next newline. */
+function tailAfterLabel(text, label) {
+  const index = text.lastIndexOf(label);
+  assert.notEqual(index, -1, `${label} must appear in the output`);
+  const newline = text.indexOf("\n", index);
+  return text.slice(index + label.length, newline === -1 ? text.length : newline);
+}
+
 test("prompt writes its label and resolves with the typed line", async () => {
   const terminal = fakeTerminal();
   const io = createTerminalPrompter(terminal);
@@ -34,7 +42,7 @@ test("prompt writes its label and resolves with the typed line", async () => {
   io.close?.();
 });
 
-test("the hidden prompt writes its label and never writes the secret", async () => {
+test("the hidden prompt keeps its label visible and never writes the secret", async () => {
   const terminal = fakeTerminal();
   const io = createTerminalPrompter(terminal);
   const answer = io.promptHidden("Passwort: ");
@@ -44,10 +52,17 @@ test("the hidden prompt writes its label and never writes the secret", async () 
   const captured = terminal.captured();
   assert.match(captured, /Passwort: /, "the label must be written");
   assert.equal(captured.includes(SECRET), false, "the secret must never be written");
+  // A readline line redraw (ESC[0J erases from column 1) after the label would
+  // wipe it from the screen; the label must be the last thing on its line.
+  assert.equal(
+    tailAfterLabel(captured, "Passwort: ").includes("\u001b[0J"),
+    false,
+    "the label must not be erased by a line redraw after it was written",
+  );
   io.close?.();
 });
 
-test("two hidden prompts in a row keep hiding and resolve both answers", async () => {
+test("two hidden prompts in a row keep both labels visible", async () => {
   const terminal = fakeTerminal();
   const io = createTerminalPrompter(terminal);
   const password = io.promptHidden("Passwort: ");
@@ -56,7 +71,11 @@ test("two hidden prompts in a row keep hiding and resolve both answers", async (
   const code = io.promptHidden("Einmalcode: ");
   terminal.input.write("654321\n");
   assert.equal(await code, "654321");
-  assert.equal(terminal.captured().includes(SECRET), false, "no secret may appear anywhere");
+
+  const captured = terminal.captured();
+  assert.equal(captured.includes(SECRET), false, "no secret may appear anywhere");
+  assert.equal(tailAfterLabel(captured, "Passwort: ").includes("\u001b[0J"), false);
+  assert.equal(tailAfterLabel(captured, "Einmalcode: ").includes("\u001b[0J"), false);
   io.close?.();
 });
 

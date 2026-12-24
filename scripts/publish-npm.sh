@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-directory="${1:?Usage: publish-release.sh <tarball-directory>}"
+directory="${1:?Usage: publish-npm.sh <tarball-directory>}"
 version="${RELEASE_VERSION:?}"
 tag="v$version"
-digest="${RELEASE_IMAGE_DIGEST:?}"
-image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
 registry="https://registry.npmjs.org"
 packages=(kitaplus-client kitaplus-mcp)
 
@@ -13,17 +11,7 @@ test "$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)" = public
 test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.draft or .prerelease')" = false
 
 scratch="$(mktemp -d)"
-export DOCKER_CONFIG="$scratch/docker"
 trap 'rm -rf -- "$scratch"' EXIT
-
-registry_digest() {
-  docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -er .digest
-}
-
-tag_image() {
-  docker buildx imagetools create --prefer-index=false --tag "$1" "$image@$digest"
-  test "$(registry_digest "$1")" = "$digest"
-}
 
 npm_integrity() {
   # A missing version can be published. Authentication or transport errors
@@ -43,20 +31,6 @@ npm_latest() {
     "$registry/-/package/$1/dist-tags" | jq -r '.latest // empty'
 }
 
-printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-version_tag="$image:$tag"
-if existing_digest="$(registry_digest "$version_tag" 2> "$scratch/image-error")"; then
-  if [[ "$existing_digest" != "$digest" ]]; then
-    echo "Refusing to overwrite $version_tag with a different digest." >&2
-    exit 1
-  fi
-elif grep -Fq "$version_tag: not found" "$scratch/image-error"; then
-  tag_image "$version_tag"
-else
-  cat "$scratch/image-error" >&2
-  exit 1
-fi
-
 for package in "${packages[@]}"; do
   tarball="$directory/$package-$version.tgz"
   expected="$(node -e 'const hash = require("node:crypto").createHash("sha512"); hash.update(require("node:fs").readFileSync(process.argv[1])); console.log("sha512-" + hash.digest("base64"));' "$tarball")"
@@ -75,9 +49,8 @@ for package in "${packages[@]}"; do
   fi
 done
 
-# Use GitHub's designated latest stable release so an older retry does not
-# roll back either registry when another release is already marked latest.
-latest_tag="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)"
+# An older retry must not move latest back to a previous release.
+latest_tag="$(gh repo view "$GITHUB_REPOSITORY" --json latestRelease --jq '.latestRelease.tagName // ""')"
 if [[ "$tag" == "$latest_tag" ]]; then
   for package in "${packages[@]}"; do
     current="$(npm_latest "$package")"
@@ -86,9 +59,8 @@ if [[ "$tag" == "$latest_tag" ]]; then
       test "$(npm_latest "$package")" = "$version"
     fi
   done
-  tag_image "$image:latest"
 fi
 
 # shellcheck disable=SC2016 # Literal backticks format the Markdown summary.
-printf 'Release `%s`\n\n- npm: `%s@%s`, `%s@%s`\n- GHCR: `%s` (`%s`)\n' \
-  "$tag" "${packages[0]}" "$version" "${packages[1]}" "$version" "$version_tag" "$digest" >> "$GITHUB_STEP_SUMMARY"
+printf 'Release `%s`\n\n- npm: `%s@%s`, `%s@%s`\n' \
+  "$tag" "${packages[0]}" "$version" "${packages[1]}" "$version" >> "$GITHUB_STEP_SUMMARY"

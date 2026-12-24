@@ -12,14 +12,16 @@
 
 import { open } from "node:fs/promises";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
-import { createTerminalPrompter } from "kitaplus-client/prompter";
+import { createTerminalPrompter, TerminalRequiredError } from "kitaplus-client/prompter";
 import {
   FileSessionStore,
   KitaPlusClient,
   ReauthRequiredError,
   SessionStateUncertainError,
+  type TwoFactorMethod,
 } from "kitaplus-client";
 import { CliError } from "./errors.js";
+import { openApprovalLedger, renderApprovalSummary } from "./approvals.js";
 import {
   createProductionServer,
   projectAttachmentMetadata,
@@ -27,7 +29,14 @@ import {
   projectFindMessages,
   projectMessageDetail,
 } from "./production-server.js";
-import { createProductionServices, serveProduction } from "./production-runtime.js";
+import {
+  createProductionServices,
+  absenceToolsEnabled,
+  mealBookingToolsEnabled,
+  mealCancellationToolsEnabled,
+  productionToolServices,
+  serveProduction,
+} from "./production-runtime.js";
 import { sessionPath } from "./state.js";
 import type { CalendarEventTypeFilter } from "./calendar-service.js";
 
@@ -102,7 +111,7 @@ export async function runLogin(context: CommandContext): Promise<void> {
     const password = await io.promptHidden("Passwort: ");
     let result = await client.login({ username, password, rememberMe: true });
     if (result.status === "two-factor-required") {
-      io.output(`Zweiter Faktor erforderlich (${result.challenge.method}).`);
+      io.output(twoFactorHint(result.challenge.method));
       const authCode = await io.promptHidden("Einmalcode: ");
       result = await client.completeTwoFactor({ username, password, authCode, rememberMe: true });
     }
@@ -113,6 +122,17 @@ export async function runLogin(context: CommandContext): Promise<void> {
   } finally {
     io.close?.();
   }
+}
+
+/** Human-readable hint for the second-factor method KitaPlus requires. */
+function twoFactorHint(method: TwoFactorMethod): string {
+  if (method === "totp") {
+    return "Zweiter Faktor erforderlich: Bitte den 6-stelligen Code aus deiner Authenticator-App eingeben.";
+  }
+  if (method === "email-code") {
+    return "Zweiter Faktor erforderlich: KitaPlus hat einen Einmalcode per E-Mail geschickt.";
+  }
+  return "Zweiter Faktor erforderlich: Bitte den Einmalcode eingeben.";
 }
 
 /** Safe session status without tokens; never prompts and never logs credentials. */
@@ -201,6 +221,54 @@ export async function runAttachmentDownload(
   outputJson({ ...projectAttachmentMetadata(result), path: args.out });
 }
 
+/**
+ * `kitaplus-mcp approve` — the only human approval path of F2. It fails closed
+ * before the ledger is opened unless interactive stdin and a visible terminal
+ * output are present, then shows the complete stable summary of one stored
+ * proposal. Only an explicit `Ja` or `Nein` decides; any other answer leaves
+ * the proposal pending. After a decision — or a replay of an already decided
+ * proposal — only the ref and the status are reported, never the raw effect
+ * or internal identifiers. Nothing here approves through a reference, a
+ * model boolean or a token, and nothing confirms automatically.
+ */
+export async function runApprove(context: CommandContext, args: { ref: string }): Promise<void> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new TerminalRequiredError();
+  }
+  const io = createTerminalPrompter();
+  try {
+    const ledger = await openApprovalLedger(context.stateDir);
+    try {
+      const current = ledger.get(args.ref);
+      if (!current) {
+        throw new CliError("Zu dieser Auftragsreferenz ist kein Freigabeauftrag gespeichert.");
+      }
+      if (current.status !== "proposed") {
+        // The decision is final: report ref and status, never decide again.
+        outputJson({ ref: current.ref, status: current.status });
+        return;
+      }
+      io.output(renderApprovalSummary(current));
+      const answer = (await io.prompt("Diesen Auftrag genau so ausführen? (Ja/Nein): ")).trim();
+      const decision =
+        answer === "Ja" || answer === "ja" ? "approve" :
+        answer === "Nein" || answer === "nein" ? "deny" :
+        null;
+      if (decision === null) {
+        // Only an explicit Ja or Nein decides; anything else leaves the
+        // proposal pending.
+        throw new CliError("Als Antwort ist nur Ja oder Nein gültig; der Auftrag bleibt offen.");
+      }
+      const decided = ledger.decide(current.ref, decision);
+      outputJson({ ref: decided.ref, status: decided.status });
+    } finally {
+      ledger.close();
+    }
+  } finally {
+    io.close?.();
+  }
+}
+
 /** `kitaplus-mcp serve http` — the production Streamable HTTP endpoint. */
 export async function runServeHttp(context: CommandContext, version: string): Promise<void> {
   const http = await serveProduction(version, { ...context, env: process.env });
@@ -216,11 +284,14 @@ export async function runServeHttp(context: CommandContext, version: string): Pr
 
 /** `kitaplus-mcp serve stdio` — the same tool catalog over stdio. */
 export async function runServeStdio(context: CommandContext, version: string): Promise<void> {
-  const services = await createProductionServices(context);
-  const server = createProductionServer(version, {
-    calendar: services.calendar,
-    messages: services.messages,
-    meals: services.meals,
+  // The opt-in flags are read from the process environment, exactly like the
+  // HTTP surface; the default catalog stays the six read tools.
+  const services = await createProductionServices({
+    ...context,
+    absence: absenceToolsEnabled(),
+    mealBooking: mealBookingToolsEnabled(),
+    mealCancellation: mealCancellationToolsEnabled(),
   });
+  const server = createProductionServer(version, productionToolServices(services));
   await server.connect(new StdioServerTransport());
 }

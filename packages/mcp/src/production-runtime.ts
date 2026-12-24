@@ -16,23 +16,30 @@
  *   secrets are logged.
  */
 
-import { timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import {
   hostHeaderValidation,
   NodeStreamableHTTPServerTransport,
   originValidation,
+  toNodeHandler,
 } from "@modelcontextprotocol/node";
+import { createMcpHandler, createRequestStateCodec } from "@modelcontextprotocol/server";
 import { FileSessionStore, KitaPlusClient } from "kitaplus-client";
+import { AbsenceService } from "./absence-service.js";
+import { openApprovalLedger, type ApprovalLedger } from "./approvals.js";
+import { MealBookingService } from "./meal-booking-service.js";
 import { CalendarService } from "./calendar-service.js";
+import { createActionCards } from "./action-card.js";
 import { MealService } from "./meal-service.js";
 import { MessageService } from "./message-service.js";
 import { CliError } from "./errors.js";
-import { createProductionServer, MAX_ORIGINAL_BYTES } from "./production-server.js";
+import { createProductionServer, MAX_ORIGINAL_BYTES, type Continuation, type ProductionServerServices } from "./production-server.js";
 import {
   loadOrCreateBearerToken,
   loadOrCreateInstallationKey,
+  readConfiguredBearerToken,
   resolveStateDir,
   sessionPath,
 } from "./state.js";
@@ -44,11 +51,65 @@ import {
  */
 export const MAX_MCP_REQUEST_BYTES = 64 * 1024;
 
+/** Accepted values of the opt-in write flags; anything else is a startup error. */
+const OPT_IN_FLAG_VALUES = new Set(["1", "true", "on"]);
+
+function optInFlagEnabled(env: NodeJS.ProcessEnv, name: string): boolean {
+  const value = env[name]?.trim().toLowerCase();
+  if (value === undefined || value === "") return false;
+  if (!OPT_IN_FLAG_VALUES.has(value)) {
+    throw new CliError(`${name} must be 1, true or on (or unset).`);
+  }
+  return true;
+}
+
+/**
+ * The opt-in flag for the two absence tools, read from the environment of the
+ * CLI or the container. Unset or empty keeps the default six-read catalog;
+ * `1`, `true` or `on` enables `kita_prepare_absence` and `kita_submit_absence`.
+ * The flag only registers the tools: a send still requires a previously
+ * prepared proposal that the private operator approved with
+ * `kitaplus-mcp approve` in the same state directory, so no flag ever grants
+ * write access to a read-only invocation.
+ */
+export function absenceToolsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return optInFlagEnabled(env, "KITAPLUS_ABSENCE_TOOLS");
+}
+
+/**
+ * The independent opt-in flag for the two meal-booking tools. Unset or empty
+ * keeps the default six-read catalog; `1`, `true` or `on` enables
+ * `kita_prepare_meal_booking` and `kita_submit_meal_booking`. When both
+ * write flags are set, both workflows share the one approval ledger of the
+ * same state directory. Like the absence flag, this one only registers the
+ * tools: a send still requires a prepared proposal that the private operator
+ * approved with `kitaplus-mcp approve`.
+ */
+export function mealBookingToolsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return optInFlagEnabled(env, "KITAPLUS_MEAL_BOOKING_TOOLS");
+}
+
+export function mealCancellationToolsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return optInFlagEnabled(env, "KITAPLUS_MEAL_CANCELLATION_TOOLS");
+}
+
 export interface ProductionServices {
   client: KitaPlusClient;
   calendar: CalendarService;
   messages: MessageService;
   meals: MealService;
+  /**
+   * The approval ledger and the enabled write workflows, present only for an
+   * explicitly enabled installation. Both opt-ins share the one ledger of the
+   * state directory, and the read-only services never open the ledger storage.
+   */
+  ledger?: ApprovalLedger;
+  absence?: AbsenceService;
+  /** The isolated meal-booking workflow, present only when its own flag is enabled. */
+  mealBooking?: MealBookingService;
+  mealCancellation?: MealBookingService;
+  /** The authenticated parent account id of the current session. */
+  authenticatedAccountId?: () => Promise<number>;
 }
 
 export interface ProductionServicesOptions {
@@ -58,6 +119,11 @@ export interface ProductionServicesOptions {
   baseUrl?: string;
   /** Injectable clock for deterministic service tests. */
   now?: () => number;
+  /** Build the approval ledger and the absence service; only for an explicitly enabled installation. */
+  absence?: boolean;
+  /** Build the meal-booking service on the same shared ledger; an independent opt-in. */
+  mealBooking?: boolean;
+  mealCancellation?: boolean;
 }
 
 /**
@@ -82,7 +148,7 @@ export async function createProductionServices(
     maxAttachmentBytes: MAX_ORIGINAL_BYTES,
     ...(options.now ? { now: options.now } : {}),
   });
-  return {
+  const services: ProductionServices = {
     client,
     calendar: new CalendarService(client, options.now ? { now: options.now } : {}),
     messages: new MessageService(client, {
@@ -93,6 +159,39 @@ export async function createProductionServices(
       ...(options.now ? { now: options.now } : {}),
       installationKey,
     }),
+  };
+  if (options.absence || options.mealBooking || options.mealCancellation) {
+    // Only the explicitly enabled path opens the ledger storage, and every
+    // enabled workflow of this state directory shares the one ledger.
+    const ledger = await openApprovalLedger(stateDir, options.now ? { now: options.now } : {});
+    services.ledger = ledger;
+    if (options.absence) {
+      services.absence = new AbsenceService(client, ledger, {
+        installationKey,
+        ...(options.now ? { now: options.now } : {}),
+      });
+    }
+    if (options.mealBooking || options.mealCancellation) {
+      const meals = new MealBookingService(client, ledger, {
+        installationKey,
+        ...(options.now ? { now: options.now } : {}),
+      });
+      if (options.mealBooking) services.mealBooking = meals;
+      if (options.mealCancellation) services.mealCancellation = meals;
+    }
+    services.authenticatedAccountId = async () => (await client.getAccountId()).id;
+  }
+  return services;
+}
+
+export function productionToolServices(services: ProductionServices): ProductionServerServices {
+  const { calendar, messages, meals, absence, mealBooking, mealCancellation, authenticatedAccountId } = services;
+  return {
+    calendar, messages, meals,
+    ...(absence && authenticatedAccountId ? { absence: { service: absence, authenticatedAccountId } } : {}),
+    ...(mealBooking && authenticatedAccountId ? { mealBooking: { service: mealBooking, authenticatedAccountId } } : {}),
+    ...(mealCancellation && authenticatedAccountId
+      ? { mealCancellation: { service: mealCancellation, authenticatedAccountId } } : {}),
   };
 }
 
@@ -120,8 +219,40 @@ export async function serveProduction(
   // Production always requires the bearer token, even on loopback.
   const token = await loadOrCreateBearerToken(stateDir, env);
   const expectedAuthorization = Buffer.from(`Bearer ${token}`);
+  const hostTokenFile = env.KITAPLUS_MCP_CONFIRMATION_TOKEN_FILE?.trim();
+  const hostToken = hostTokenFile ? await readConfiguredBearerToken(hostTokenFile) : null;
+  if (hostToken !== null && (hostToken.length < 43 || hostToken === token)) {
+    throw new CliError("Chat confirmation requires a separate private host token of at least 43 base64url characters.");
+  }
 
-  const services = await createProductionServices(options, env);
+  const services = await createProductionServices(
+    {
+      ...options,
+      absence: absenceToolsEnabled(env),
+      mealBooking: mealBookingToolsEnabled(env),
+      mealCancellation: mealCancellationToolsEnabled(env),
+    },
+    env,
+  );
+  const toolServices = productionToolServices(services);
+  const expectedHostAuthorization = hostToken ? Buffer.from(`Bearer ${hostToken}`) : null;
+  let nativeHandler: ReturnType<typeof toNodeHandler> | undefined;
+  if (hostToken) {
+    const ledger = services.ledger;
+    if (!ledger) throw new CliError("Chat confirmation requires at least one enabled write workflow.");
+    const installationKey = await loadOrCreateInstallationKey(stateDir, env);
+    const key = createHmac("sha256", installationKey).update("kitaplus-native-confirmation/v1\0").update(hostToken).digest();
+    const codec = createRequestStateCodec<Continuation>({ key, ttlSeconds: 300 });
+    const hostId = createHash("sha256").update(hostToken).digest("hex");
+    const cards = createActionCards();
+    nativeHandler = toNodeHandler(createMcpHandler(
+      () => createProductionServer(version, {
+        ...toolServices,
+        trustedConfirmation: { hostId, codec, ledger, cards },
+      }),
+      { legacy: "reject", maxRequestBodySize: MAX_MCP_REQUEST_BYTES },
+    ), { onerror: () => {} });
+  }
   const extraHosts = env.KITAPLUS_MCP_HOSTS?.split(",").map((host) => host.trim()).filter(Boolean) ?? [];
   const validateHost = hostHeaderValidation(["localhost", "127.0.0.1", "[::1]", ...extraHosts]);
   // The endpoint is server-to-server and does not accept browser origins.
@@ -138,13 +269,15 @@ export async function serveProduction(
       return;
     }
 
-    if (req.url !== "/mcp") {
+    const native = req.url === "/mcp/confirmation";
+    if (native ? !nativeHandler : req.url !== "/mcp") {
       res.writeHead(404).end();
       return;
     }
 
     const supplied = Buffer.from(req.headers.authorization ?? "");
-    if (supplied.length !== expectedAuthorization.length || !timingSafeEqual(supplied, expectedAuthorization)) {
+    const expected = native ? expectedHostAuthorization : expectedAuthorization;
+    if (!expected || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
       res.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
       return;
     }
@@ -154,11 +287,17 @@ export async function serveProduction(
       return;
     }
 
-    const mcp = createProductionServer(version, {
-      calendar: services.calendar,
-      messages: services.messages,
-      meals: services.meals,
-    });
+    if (native && nativeHandler) {
+      try {
+        await nativeHandler(req, res);
+      } catch {
+        if (res.headersSent) res.destroy();
+        else res.writeHead(500).end();
+      }
+      return;
+    }
+
+    const mcp = createProductionServer(version, toolServices);
     const transport = new NodeStreamableHTTPServerTransport({
       enableJsonResponse: true,
       maxRequestBodySize: MAX_MCP_REQUEST_BYTES,
@@ -180,5 +319,7 @@ export async function serveProduction(
   const listening = once(http, "listening");
   http.listen(port, bindHost);
   await listening;
+  // The enabled installation owns the ledger for the lifetime of the endpoint.
+  http.once("close", () => services.ledger?.close());
   return http;
 }

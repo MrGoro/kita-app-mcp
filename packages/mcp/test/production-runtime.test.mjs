@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { FileSessionStore } from "kitaplus-client";
 import { serveProduction, MAX_MCP_REQUEST_BYTES } from "../dist/production-runtime.js";
 import { makeSession, NOW, startServer } from "../../client/test-support/upstream.mjs";
@@ -131,8 +132,8 @@ async function stop(server) {
 }
 
 /** One raw JSON-RPC POST against /mcp. */
-async function rpc(port, token, body, headers = {}) {
-  const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+async function rpc(port, token, body, headers = {}, path = "/mcp") {
+  const res = await fetch(`http://127.0.0.1:${port}${path}`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -163,6 +164,59 @@ async function callTool(port, token, name, args) {
   assert.equal(res.body.error, undefined, JSON.stringify(res.body));
   return res.body.result;
 }
+
+test("the production confirmation endpoint requires its separate private host credential", async (t) => {
+  const dir = await tempStateDir();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const token = randomBytes(32).toString("base64url");
+  const hostToken = randomBytes(32).toString("base64url");
+  const tokenFile = join(dir, "regular-token");
+  const hostTokenFile = join(dir, "host-token");
+  await writeFile(tokenFile, token, { mode: 0o600 });
+  await writeFile(hostTokenFile, hostToken, { mode: 0o600 });
+  const env = {
+    KITAPLUS_PORT: "0", KITAPLUS_MCP_TOKEN_FILE: tokenFile,
+    KITAPLUS_ABSENCE_TOOLS: "1", KITAPLUS_MEAL_BOOKING_TOOLS: "1", KITAPLUS_MEAL_CANCELLATION_TOOLS: "1",
+  };
+  const regular = await serveProduction("9.9.9", { stateDir: dir, env });
+  const disabled = await fetch(`http://127.0.0.1:${regular.address().port}/mcp/confirmation`, { method: "POST" });
+  assert.equal(disabled.status, 404);
+  await stop(regular);
+  await assert.rejects(serveProduction("9.9.9", {
+    stateDir: dir, env: { ...env, KITAPLUS_MCP_CONFIRMATION_TOKEN_FILE: tokenFile },
+  }), /separate private host token/);
+  const server = await serveProduction("9.9.9", {
+    stateDir: dir, env: { ...env, KITAPLUS_MCP_CONFIRMATION_TOKEN_FILE: hostTokenFile },
+  });
+  t.after(() => stop(server));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  for (const [path, credential] of [["/mcp/confirmation", token], ["/mcp", hostToken]]) {
+    const response = await fetch(`${base}${path}`, { method: "POST", headers: { authorization: `Bearer ${credential}` } });
+    assert.equal(response.status, 401);
+  }
+  const client = new Client({ name: "trusted-host-test", version: "1.0.0" }, {
+    versionNegotiation: { mode: { pin: "2026-07-28" } },
+  });
+  await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp/confirmation`), {
+    authProvider: { token: async () => hostToken },
+  }));
+  try {
+    const { tools } = await client.listTools();
+    const names = tools.map(({ name }) => name).sort();
+    assert.deepEqual(names, [
+      "kita_book_meal", "kita_book_meals", "kita_cancel_meal", "kita_decide_action_card", "kita_find_messages", "kita_get_attachment",
+      "kita_get_meal_balance", "kita_get_message", "kita_list_events", "kita_list_meal_bookings", "kita_report_absence",
+    ]);
+    const actionDecisionTool = tools.find(({ name }) => name === "kita_decide_action_card");
+    assert.deepEqual(actionDecisionTool._meta.ui, { visibility: ["app"] });
+    for (const name of ["kita_book_meal", "kita_book_meals", "kita_cancel_meal", "kita_report_absence"]) {
+      assert.equal(tools.find((tool) => tool.name === name)._meta.ui.resourceUri,
+        "ui://kitaplus/action-confirmation-v2.html");
+    }
+  } finally {
+    await client.close();
+  }
+});
 
 function spawnCli(args, { stdin } = {}) {
   const child = spawn(process.execPath, [CLI, ...args], { stdio: ["pipe", "pipe", "pipe"] });

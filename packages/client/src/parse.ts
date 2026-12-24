@@ -16,6 +16,7 @@ import type {
   MealVariant,
   NamedGroup,
   ParentAccountSummary,
+  AbsenceReport,
 } from "./types.js";
 
 export interface ParseContext {
@@ -184,11 +185,107 @@ export function parseMealAccounts(body: Record<string, unknown>, context: ParseC
   });
 }
 
+/**
+ * Absence reports from `GET /abwesenheitsmeldung/getAbwesenheitsmeldungen`. The controller reads
+ * a non-paginated store, so there is no `total` and an empty `data` is a valid, complete result.
+ * Only the evidenced row fields are projected; absent identity references, dates and status stay
+ * null instead of being guessed.
+ */
+export function parseAbsenceReports(body: Record<string, unknown>, context: ParseContext): AbsenceReport[] {
+  const data = requiredArray(body.data, context, "data");
+  return data.map((value, index) => {
+    const path = `data[${index}]`;
+    const report = requiredRecord(value, context, path);
+    return {
+      id: requiredNumber(report.id, context, `${path}.id`),
+      reason: optionalChoiceNumber(report.grund, [1, 2, 3], context, `${path}.grund`),
+      startDate: parseAbsenceDate(report.startdatum, context, `${path}.startdatum`),
+      endDate: parseAbsenceDate(report.enddatum, context, `${path}.enddatum`),
+      status: optionalChoiceNumber(report.status, [3, 4], context, `${path}.status`),
+      childId: optionalReferenceId(report.kind, context, `${path}.kind`),
+      facilityId: optionalReferenceId(report.einrichtung, context, `${path}.einrichtung`),
+      raw: report,
+    };
+  });
+}
+
+/**
+ * An evidenced absence day as `YYYY-MM-DD` (optionally `YYYY-MM-DDT00:00:00`) or German
+ * `DD.MM.YYYY`, normalized to the strict existing local date. Missing or null stays null;
+ * any other shape is unexpected and never guessed.
+ */
+function parseAbsenceDate(value: unknown, context: ParseContext, path: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") {
+    throw new UnexpectedResponseError(context.endpoint, context.status, `${path} must be a string.`);
+  }
+  let day: string | undefined;
+  const iso = /^(\d{4}-\d{2}-\d{2})(?:T00:00:00)?$/.exec(value);
+  if (iso) {
+    day = iso[1];
+  } else {
+    const german = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(value);
+    if (german) day = `${german[3]}-${german[2]}-${german[1]}`;
+  }
+  if (!day || !isExistingCalendarDate(day)) {
+    throw new UnexpectedResponseError(
+      context.endpoint,
+      context.status,
+      `${path} must be a date as YYYY-MM-DD or DD.MM.YYYY.`,
+    );
+  }
+  return day;
+}
+
+/** One of the documented enum numbers; absent or null stays null, anything else is unexpected. */
+function optionalChoiceNumber<T extends number>(
+  value: unknown,
+  allowed: readonly T[],
+  context: ParseContext,
+  path: string,
+): T | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "number" || !allowed.includes(value as T)) {
+    throw new UnexpectedResponseError(
+      context.endpoint,
+      context.status,
+      `${path} must be one of ${allowed.join(", ")}.`,
+    );
+  }
+  return value as T;
+}
+
+/**
+ * A reference to a child or facility. The evidenced shapes are a bare id and a record carrying
+ * `id`; anything else is unexpected, never guessed.
+ */
+function optionalReferenceId(value: unknown, context: ParseContext, path: string): number | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new UnexpectedResponseError(context.endpoint, context.status, `${path} must be a number.`);
+    }
+    return value;
+  }
+  if (typeof value === "object" && !Array.isArray(value) && "id" in value) {
+    return optionalNumber((value as Record<string, unknown>).id, context, `${path}.id`);
+  }
+  throw new UnexpectedResponseError(
+    context.endpoint,
+    context.status,
+    `${path} must be a number or an object with an id.`,
+  );
+}
+
 function parseMealDay(value: unknown, context: ParseContext, path: string): MealDay {
   const day = requiredRecord(value, context, path);
   const meals = offersArray(day.mahlzeitArten, context, `${path}.mahlzeitArten`);
+  const closure = day.schliesstag == null
+    ? null
+    : requiredRecord(day.schliesstag, context, `${path}.schliesstag`);
   return {
     date: parseWireDate(day.datum, context, `${path}.datum`),
+    ...(closure ? { orderingClosure: { reason: optionalString(closure.name, context, `${path}.schliesstag.name`) } } : {}),
     mealTypes:
       meals === null
         ? null
@@ -246,30 +343,47 @@ export function isExistingCalendarDate(value: string): boolean {
 function parseMealType(value: unknown, context: ParseContext, path: string): MealType {
   const mealType = requiredRecord(value, context, path);
   const variants = offersArray(mealType.varianten, context, `${path}.varianten`);
+  const isOrderable = optionalBoolean(mealType.istBestellbar, context, `${path}.istBestellbar`);
   return {
     id: optionalNumber(mealType.id, context, `${path}.id`),
     name: optionalString(mealType.name, context, `${path}.name`),
-    isOrderable: optionalBoolean(mealType.istBestellbar, context, `${path}.istBestellbar`),
+    isOrderable,
     isCancellable: optionalBoolean(mealType.istAbbestellbar, context, `${path}.istAbbestellbar`),
     variants:
       variants === null
         ? null
         : variants.map((variant, index) =>
-            parseMealVariant(variant, context, `${path}.varianten[${index}]`),
+            parseMealVariant(variant, context, `${path}.varianten[${index}]`, isOrderable),
           ),
     raw: mealType,
   };
 }
 
-function parseMealVariant(value: unknown, context: ParseContext, path: string): MealVariant {
+function parseMealVariant(
+  value: unknown,
+  context: ParseContext,
+  path: string,
+  mealTypeIsOrderable: boolean | null,
+): MealVariant {
   const variant = requiredRecord(value, context, path);
-  const { booking, bookingState } = parseMealBooking(variant.bestellung, context, `${path}.bestellung`);
+  const id = optionalNumber(variant.id, context, `${path}.id`);
+  const name = optionalString(variant.name, context, `${path}.name`);
+  const price = optionalDecimal(variant.preis, context, `${path}.preis`);
+  const isOrderable = optionalBoolean(variant.istBestellbar, context, `${path}.istBestellbar`);
+  const isCancellable = optionalBoolean(variant.istAbbestellbar, context, `${path}.istAbbestellbar`);
+  const { booking, bookingState } = parseMealBooking(
+    variant.bestellung,
+    { id, price, isOrderable },
+    mealTypeIsOrderable,
+    context,
+    `${path}.bestellung`,
+  );
   return {
-    id: optionalNumber(variant.id, context, `${path}.id`),
-    name: optionalString(variant.name, context, `${path}.name`),
-    price: optionalDecimal(variant.preis, context, `${path}.preis`),
-    isOrderable: optionalBoolean(variant.istBestellbar, context, `${path}.istBestellbar`),
-    isCancellable: optionalBoolean(variant.istAbbestellbar, context, `${path}.istAbbestellbar`),
+    id,
+    name,
+    price,
+    isOrderable,
+    isCancellable,
     booking,
     bookingState,
     raw: variant,
@@ -278,14 +392,30 @@ function parseMealVariant(value: unknown, context: ParseContext, path: string): 
 
 /**
  * A `bestellung` record is projected with `requiredRecord`; a corrupt value is never dropped.
- * An explicit null stays the distinct `none` state; an absent field stays `unknown`.
+ * An explicit null stays the distinct `none` state. An absent field derives `none` only on the
+ * proven production shape: `GET /vpp/bestelldaten` omits `bestellung` on every unbooked day of
+ * an otherwise complete reply (orderable meal type and variant, positive id, exact price) and
+ * the PWA keys an unbooked variant off the presence of the object. Anywhere else — an
+ * incomplete, ambiguous or unrecognized variant — an absence stays the conservative `unknown`
+ * and is never read as proof that nothing is booked.
  */
 function parseMealBooking(
   value: unknown,
+  variant: { id: number | null; price: string | null; isOrderable: boolean | null },
+  mealTypeIsOrderable: boolean | null,
   context: ParseContext,
   path: string,
 ): { booking: MealBooking | null; bookingState: MealBookingState } {
-  if (value === undefined) return { booking: null, bookingState: "unknown" };
+  if (value === undefined) {
+    const provenUnbooked =
+      mealTypeIsOrderable === true &&
+      variant.isOrderable === true &&
+      variant.id !== null &&
+      Number.isInteger(variant.id) &&
+      variant.id > 0 &&
+      variant.price !== null;
+    return { booking: null, bookingState: provenUnbooked ? "none" : "unknown" };
+  }
   if (value === null) return { booking: null, bookingState: "none" };
   const booking = requiredRecord(value, context, path);
   return {

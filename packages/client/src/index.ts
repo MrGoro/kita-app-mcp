@@ -1,4 +1,5 @@
 export { KitaPlusClient } from "./client.js";
+export { MealOrderPreview, activeMealOnDay } from "./meal-order.js";
 export { FetchTransport } from "./transport.js";
 export type { HttpRequest, HttpResponse, HttpTransport } from "./transport.js";
 export {
@@ -16,6 +17,7 @@ export {
   KitaPlusError,
   LoginRejectedError,
   MaintenanceError,
+  MealOrderChangedError,
   RateLimitedError,
   ReauthRequiredError,
   ResponseTooLargeError,
@@ -36,6 +38,12 @@ export {
   KITAPLUS_API_ORIGIN,
   KITAPLUS_CLIENT_VERSION,
   type AccountIdentity,
+  type AbsenceListResult,
+  type AbsenceReason,
+  type AbsenceReport,
+  type AbsenceReportRequest,
+  type AbsenceSendOutcome,
+  type AbsenceSendResult,
   type AttachmentRef,
   type AttachmentSource,
   type AuthenticatedLogin,
@@ -62,7 +70,10 @@ export {
   type MealBookingState,
   type MealDay,
   type MealOrderData,
+  type MealOrderPreviewRequest,
   type MealOrderRequest,
+  type MealOrderSendOutcome,
+  type MealOrderSendResult,
   type MealType,
   type MealVariant,
   type NamedGroup,

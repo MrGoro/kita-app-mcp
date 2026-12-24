@@ -1,110 +1,162 @@
 # KitaPlus MCP
 
-KitaPlus MCP ist ein unabhängiges TypeScript-Projekt für den Zugriff auf Termine, Mitteilungen, Originalanhänge, gebuchte Essenstage und den Kontostand der Verpflegung. Der API-Client und der MCP-Server liegen in zwei npm-Workspaces. Der Server stellt sechs Lesewerkzeuge über Streamable HTTP und stdio bereit. Mit synthetischen PDF- und Word-Dateien lässt sich die Übertragung von Originalen prüfen.
+**Deine Kita im KI-Chat – Termine, Nachrichten und Mittagessen auf einen Blick.**
 
-## Einrichten und prüfen
+KitaPlus MCP verbindet dein KitaPlus-Elternkonto über das [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) mit KI-Assistenten wie ChatGPT. Du kannst direkt im Chat nach Informationen aus der Eltern-App fragen, ohne dich durch einzelne Ansichten klicken zu müssen. Auf Wunsch kannst du auch Abwesenheiten melden und das Mittagessen buchen oder abbestellen.
 
-Die Node-Version steht in [`.node-version`](.node-version). Die npm-Version steht unter `packageManager` in [`package.json`](package.json).
+Der Server läuft selbst gehostet, z. B. auf deinem NAS, einem Heimserver oder deinem Computer. Standardmäßig ist er **nur lesend**. Änderungen sind optional und müssen persönlich bestätigt werden.
 
-```sh
-npm install --global "$(node -p "require('./package.json').packageManager")"
-npm ci
-npm run typecheck
-npm test
-```
+[![MIT-Lizenz](https://img.shields.io/badge/Lizenz-MIT-green)](LICENSE) [![CI](https://github.com/MrGoro/kita-app-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/MrGoro/kita-app-mcp/actions/workflows/ci.yml)
 
-Der [API-Client](packages/client/README.md) unterstützt Anmeldung, Sitzungsverwaltung, Lesedaten und Originaldownloads. Der fachliche Kalenderdienst wertet Datumsfenster und die Abdeckung der Monatsseiten aus. Den Stand der produktiven Tools zeigt der [Umsetzungsplan](docs/implementierung/02-erste-version.md).
+[Was kann der Server?](#funktionen) · [Demos](#in-aktion) · [Einrichtung](#einrichtung) · [Dokumentation](#dokumentation)
 
-`npm test` kompiliert beide Workspaces und prüft Client, Kalenderdienst und MCP-Transport. Der Terminaltest verwendet `python3`. `npm run verify:originals` prüft beide synthetischen Originale mit dem offiziellen MCP-Client. `npm run verify:originals:large` verwendet zusätzlich `pdfunite` aus Poppler für ein größeres PDF. Den Web- und Mobiltest in ChatGPT beschreibt das [P1/I1-Prüfprotokoll](docs/implementierung/07-p1-i1-pruefprotokoll.md).
+## Funktionen
 
-## Anmelden und lokal lesen
+| Funktion | Beispiel für eine Frage im Chat |
+| --- | --- |
+| 📅 **Termine und Schließtage** | „An welchen Tagen hat die Kita nächsten Monat geschlossen?“ |
+| 💬 **Postfach und Schwarzes Brett** | „Welche neuen Nachrichten sind diese Woche angekommen? Gibt es etwas zu erledigen?“ |
+| 📎 **Nachrichtenanhänge** | „Fasse den Elternbrief zusammen und berücksichtige auch den PDF-Anhang.“ |
+| 🍽️ **Essensbuchungen prüfen** | „Ist das Mittagessen für die nächsten zwei Wochen bereits gebucht? Welche Tage fehlen?“ |
+| 💶 **Verpflegungsguthaben** | „Reicht mein Guthaben noch für die fehlenden Mittagessen?“ |
+| 🗓️ **Mittagessen buchen** (optional) | „Buche das Mittagessen für die nächste Woche.“ |
+| ↩️ **Mittagessen abbestellen** (optional) | „Bestelle das Mittagessen für Freitag ab.“ |
+| 🏠 **Abwesenheit melden** (optional) | „Melde mein Kind für morgen krank.“ |
 
-Alle Befehle laufen über das CLI `packages/mcp/dist/cli.js` (nach `npm ci` und Build verfügbar; im Workspace-Link auch als `kitaplus-mcp`). Der private Zustandsordner liegt plattformüblich unter `~/Library/Application Support/kitaplus-mcp` (macOS) bzw. `$XDG_STATE_HOME/kitaplus-mcp` (Linux) und enthält Sitzung, Installationsschlüssel und Diensttoken. `--state-dir DIR` oder `KITAPLUS_STATE_DIR` legt ihn frei.
+Der KI-Assistent kann mehrere Abfragen kombinieren, Ergebnisse zusammenfassen und daraus beispielsweise eine Wochenübersicht oder eine Aufgabenliste erstellen. Darstellungen hängen vom jeweiligen Assistenten ab. Welche Module verfügbar sind, hängt von deiner Kita und deinem Elternkonto ab.
 
-```sh
-node packages/mcp/dist/cli.js login     # E-Mail, Passwort und Einmalcode werden interaktiv und verdeckt abgefragt
-node packages/mcp/dist/cli.js status    # Sitzungsstatus ohne Zugangsdaten
-```
+## In Aktion
 
-Passwort und Einmalcode werden nur interaktiv abgefragt, niemals als Argument, Umgebungsvariable oder Ausgabe übergeben. Ohne Terminal bricht `login` ab. Eine abgelaufene oder abgewiesene Sitzung meldet `status`; die erneute Anmeldung erfolgt mit demselben Befehl `login`.
+Die folgenden Originalaufnahmen zeigen den Server in einem echten ChatGPT-Dialog. Die animierten Vorschauen laufen beschleunigt; über den jeweiligen Link gibt es die vollständige Aufnahme in Originalgeschwindigkeit.
 
-Kalender, Mitteilungen und Anhänge kannst du auch über die CLI abrufen.
+### Mittagessen prüfen und direkt buchen
 
-```sh
-node packages/mcp/dist/cli.js events --from 2026-12-01 --to 2026-12-31
-node packages/mcp/dist/cli.js messages --query "Elternabend" --source board --limit 10
-node packages/mcp/dist/cli.js message --ref <message_ref aus messages>
-node packages/mcp/dist/cli.js attachment download --message-ref <ref> --attachment-ref <ref> --out ~/Downloads/bericht.pdf
-```
+ChatGPT prüft die Buchungen für zwei Wochen und das verfügbare Guthaben. Anschließend bereitet es die Buchung vor. Erst nach Klick auf die Freigabekarte werden die einzelnen Mittagessen gebucht. Zum Schluss erstellt der Assistent eine grafische Monatsübersicht.
 
-## Produktiven MCP-Dienst starten
+[![Demo: Essensstatus, Guthaben, Freigabekarte und Monatsübersicht](docs/assets/meals.gif)](docs/assets/meals.mp4)
 
-```sh
-node packages/mcp/dist/cli.js serve http     # Streamable HTTP auf 127.0.0.1:3000
-node packages/mcp/dist/cli.js serve stdio    # derselbe Katalog über stdio
-```
+[Vollständiges Video: Essensbuchungen (MP4)](docs/assets/meals.mp4)
 
-Jeder `POST /mcp` braucht den Bearer-Token aus `KITAPLUS_MCP_TOKEN_FILE` oder, ohne diese Variable, aus der Datei `mcp-token` im Zustandsordner (wird beim ersten Start erzeugt, Rechte 0600). Der Dienst bindet standardmäßig nur an Loopback; `KITAPLUS_BIND_HOST`, `KITAPLUS_PORT` und `KITAPLUS_MCP_HOSTS` (kommagetrennte erlaubte `Host`-Werte) steuern das. `/healthz` und `/readyz` antworten ohne Token und ohne Kontodaten.
+### Die neueste Kita-Nachricht zusammenfassen
 
-Beispiel für einen lokalen MCP-Client (HTTP):
+ChatGPT sucht die letzte Mitteilung, liest den Inhalt, ruft den Originalanhang ab und fasst zusammen, ob für die Eltern Handlungsbedarf besteht.
 
-```json
-{
-  "mcpServers": {
-    "kitaplus": {
-      "url": "http://127.0.0.1:3000/mcp",
-      "headers": { "Authorization": "Bearer <Token aus der mcp-token-Datei>" }
-    }
-  }
-}
-```
+[![Demo: Neueste Kita-Mitteilung einschließlich PDF-Anhang abrufen](docs/assets/messages.gif)](docs/assets/messages.mp4)
 
-Für stdio startet der Client denselben Einstieg mit `command: "node"` und den Argumenten `packages/mcp/dist/cli.js serve stdio`.
+[Vollständiges Video: Kita-Nachrichten (MP4)](docs/assets/messages.mp4)
 
-## Synthetischen MCP-Dienst starten
+## Einrichtung
+
+Du benötigst einen Zugang zur KitaPlus-Eltern-App und einen MCP-fähigen KI-Assistenten. Entscheide, wie du den Server betreiben möchtest:
+
+| Variante | Geeignet für |
+| --- | --- |
+| **Docker Compose** (empfohlen) | Dauerbetrieb auf einem Heimserver/NAS oder Computer, Anbindung an einen HTTP-Client oder ChatGPT |
+| **Lokal mit Node.js** | MCP-Clients mit stdio, z. B. lokal auf dem eigenen Rechner |
+
+### 1. Mit Docker starten
+
+Voraussetzungen: [Docker](https://docs.docker.com/get-docker/) mit Compose, Git, OpenSSL und ein Terminal. Das Container-Image ist für `linux/amd64` ausgelegt.
 
 ```sh
-node packages/mcp/dist/cli.js fixture serve
-```
+git clone https://github.com/MrGoro/kita-app-mcp.git
+cd kita-app-mcp
 
-Der Dienst ist lokal unter `http://127.0.0.1:3000/mcp` erreichbar. Das Tool `kita_test_get_original` akzeptiert `{"format":"pdf"}` oder `{"format":"docx"}`. Für stdio startet ein MCP-Client denselben Einstieg mit den Argumenten `fixture stdio`.
-
-## Mit Docker Compose starten
-
-Der [Compose-Stack](compose.yaml) startet den produktiven Dienst im Compose-Netz unter `http://kitaplus-mcp:3000/mcp` und veröffentlicht standardmäßig keinen Host-Port. Der Bearer-Token kommt aus einer Secret-Datei, der private Zustandsstand (Sitzung, Installationsschlüssel, Sperren) aus einem lokalen Volume unter `/data`, das der Image-Benutzer `node` besitzt und das Containerwechsel überstehen.
-
-```sh
 mkdir -p .local
 chmod 700 .local
 openssl rand -hex 32 > .local/mcp-token
 chmod 644 .local/mcp-token
+
 docker compose up --build --wait
 ```
 
-Das Host-Verzeichnis schützt die Token-Datei; der Containerprozess kann sie lesen. Die Anmeldung erfolgt interaktiv im Container mit demselben Volume:
+Melde dich anschließend einmal interaktiv mit deinem Elternkonto an:
 
 ```sh
 docker compose exec kitaplus-mcp node /app/packages/mcp/dist/cli.js login
 docker compose exec kitaplus-mcp node /app/packages/mcp/dist/cli.js status
 ```
 
-`docker compose down --volumes` entfernt Container, Netzwerk und Zustandsvolume. Der synthetische Fixture-Dienst bleibt als expliziter Befehl verfügbar: `docker compose run --rm kitaplus-mcp fixture serve`.
+Du gibst E-Mail-Adresse, Passwort und bei Aufforderung den Einmalcode im Terminal ein. Passwort und Code werden verdeckt abgefragt und niemals in die Client-Konfiguration eingetragen. Die Sitzung bleibt im privaten Docker-Volume erhalten.
 
-### Image aus GHCR starten
+Der MCP-Server läuft jetzt im Compose-Netzwerk unter `http://kitaplus-mcp:3000/mcp`. Standardmäßig wird kein Host-Port veröffentlicht. Der MCP-Client benötigt den Bearer-Token aus `.local/mcp-token`.
 
-GitHub Actions baut und testet das Image für `linux/amd64`. Ein erfolgreicher Lauf auf `main` veröffentlicht das geprüfte Image unter `main` und `sha-<vollständiger Commit-SHA>`. Für ein festes Deployment steht der Registry-Digest in der Zusammenfassung des Publish-Jobs. Verwende den untenstehenden Befehl mit der dort angezeigten Image-Referenz. Bei einem privaten Paket melde Docker zuvor mit einem GitHub-Zugang mit `read:packages` an. [GHCR-Anmeldung](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry)
+[Ausführliche Docker-Anleitung: Port, Container-Image, Updates und Schreiboptionen](docs/docker-betrieb.md)
+
+### 2. Mit deinem KI-Assistenten verbinden
+
+- **ChatGPT:** Verbinde deinen privaten Server über einen Secure MCP Tunnel. Damit muss dein Heimserver nicht über einen öffentlichen Port erreichbar sein. Der [ChatGPT-Einrichtungsleitfaden](docs/mcp-betrieb.md#chatgpt-über-einen-privaten-tunnel-verbinden) beschreibt den Lesezugang und die Freigabekarten.
+- **Lokale MCP-Clients:** Verbinde per Streamable HTTP oder lass den Client den Server via stdio selbst starten. [Client-Konfiguration mit Beispielen](docs/mcp-betrieb.md#lokale-mcp-clients).
+
+Teste die Verbindung mit einer einfachen Frage:
+
+> Welche Termine und Schließtage sind in den nächsten vier Wochen in KitaPlus eingetragen?
+
+### 3. Optional: Änderungen erlauben
+
+Die Leseoperationen sind sofort verfügbar. Aktivierst du eine der folgenden Optionen, kann dein Assistent auch entsprechende Aufträge vorbereiten.
+
+| Umgebungsvariable | Ermöglicht |
+| --- | --- |
+| `KITAPLUS_MEAL_BOOKING_TOOLS=1` | Mittagessen buchen |
+| `KITAPLUS_MEAL_CANCELLATION_TOOLS=1` | Mittagessen abbestellen |
+| `KITAPLUS_ABSENCE_TOOLS=1` | Abwesenheiten melden |
+
+Nur nach persönlicher Freigabe wird ein Auftrag ausgeführt: über das lokale Terminal oder eine sichere Bestätigungskarte in einem kompatiblen Chat. Mehrtägige Essensbestellungen (maximal sieben konkrete Tage pro Auftrag) sind über den Karten-Zugang möglich.
+
+[Schreiboptionen in Docker aktivieren](docs/docker-betrieb.md#optionale-schreibfunktionen) · [Freigabekarten im Chat einrichten](docs/mcp-betrieb.md#native-chat-freigabe)
+
+## Alternative: lokal mit Node.js
+
+Installiere die in [`.node-version`](.node-version) und [`package.json`](package.json) angegebenen Node.js- und npm-Versionen (aktuell Node.js 26.14.0, npm 12.2.3).
 
 ```sh
-KITAPLUS_IMAGE='ghcr.io/owner/repository@sha256:<digest>' docker compose up --no-build --pull always --wait
+git clone https://github.com/MrGoro/kita-app-mcp.git
+cd kita-app-mcp
+npm ci
+npm run build
+node packages/mcp/dist/cli.js login
+node packages/mcp/dist/cli.js status
 ```
 
-Für einen lokalen Entwicklungsbuild steht `docker compose up --build --wait` zur Verfügung. Den eigenständigen Container-Testlauf mit temporärem Token, Loopback-Port und explizitem Fixture-Befehl (das Image startet standardmäßig produktiv) führt `bash scripts/smoke-container.sh` aus; anschließend räumt es Container, Netzwerk und Zustandsvolume auf. Der Lauf baut für `linux/amd64` und prüft Image-Benutzer, Non-Root-Prozess und den HTTP-Schutz; auf macOS läuft er über die Docker-Versionszuordnung. Genau dieser Befehl steht auch im CI-Workflow.
+Ein typischer stdio-Client erhält folgende Konfiguration; ersetze den Pfad durch den absoluten Pfad zu deiner Installation:
 
-## Projektstand und Planung
+```json
+{
+  "mcpServers": {
+    "kitaplus": {
+      "command": "node",
+      "args": ["/absoluter/pfad/kita-app-mcp/packages/mcp/dist/cli.js", "serve", "stdio"]
+    }
+  }
+}
+```
 
-- [Veröffentlichung auf npm und GHCR](docs/docker-betrieb.md#release-auf-ghcr-und-npm)
-- [Architektur und API-Recherche](docs/README.md)
-- [Dateitest und ChatGPT-Abnahme](docs/implementierung/01-machbarkeit.md)
-- [Umsetzung, Infrastruktur und Review](docs/implementierung/README.md)
+Alternativ startest du Streamable HTTP lokal:
 
-Dieses Projekt ist unabhängig vom Anbieter der KitaPlus-Eltern-App. [MIT-Lizenz](LICENSE)
+```sh
+node packages/mcp/dist/cli.js serve http
+```
+
+Der Endpunkt ist `http://127.0.0.1:3000/mcp`. [HTTP-Konfiguration und Token](docs/mcp-betrieb.md#lokale-mcp-clients).
+
+## Datenschutz und Grenzen
+
+- **Dein Server, dein Konto:** Der Server ist für die private Nutzung eines Elternkontos gedacht. Sitzung und Schlüssel verbleiben in einem privaten Zustandsordner. Es gibt keinen öffentlichen Mehrbenutzer-Dienst.
+- **Sicherer Standard:** Lesender Zugriff, HTTP mit Bearer-Token, keine öffentlichen Ports im mitgelieferten Compose-Stack. Verwende nur vertrauenswürdige MCP-Clients.
+- **Bewusste Änderungen:** Jede Buchung, Abbestellung oder Abwesenheitsmeldung erfordert eine persönliche Bestätigung. Der Server prüft die Wirkung erneut und liest den tatsächlichen Status zurück. Bei unklarem Ausgang wiederholt er den Schreibvorgang nicht automatisch.
+- **Daten im KI-Chat:** Beim Abruf werden Kita-Inhalte einschließlich ausgewählter Anhänge an deinen MCP-Client bzw. dessen KI-Dienst übergeben. Beachte dessen Datenschutz- und Nutzungsbedingungen.
+- **Anhänge und KitaPlus-Module:** Originalanhänge bis 6 MiB je Datei werden unverändert bereitgestellt. Ob der Assistent ein bestimmtes Dateiformat auswerten kann, hängt von ihm ab. PIN-pflichtige oder nicht unterstützte Vorgänge musst du weiterhin in der Eltern-App erledigen.
+
+## Dokumentation
+
+- [Docker-Installation und Betrieb](docs/docker-betrieb.md) – Einrichtung, Container-Updates, Ports, Secrets und Fehlerbehebung
+- [MCP-Clients und ChatGPT](docs/mcp-betrieb.md) – stdio, HTTP, Tunnel und direkte Freigaben im Chat
+- [Verfügbare MCP-Werkzeuge](docs/tool-schnittstelle.md) – vollständiger Funktionskatalog, Parameter, Status und Grenzen
+- [Sicherheit und Freigaben](docs/freigabe-f2.md) – genaue Freigabelogik und Verhalten bei unklarem Ausgang
+
+## Lizenz und Unabhängigkeit
+
+Dieses Projekt ist **inoffiziell** und steht in keiner Verbindung zum Anbieter der KitaPlus-Eltern-App. Die Anbindung nutzt die Schnittstellen des Eltern-App-Clients, für die keine öffentliche Entwicklerdokumentation vorliegt. Änderungen am Anbieter können den Server daher beeinträchtigen. Als Referenz diente unter anderem die MIT-lizenzierte Home-Assistant-Integration [dbl-mm/ha-kitaplus](https://github.com/dbl-mm/ha-kitaplus).
+
+Veröffentlicht unter der [MIT-Lizenz](LICENSE).
