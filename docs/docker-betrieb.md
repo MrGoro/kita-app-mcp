@@ -27,13 +27,15 @@ Die Anmeldung benötigt ein interaktives Terminal. Verwende die E-Mail-Adresse u
 
 ### Vorgefertigtes Container-Image nutzen
 
-Alternativ zum lokalen Build veröffentlicht GitHub Actions nach erfolgreichen Prüfungen auf dem Branch `main` ein AMD64-Image in der GitHub Container Registry:
+Alternativ zum lokalen Build kannst du ein geprüftes AMD64-Image aus der GitHub Container Registry beziehen. Die Release Notes nennen den Versions-Tag `vX.Y.Z` und den Image-Digest. Der Tag `latest` folgt dem auf GitHub als aktuell markierten stabilen Release.
 
 ```sh
-KITAPLUS_IMAGE=ghcr.io/mrgoro/kita-app-mcp:main docker compose up --no-build --pull always --wait
+KITAPLUS_IMAGE=ghcr.io/mrgoro/kita-app-mcp:v0.1.0 docker compose up --no-build --pull always --wait
 ```
 
-Die Registry-Sichtbarkeit ist unabhängig von der Repository-Sichtbarkeit. Wenn das Paket noch privat ist, benötigt der Abruf eine entsprechende [GHCR-Anmeldung](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry). Der lokale Build funktioniert unabhängig davon. Für reproduzierbare Installationen kannst du einen veröffentlichten Commit-Tag `sha-<vollständiger Commit-SHA>` oder einen Image-Digest anstelle von `main` verwenden. Halte den gewählten Tag und Quellstand für weitere Compose-Befehle konsistent (z. B. über `KITAPLUS_IMAGE` in einer lokalen `.env`).
+Die Registry-Sichtbarkeit ist unabhängig von der Repository-Sichtbarkeit. Bei einem privaten Paket erfordert der Abruf eine [GHCR-Anmeldung](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry). Für Entwicklungsstände gibt es `main` und `sha-<vollständiger Commit-SHA>`. Halte den gewählten Tag oder Digest und den Quellstand für weitere Compose-Befehle konsistent (z. B. über `KITAPLUS_IMAGE` in einer lokalen `.env`).
+
+Der Workflow **Release Docker image** startet beim Veröffentlichen eines stabilen GitHub-Releases. Er setzt eine erfolgreiche CI auf `main` für den Release-Commit voraus und übernimmt dessen per `sha-…` bereitgestelltes Image. Falls das Release vor Abschluss der CI veröffentlicht wurde, kann der Workflow danach mit dem Release-Tag manuell gestartet werden.
 
 ## Verbindung zum MCP-Client
 

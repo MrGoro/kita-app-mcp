@@ -1,0 +1,128 @@
+name: Release Docker image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published stable release tag, e.g. v0.1.0
+        required: true
+        type: string
+
+concurrency:
+  group: release-docker-image
+  queue: max
+
+permissions:
+  actions: read
+  contents: write
+  packages: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify the published release
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'Expected a stable version tag in the form vMAJOR.MINOR.PATCH.' >&2
+            exit 1
+          fi
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" \
+            | jq -e 'select(.draft == false and .prerelease == false) | .id' > /dev/null
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Promote the tested image by digest
+        id: image
+        run: |
+          commit="$(git rev-parse HEAD)"
+          if [[ "$GITHUB_EVENT_NAME" == release && "$commit" != "$GITHUB_SHA" ]]; then
+            echo 'The release tag no longer points to the published commit.' >&2
+            exit 1
+          fi
+          ci="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$commit&status=success" --jq .total_count)"
+          if [[ "$ci" -lt 1 ]]; then
+            echo 'The release commit needs a successful push run of CI on main.' >&2
+            exit 1
+          fi
+
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          version_image="$image:$RELEASE_TAG"
+
+          registry_digest() {
+            docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -er .digest
+          }
+
+          digest="$(registry_digest "$image:sha-$commit")"
+          source_image="$image@$digest"
+          docker pull --platform linux/amd64 "$source_image"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$source_image")" \
+            = "linux/amd64 $commit"
+
+          if existing_digest="$(registry_digest "$version_image" 2> "$RUNNER_TEMP/version-image-error")"; then
+            if [[ "$existing_digest" != "$digest" ]]; then
+              echo "The release tag $version_image already points to a different digest." >&2
+              exit 1
+            fi
+          elif grep -Fq "$version_image: not found" "$RUNNER_TEMP/version-image-error"; then
+            docker buildx imagetools create --prefer-index=false --tag "$version_image" "$source_image"
+          else
+            cat "$RUNNER_TEMP/version-image-error" >&2
+            exit 1
+          fi
+          test "$(registry_digest "$version_image")" = "$digest"
+
+          latest_tag="$(gh repo view "$GITHUB_REPOSITORY" --json latestRelease --jq '.latestRelease.tagName // ""')"
+          if [[ "$RELEASE_TAG" == "$latest_tag" ]]; then
+            docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$source_image"
+            test "$(registry_digest "$image:latest")" = "$digest"
+            echo "Verified $image:latest at $digest"
+          fi
+          echo "Verified $version_image at $digest"
+          printf 'repository=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Add the verified image to the release notes
+        env:
+          IMAGE_REPOSITORY: ${{ steps.image.outputs.repository }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          release="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")"
+          release_id="$(jq -er .id <<< "$release")"
+          # shellcheck disable=SC2016 # Literal backticks format Markdown.
+          python3 -c '
+          import json, os, re, sys
+
+          body = json.load(sys.stdin)["body"] or ""
+          image = os.environ["IMAGE_REPOSITORY"]
+          tag = os.environ["RELEASE_TAG"]
+          digest = os.environ["IMAGE_DIGEST"]
+          start = "<!-- release-docker-image:start -->"
+          end = "<!-- release-docker-image:end -->"
+          block = f"""{start}
+          ## Docker-Image für `linux/amd64`
+
+          ```sh
+          docker pull {image}:{tag}
+          ```
+
+          Geprüfter Digest `{image}@{digest}`. Der Tag `{image}:latest` folgt dem auf GitHub als aktuell markierten stabilen Release.
+          {end}"""
+          pattern = re.escape(start) + r".*?" + re.escape(end)
+          body, replaced = re.subn(pattern, lambda _: block, body, count=1, flags=re.DOTALL)
+          if not replaced:
+              body = (body.rstrip() + "\n\n" if body.strip() else "") + block + "\n"
+          json.dump({"body": body}, sys.stdout)
+          ' <<< "$release" | gh api --method PATCH --silent "repos/$GITHUB_REPOSITORY/releases/$release_id" --input -
